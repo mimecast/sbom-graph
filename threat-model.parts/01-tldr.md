@@ -10,7 +10,7 @@
 
 **Fix next:** ingest authorisation (T18–T20, KC5); the identity repair on every graph (T28, T30); gate thresholds (SF7); annotation roles (E1); VEX scoping (T7); first CI release (SF2); admission signature checks (C3); per-component certificates (S2); certificate renewal (PQ1).
 
-**Risks needing sign-off:** T29's past mis-merges, which cannot be split — a named maintainer. FalkorDB SSPL and ldap3 LGPL — legal counsel (O4). Unencrypted FalkorDB volume — platform owner (I5).
+**Risks needing sign-off:** FalkorDB SSPL and ldap3 LGPL — legal counsel (O4). Unencrypted FalkorDB volume — platform owner (I5).
 
 **The worst plausible story:** a leaver with a non-expiring token deletes the ban on a library with a known remote-code-execution flaw, and every pipeline ships it with no record of who lifted the ban (KC1). After release, revocation ends that token and a non-admin delete returns 403. What remains: an LDAP leaver's token lasts until it expires or is revoked (E3).
 

@@ -49,13 +49,14 @@ each answer.
   installed).
 - **Threat model: done 2026-12-31, v3.3.** I15, D16, D18 and D20 verified
   and set to 🟢. New: T28 identity text (High, 🟡: stored data needs the
-  repair), T29 missing group or purl (High, 🟡: past mis-merges need risk
-  acceptance), T30 other keyed nodes (🟡, repair opt-in), T31–T36, P3, D21
+  repair), T29 missing group or purl (High, ⚪: past mis-merges, residual
+  accepted), T30 other keyed nodes (⚪, repair opt-in, residual accepted), T31–T36, P3, D21
   (🟢), and, fixed 2026-12-30: D22 (version-flag backfill), SF9
   (`min_path_score` gate and alert), SF10 (B1, internal packages). FalkorDB
   defects 1–4 are recorded in T28. All four threat-model gates pass, 0 FAIL
-  and 0 WARN. Still open: T29's residual needs a named maintainer's
-  acceptance; no validation session has covered v3.3.
+  and 0 WARN. T29's and T30's residuals were accepted by Brett
+  Crawley on 2026-12-31 (PR #16). Still open: no validation session has
+  covered v3.3.
 - **Ruff-format drift: done 2026-12-31** (API 38, CLI 3 and listener 3 files;
   layout only).
 - **To check:** `get_policy_violations_total_dependants` may count distinct
@@ -157,13 +158,13 @@ marked **RA** also need a date, and D11 needs personal-data sign-off.
     nodes would need a migration.
   - (b) Keep the current behaviour and document it.
 
-  **Answer:** (a), Brett Crawley, 2026-12-31. Done: a missing field matches only a missing field in every Version write and link (`tests/test_identity_missing_falkordb.py`). Open: past mis-merges stay in the graph (re-ingest to correct them), which is a risk for a maintainer to accept. Added 2026-12-31 at the maintainer's request: `python -m sbom_graph_model.report_mismerges`, a read-only report of suspected mis-merges (with evidence) and of the SBOM records ingested before 2.0.0 that have not been re-ingested, so the re-ingest can be targeted. It finds only what the graph still shows; the residual stays open.
+  **Answer:** (a), Brett Crawley, 2026-12-31. Done: a missing field matches only a missing field in every Version write and link (`tests/test_identity_missing_falkordb.py`). Open: past mis-merges stay in the graph (re-ingest to correct them), which is a risk for a maintainer to accept. Added 2026-12-31 at the maintainer's request: `python -m sbom_graph_model.report_mismerges`, a read-only report of suspected mis-merges (with evidence) and of the SBOM records ingested before 2.0.0 that have not been re-ingested, so the re-ingest can be targeted. It finds only what the graph still shows. **Residual accepted:** Brett Crawley, 2026-12-31 (PR #16).
 - [ ] **F2. Normalise the other indexed string keys too?** `SourceRepository.url`,
   `License.spdx_id`, `Defect.id`, `PointOfContact.email`, `SBOMRecord.record_id`
   and `TrustScore.purl` have the same FalkorDB defect. *Recommended:* yes, at
   write and at lookup, as for Version.
 
-  **Answer:** Yes, Brett Crawley, 2026-12-31. Done for eight keys, with an opt-in repair (`--keyed-entities`). Open: nodes whose key is blank are counted, not deleted, and the repair is opt-in rather than the default; both are maintainer choices.
+  **Answer:** Yes, Brett Crawley, 2026-12-31. Done for eight keys, with an opt-in repair (`--keyed-entities`). Nodes whose key is blank are counted, not deleted, and the repair is opt-in rather than the default. **Residual accepted as it is:** Brett Crawley, 2026-12-31 (PR #16).
 - [ ] **F3. Strip identity text at the API boundary?** Lookups by a
   user-supplied group, name or purl in `falkordb_service.py` miss on padded
   input. *Recommended:* yes, strip with the same normaliser. This is a small,

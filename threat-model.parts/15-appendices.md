@@ -19,7 +19,7 @@ None exist yet. Open one per launch gate in §10 and cite it in the Status colum
 
 ### D. Next steps
 1. Commit and release the E2/R1, S1 and E3 fixes, then close the remaining §10 launch gates in order: T7, S2/E4/T11, IA1/SF7, E1, SF1/SF2.
-2. Commit the v3.3 identity fixes (T28–T36, D21, P3) with the 2.0.0 release, run `merge_duplicate_versions` on every graph, and record a maintainer decision on T29's residual. Then commit the O1 decay and `TRUST_SCORE_MAX_DEPTH` fixes and the PQ1 certificate renewal, cert-manager mode and production profile; then add an expiry alert for PQ1 and run one cert-manager install on a real cluster.
+2. Commit the v3.3 identity fixes (T28–T36, D21, P3) with the 2.0.0 release, run `merge_duplicate_versions` on every graph, then `report_mismerges` and re-ingest the SBOM records it lists (T29's and T30's residuals accepted 2026-12-31). Then commit the O1 decay and `TRUST_SCORE_MAX_DEPTH` fixes and the PQ1 certificate renewal, cert-manager mode and production profile; then add an expiry alert for PQ1 and run one cert-manager install on a real cluster.
 3. Apply the fast hardening list in §10.
 4. Commit the S7 fix (session revocation, designed and reviewed in four rounds), and tell LDAP users before the upgrade that every LDAP API token must be re-created. With LDAP, set `LDAP_BIND_DN` so revocation is live, not bounded by the 8-hour session.
 5. Deployment checklist for production installs:
