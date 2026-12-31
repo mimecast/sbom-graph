@@ -1,0 +1,15 @@
+# Only pyproject.toml, uv.lock and dist/*.whl are copied into the image;
+# keep everything else (virtual environments, caches, local config) out of
+# the build context.
+.git
+.venv*
+.ci/
+.coverage
+.pytest_cache/
+.ruff_cache/
+__pycache__/
+*.py[cod]
+tests/
+benchmarks/
+.env
+*.local

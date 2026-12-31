@@ -87,4 +87,3 @@ def test_run_exits_130_on_keyboard_interrupt() -> None:
             _run()
 
         assert exc_info.value.code == 130
-

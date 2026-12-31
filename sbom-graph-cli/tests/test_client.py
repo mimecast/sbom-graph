@@ -238,6 +238,7 @@ def test_annotate_policy(mock_httpx: httpx.MockTransport) -> None:
 
 def test_api_error_on_404() -> None:
     """APIError raised on 404."""
+
     def handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(404, json={"error": "Not found"})
 
@@ -258,6 +259,7 @@ def test_client_close() -> None:
 
 def test_client_with_token_sends_auth_header() -> None:
     """Client with token includes Bearer header."""
+
     def handler(req: httpx.Request) -> httpx.Response:
         auth = req.headers.get("Authorization", "")
         assert auth == "Bearer my-token"
@@ -270,6 +272,7 @@ def test_client_with_token_sends_auth_header() -> None:
 
 def test_raise_for_status_on_non_json_error_body() -> None:
     """APIError uses text when response is not JSON."""
+
     def handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(500, content=b"Internal Server Error")
 
@@ -282,6 +285,7 @@ def test_raise_for_status_on_non_json_error_body() -> None:
 
 def test_export_report_returns_content() -> None:
     """export_report returns raw bytes."""
+
     def handler(req: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"xlsx-binary-content")
 
@@ -289,3 +293,28 @@ def test_export_report_returns_content() -> None:
     client = SBOMGraphClient("http://test", transport=transport)
     content = client.export_report("vulnerabilities", "excel")
     assert content == b"xlsx-binary-content"
+
+
+def test_get_cve_impact_calls_api_with_scope() -> None:
+    """get_cve_impact hits the impact endpoint and passes the scope."""
+    import httpx
+
+    from sbom_graph_cli.client import SBOMGraphClient
+
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        return httpx.Response(200, json={"direct_dependants": [], "stats": {}})
+
+    client = SBOMGraphClient(api_url="http://test", token="t")
+    client._client = httpx.Client(
+        base_url="http://test", transport=httpx.MockTransport(handler)
+    )
+    out = client.get_cve_impact(
+        "CVE/1", version_scope="latest_minor", internal_only=False
+    )
+    assert out == {"direct_dependants": [], "stats": {}}
+    assert "/api/v1/vulnerability/CVE%2F1/impact" in seen["url"]
+    assert "version_scope=latest_minor" in seen["url"]
+    assert "internal_only=false" in seen["url"]

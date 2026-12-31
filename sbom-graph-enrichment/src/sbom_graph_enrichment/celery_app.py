@@ -16,21 +16,42 @@ import logging
 import os
 import re
 import ssl
+from collections.abc import Mapping
+from urllib.parse import quote
 
 from celery import Celery
 from celery.signals import worker_process_init, worker_process_shutdown
 from sbom_graph_model.k8s_service_host import resolve_k8s_service_link_host
+from sbom_graph_model.log_redaction import install_redaction
 
 _redis_host_raw = os.environ.get("FALKORDB_HOST", "localhost") or "localhost"
 _REDIS_HOST = resolve_k8s_service_link_host(_redis_host_raw)
 _REDIS_PORT = os.environ.get("FALKORDB_PORT", "6379")
+# Each component has its own Redis ACL user (docs/design/e4-s2-falkordb-acl-users.md);
+# empty means Redis's ``default`` user, for local development.
+_REDIS_USERNAME = os.environ.get("FALKORDB_USERNAME", "")
 _REDIS_PASSWORD = os.environ.get("FALKORDB_PASSWORD", "")
 _BROKER_DB = os.environ.get("CELERY_BROKER_DB", "1")
 _RESULT_DB = os.environ.get("CELERY_RESULT_DB", "2")
 _REDIS_SSL = os.environ.get("CELERY_REDIS_SSL", "false").lower() == "true"
 
 _SCHEME = "rediss" if _REDIS_SSL else "redis"
-_AUTH = f":{_REDIS_PASSWORD}@" if _REDIS_PASSWORD else ""
+
+
+def _url_auth(username: str, password: str) -> str:
+    """Return the ``user:password@`` part of a Redis URL, percent-encoded.
+
+    Percent-encoding stops a password from an operator-supplied Secret that
+    contains ``@``, ``/`` or ``:`` from changing where the URL points. With
+    no password the URL carries no credentials; with a password but no
+    username, redis-py authenticates as ``default``.
+    """
+    if not password:
+        return ""
+    return f"{quote(username, safe='')}:{quote(password, safe='')}@"
+
+
+_AUTH = _url_auth(_REDIS_USERNAME, _REDIS_PASSWORD)
 
 BROKER_URL = f"{_SCHEME}://{_AUTH}{_REDIS_HOST}:{_REDIS_PORT}/{_BROKER_DB}"
 RESULT_URL = f"{_SCHEME}://{_AUTH}{_REDIS_HOST}:{_REDIS_PORT}/{_RESULT_DB}"
@@ -78,14 +99,81 @@ _CENTRALITY_REFRESH_INTERVAL = int(
 _CENTRALITY_REFRESH_ENABLED = (
     os.environ.get("CENTRALITY_REFRESH_ENABLED", "true").lower() == "true"
 )
+# Daily reconcile of the Version is_latest / is_latest_minor flags
+# (docs/design/version-scope-filtering.md §3.2). Ingest keeps them current;
+# this repairs any refresh that failed and doubles as the first-run backfill.
+_VERSION_FLAGS_REFRESH_INTERVAL = int(
+    os.environ.get("VERSION_FLAGS_REFRESH_INTERVAL", "86400"),
+)
+_VERSION_FLAGS_REFRESH_ENABLED = (
+    os.environ.get("VERSION_FLAGS_REFRESH_ENABLED", "true").lower() == "true"
+)
 
-_ENRICHMENT_SOURCES_RAW = os.environ.get("ENRICHMENT_SOURCES", "")
-try:
-    _ENRICHMENT_SOURCES: list[str] | None = (
-        json.loads(_ENRICHMENT_SOURCES_RAW) if _ENRICHMENT_SOURCES_RAW else None
-    )
-except ValueError, TypeError:
-    _ENRICHMENT_SOURCES = None
+# Upstream (deps.dev) latest-release refresh
+# (docs/design/dependency-freshness-upstream.md §4.3). Always scheduled: the
+# task checks the enable rule itself on every run, and computes internal
+# libraries' fields even with the deps.dev lookup off.
+
+
+def upstream_latest_interval(environ: Mapping[str, str] | None = None) -> int:
+    """``UPSTREAM_LATEST_INTERVAL`` in seconds, validated like the task's own
+    settings (``upstream.refresh.Settings.from_env``): missing, blank, not an
+    integer or below 1 gives 600, with a warning naming the variable only.
+
+    Before 2026-12-30 this was ``int(...)`` at import, so a non-integer
+    stopped every worker starting and 0 scheduled the task every 0 s
+    (review finding L2).
+    """
+    env = os.environ if environ is None else environ
+    raw = (env.get("UPSTREAM_LATEST_INTERVAL") or "").strip()
+    if not raw:
+        return 600
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        logging.getLogger(__name__).warning(
+            "UPSTREAM_LATEST_INTERVAL must be a positive integer; using 600"
+        )
+        return 600
+    return value
+
+
+_UPSTREAM_LATEST_INTERVAL = upstream_latest_interval()
+
+
+def parse_enrichment_sources(raw: str) -> list[str] | None:
+    """Parse ``ENRICHMENT_SOURCES``: a JSON array of certifier names.
+
+    Empty or blank means every certifier (``None``), as documented. Anything
+    else must be a JSON array of strings. A malformed value raises instead of
+    falling back to every certifier: before 2026-12-30 a typo in a restrictive
+    list (``'["osv",]'``) silently enabled all of them, sending purls to every
+    third-party service. Unknown names are skipped by ``enrich_package``, which
+    only ever runs fewer certifiers.
+
+    Raises:
+        ValueError: ``raw`` is set but is not a JSON array of strings. The
+            message is fixed and does not echo the value.
+    """
+    if not raw.strip():
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        value = None
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise ValueError(
+            "ENRICHMENT_SOURCES must be a JSON array of certifier names,"
+            ' for example ["clearlydefined"]'
+        )
+    return value
+
+
+_ENRICHMENT_SOURCES: list[str] | None = parse_enrichment_sources(
+    os.environ.get("ENRICHMENT_SOURCES", "")
+)
 
 app.conf.beat_schedule = {
     "scheduled-enrichment": {
@@ -109,6 +197,38 @@ if _CENTRALITY_REFRESH_ENABLED:
         "args": (),
     }
 
+if _VERSION_FLAGS_REFRESH_ENABLED:
+    app.conf.beat_schedule["refresh-version-flags"] = {
+        "task": "sbom_graph_enrichment.tasks.refresh_version_flags",
+        "schedule": _VERSION_FLAGS_REFRESH_INTERVAL,
+        "args": (),
+    }
+
+# ``expires`` drops ticks queued behind an enrichment backlog instead of
+# running them back to back; the lock stops overlapping runs.
+app.conf.beat_schedule["refresh-upstream-latest"] = {
+    "task": "sbom_graph_enrichment.tasks.refresh_upstream_latest",
+    "schedule": _UPSTREAM_LATEST_INTERVAL,
+    "args": (),
+    "options": {"expires": _UPSTREAM_LATEST_INTERVAL},
+}
+
+# Precomputed dependency-freshness rows (design §15). The settings helpers are
+# imported next to their beat entry (the module has no Celery dependency, so
+# there is no import cycle); the switch (FRESHNESS_ROWS_ENABLED) is also
+# checked inside each run, since a forged message reaches the worker directly.
+from .freshness_rows import enabled as _freshness_rows_enabled
+from .freshness_rows import interval_seconds as _freshness_rows_interval
+
+_FRESHNESS_ROWS_INTERVAL = _freshness_rows_interval()
+if _freshness_rows_enabled():
+    app.conf.beat_schedule["refresh-freshness-rows"] = {
+        "task": "sbom_graph_enrichment.tasks.refresh_freshness_rows",
+        "schedule": _FRESHNESS_ROWS_INTERVAL,
+        "args": (),
+        "options": {"expires": _FRESHNESS_ROWS_INTERVAL},
+    }
+
 # ``autodiscover_tasks`` defaults to ``related_name="tasks"`` and so only
 # imports ``sbom_graph_enrichment/tasks.py``.  The asynchronous SBOM ingest
 # pipeline lives in a second module, ``ingest_tasks.py``, which must be
@@ -123,7 +243,9 @@ app.autodiscover_tasks(["sbom_graph_enrichment"], related_name="ingest_tasks")
 # Log redaction filter -- strips Redis passwords from URLs that Celery may
 # emit during startup, reconnection, or error reporting.
 # ---------------------------------------------------------------------------
-_REDIS_URL_RE = re.compile(r"(rediss?://):.+@(?=[\w.-]+:\d)")
+# Matches ``redis://:pw@host:port`` and ``redis://user:pw@host:port``; the
+# username (group 2) is kept so logs still say which ACL user connected.
+_REDIS_URL_RE = re.compile(r"(rediss?://)([^:@/\s]*):.+@(?=[\w.-]+:\d)")
 
 
 class _RedactSecretsFilter(logging.Filter):
@@ -134,7 +256,7 @@ class _RedactSecretsFilter(logging.Filter):
             if isinstance(record.args, dict):
                 record.args = {
                     k: (
-                        _REDIS_URL_RE.sub(r"\1:*****@", str(v))
+                        _REDIS_URL_RE.sub(r"\1\2:*****@", str(v))
                         if isinstance(v, str)
                         else v
                     )
@@ -142,21 +264,28 @@ class _RedactSecretsFilter(logging.Filter):
                 }
             elif isinstance(record.args, tuple):
                 record.args = tuple(
-                    _REDIS_URL_RE.sub(r"\1:*****@", str(a)) if isinstance(a, str) else a
+                    _REDIS_URL_RE.sub(r"\1\2:*****@", str(a))
+                    if isinstance(a, str)
+                    else a
                     for a in record.args
                 )
         if isinstance(record.msg, str):
-            record.msg = _REDIS_URL_RE.sub(r"\1:*****@", record.msg)
+            record.msg = _REDIS_URL_RE.sub(r"\1\2:*****@", record.msg)
         return True
 
 
 logging.getLogger("celery").addFilter(_RedactSecretsFilter())
 logging.getLogger("kombu").addFilter(_RedactSecretsFilter())
 
+# Mask secrets in every record from every logger, including exception text
+# (AGENTS.md rule 10). The two filters above predate this and only cover
+# Redis URLs on the celery and kombu loggers; they stay as a second layer.
+install_redaction()
+
 # Connect the worker_process_init signal so each prefork child creates
 # its own Persistence (and underlying Redis connection) after the fork, and the
 # worker_process_shutdown signal so those connections are closed on recycle.
-from .persistence_helpers import (  # noqa: E402
+from .persistence_helpers import (
     _on_worker_process_init,
     _on_worker_process_shutdown,
 )

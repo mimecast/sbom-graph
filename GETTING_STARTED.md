@@ -9,7 +9,7 @@ source on a local Kubernetes cluster (macOS) or a remote Linux cluster.
 
 1. [Prerequisites](#prerequisites)
 2. [Clone and Build](#clone-and-build)
-3. [Release Workflow (`release.sh`)](#release-workflow-releasesh)
+3. [Releases and Local Builds](#releases-and-local-builds)
 4. [TLS Certificates](#tls-certificates)
 5. [Helm Values Reference](#helm-values-reference)
 6. [Deploy Locally (macOS)](#deploy-locally-macos)
@@ -35,6 +35,7 @@ source on a local Kubernetes cluster (macOS) or a remote Linux cluster.
 | **Docker** | 24+ | Building container images |
 | **Helm** | 3.12+ | Deploying the Kubernetes chart |
 | **kubectl** | 1.28+ | Interacting with the Kubernetes cluster |
+| **cert-manager** | 1.12+ | Production only: issues and renews the FalkorDB certificates under the production profile ([install](https://cert-manager.io/docs/installation/)). Not needed for local clusters. |
 | **yq** | 4+ | Updating Helm `values.yaml` during local builds (`release.sh`, `sync-helm-tags.sh`); use [mikefarah/yq](https://github.com/mikefarah/yq) ([install](https://github.com/mikefarah/yq#install)) |
 
 Install **yq** on macOS with Homebrew:
@@ -90,9 +91,13 @@ cd sbom-graph
 
 ### 2. Build Docker Images
 
+To deploy a published release instead of building, skip to
+[Installing a published release](#installing-a-published-release).
+
 Run `build-images.sh` from the **repository root**. The script uses each
 **subproject directory** as the Docker build context for that image (matching
-CI).
+the release workflow). It needs `uv` and Docker with BuildKit (Docker 23+,
+or Podman 4.3+, for `--build-context`).
 
 ```bash
 ./build-images.sh
@@ -105,7 +110,18 @@ This builds four things in order:
 3. The `sonatype-lifecycle-release-listener` Docker image (same pattern)
 4. The `sbom-graph-enrichment` Docker image (same pattern)
 
-#### Custom Tags (for pushing to a registry)
+Each image installs exactly the third-party packages pinned in its
+sub-project's `uv.lock`, checked against the hashes recorded there, plus this
+repository's own wheels, which the script builds into `<sub-project>/dist/`.
+Base images are pinned by digest. If you change a dependency in a
+`pyproject.toml`, run `uv lock` in that sub-project and commit the updated
+`uv.lock`; CI fails while the lock is out of date.
+
+#### Custom Tags (for pushing to a test registry)
+
+Images built on a workstation are unsigned and have no provenance. Push them
+only to registries used for testing; production should run the signed images
+that the release workflow publishes.
 
 ```bash
 ./build-images.sh \
@@ -165,9 +181,62 @@ direct access to FalkorDB.
 
 ---
 
-## Release Workflow (`release.sh`)
+## Releases and Local Builds
 
-The `release.sh` script automates building, tagging, pushing, and Helm
+### How releases are made
+
+Releases are built only in GitHub Actions, by
+[`.github/workflows/release.yml`](.github/workflows/release.yml); nothing that
+users install is built on a workstation.
+
+1. Set every version with `scripts/bump-version.sh <version>` and merge the
+   change to `main` through a pull request.
+2. Tag the merge commit `v<version>` and push the tag.
+3. The workflow checks that the tag is on `main` and that every
+   `pyproject.toml` version matches it, then re-runs every CI gate.
+4. After a maintainer approves the `release` environment, it publishes:
+   - the three images to `ghcr.io/<owner>/` for `linux/amd64` and
+     `linux/arm64`, each with an SBOM and provenance attestation, a cosign
+     keyless signature and a GitHub build-provenance attestation;
+   - the Helm chart to `oci://ghcr.io/<owner>/charts/sbom-graph`, with every
+     image (FalkorDB included) referenced by digest, signed and attested;
+   - `sbom-graph-model` and `sbom-graph-cli` to TestPyPI and then PyPI,
+     through trusted publishing;
+   - a GitHub Release with the wheels, sdists, checksums, image SBOMs and the
+     chart package.
+
+Run the workflow manually (**Actions → Release → Run workflow**) for a dry
+run: it builds everything and publishes nothing.
+
+### Installing a published release
+
+```bash
+# Verify the chart and the images before deploying them. The identity is
+# the release workflow on a v* tag of this repository.
+OWNER=<owner>; VERSION=<version>
+cosign verify "ghcr.io/${OWNER}/charts/sbom-graph:${VERSION}" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp "^https://github.com/${OWNER}/sbom-graph/.github/workflows/release.yml@refs/tags/v"
+gh attestation verify "oci://ghcr.io/${OWNER}/sbom-graph-api:${VERSION}" \
+  --repo "${OWNER}/sbom-graph" --signer-workflow "${OWNER}/sbom-graph/.github/workflows/release.yml"
+
+# The chart already points at the release's images by digest.
+helm install sbom-graph "oci://ghcr.io/${OWNER}/charts/sbom-graph" --version "${VERSION}"
+
+# The CLI and the model library:
+pip install sbom-graph-cli==${VERSION}
+```
+
+Run the same `cosign verify` and `gh attestation verify` commands for
+`sbom-graph-enrichment` and `sonatype-lifecycle-release-listener`. To enforce
+this in the cluster, configure an admission policy (Kyverno `verifyImages`
+or Sigstore policy-controller) that admits `ghcr.io/<owner>/*` images only
+with a signature from that workflow identity.
+
+### Local builds (`release.sh`)
+
+`release.sh` is for local development and test clusters only; it does not
+make releases. It automates building, tagging, pushing, and Helm
 synchronisation in a single command. It reads versions from each sub-project's
 `pyproject.toml` and only rebuilds images whose tags don't already exist locally.
 
@@ -214,19 +283,21 @@ so Kubernetes uses the preloaded images.
 Passes `--no-cache` to Docker, rebuilding all images from scratch regardless
 of whether their tags already exist locally.
 
-### Remote cluster with registry
+### Test cluster with a registry
 
 ```bash
-./release.sh --registry ghcr.io/myorg --push
+./release.sh --registry registry.example.com/test --push
 ```
 
 Builds changed images with the registry prefix, pushes them, and updates Helm
 values with the correct `image.repository` and `image.tag` for each service.
+Use a test registry: workstation-built images are unsigned. Production
+installs a published release (see above).
 
 ### Preview changes
 
 ```bash
-./release.sh --registry ghcr.io/myorg --push --dry-run
+./release.sh --registry registry.example.com/test --push --dry-run
 ```
 
 Prints all commands that would be executed without making any changes.
@@ -240,6 +311,12 @@ By default it generates a self-signed CA, a server certificate for FalkorDB,
 and a client certificate for all services. This provides full **mutual TLS
 (mTLS)** out of the box — no manual certificate management required.
 
+**Production uses cert-manager.** The production profile
+(`helm/charts/sbom-graph/values-production.yaml`, applied by
+`./deploy.sh --production` or `-f`) switches to [Option D](#option-d-cert-manager),
+so certificates renew without depending on a `helm upgrade`. The chart's own
+defaults stay on Option A so a local cluster needs nothing extra installed.
+
 ### TLS Modes
 
 | Mode | `requireClientAuth` | Encryption | Client Certs | Description |
@@ -248,19 +325,52 @@ and a client certificate for all services. This provides full **mutual TLS
 | **Server-side TLS** | `false` | Yes | Not required | Encrypted transport only. Clients trust the server CA but don't present their own cert. |
 | **No TLS** | N/A (`tls.enabled: false`) | No | No | Plaintext. Not recommended for production. |
 
-### Option A: Auto-Generated Self-Signed Certificates (Default)
+### Option A: Auto-Generated Self-Signed Certificates (Default for Local Clusters)
 
 When `falkordb.tls.enabled` is `true` (the default) and no certificates are
 provided, Helm automatically generates:
 
-1. A **self-signed CA** (valid 365 days)
+1. A **self-signed CA**
 2. A **server certificate** for FalkorDB (signed by the CA, with service DNS SANs)
 3. A **client certificate** for all services to use when connecting to FalkorDB
+4. An **HTTPS certificate for the SBOM Graph API**, named for the API Service,
+   which the ingress verifies ([Ingress backend TLS](#ingress-backend-tls))
 
-All certificates are stored in a single Kubernetes Secret and are persisted
-across `helm upgrade` operations.
+All of them are valid for `falkordb.tls.selfSigned.validityDays` (default 365)
+and are stored in a single Kubernetes Secret, which records their expiry in
+the annotation `sbom-graph.io/tls-not-after`.
 
-**No action is required** — just deploy. Mutual TLS works out of the box.
+**No action is required to deploy** — mutual TLS works out of the box.
+
+#### Renewal
+
+Helm can only renew certificates when it runs. On every `helm install` or
+`helm upgrade` the chart:
+
+- **reuses** the existing certificates while more than
+  `falkordb.tls.selfSigned.renewBeforeDays` (default 30) remain;
+- otherwise **regenerates** the CA, server and client certificates together
+  and rolls every Deployment that mounts them (pods carry a
+  `checksum/falkordb-tls` annotation that changes with the certificates).
+  FalkorDB restarts, so expect a brief interruption.
+
+A Secret created by a chart version without the expiry annotation is
+regenerated once on the first upgrade.
+
+> **If no `helm upgrade` runs inside the renewal window, the certificates
+> expire and every component loses its FalkorDB connection at once.** Run an
+> upgrade (a pipeline deploy is enough) at least once every
+> `validityDays − renewBeforeDays` days. The expiry date is printed in the
+> install/upgrade notes and can be read at any time with:
+>
+> ```bash
+> kubectl get secret <release>-sbom-graph-tls -n <namespace> \
+>   -o jsonpath='{.metadata.annotations.sbom-graph\.io/tls-not-after}' \
+>   | xargs -I{} date -u -r {}   # GNU date: date -u -d @{}
+> ```
+>
+> Where nothing deploys regularly, use [Option D](#option-d-cert-manager)
+> (cert-manager renews without Helm), or alert on the annotation above.
 
 ### Option B: Disable Client Certificate Requirement
 
@@ -336,6 +446,25 @@ cd ..
 > **Important:** If you use a custom release name or namespace, update the
 > DNS names in `san.cnf` to match `<RELEASE_NAME>-falkordb.<NAMESPACE>.svc`.
 
+If the ingress is enabled, also issue the API its own HTTPS certificate from
+the same CA. The ingress verifies it against the API Service name, so the
+render fails without it ([Ingress backend TLS](#ingress-backend-tls)):
+
+```bash
+cd certs
+openssl genrsa -out api.key 4096
+openssl req -new -key api.key -out api.csr -subj "/CN=sbom-graph-sbom-graph-api"
+printf 'subjectAltName=DNS:sbom-graph-sbom-graph-api,DNS:sbom-graph-sbom-graph-api.default.svc,DNS:sbom-graph-sbom-graph-api.default.svc.cluster.local\nextendedKeyUsage=serverAuth\n' > api.cnf
+openssl x509 -req -in api.csr \
+  -CA ca.crt -CAkey ca.key -CAcreateserial \
+  -out api.crt -days 365 -extfile api.cnf
+cd ..
+```
+
+Replace `sbom-graph` and `default` with `<RELEASE_NAME>` and `<NAMESPACE>`.
+Without an ingress the API certificate is optional; the API then serves the
+FalkorDB server certificate, as before.
+
 Pass all certificates to Helm:
 
 ```bash
@@ -344,7 +473,9 @@ helm install sbom-graph ./helm/charts/sbom-graph \
   --set-file falkordb.tls.cert=certs/tls.crt \
   --set-file falkordb.tls.caCert=certs/ca.crt \
   --set-file falkordb.tls.clientKey=certs/client.key \
-  --set-file falkordb.tls.clientCert=certs/client.crt
+  --set-file falkordb.tls.clientCert=certs/client.crt \
+  --set-file falkordb.tls.apiKey=certs/api.key \
+  --set-file falkordb.tls.apiCert=certs/api.crt
 ```
 
 To use user-provided certs **without** client auth:
@@ -359,6 +490,123 @@ helm install sbom-graph ./helm/charts/sbom-graph \
 
 ---
 
+### Option D: cert-manager
+
+With [cert-manager](https://cert-manager.io) installed, the chart can have
+it issue and renew the FalkorDB certificates instead of generating them
+itself. Renewal then needs no `helm upgrade` and no pod restart.
+
+**This is the production default.** The production profile turns it on:
+
+```bash
+./deploy.sh --production --namespace production
+# or, with plain Helm
+helm upgrade --install sbom-graph ./helm/charts/sbom-graph \
+  -f ./helm/charts/sbom-graph/values-production.yaml -f my-values.yaml
+```
+
+To enable it without the profile:
+
+```bash
+# Chart creates its own namespaced CA (self-signed root -> CA -> leaf certs)
+helm upgrade --install sbom-graph ./helm/charts/sbom-graph \
+  --set falkordb.tls.certManager.enabled=true
+
+# Or sign with an existing CA-type issuer (CA, Vault, Venafi, ...)
+helm upgrade --install sbom-graph ./helm/charts/sbom-graph \
+  --set falkordb.tls.certManager.enabled=true \
+  --set falkordb.tls.certManager.issuerRef.name=internal-ca \
+  --set falkordb.tls.certManager.issuerRef.kind=ClusterIssuer
+```
+
+What the chart creates:
+
+| Resource | Secret | Purpose |
+|----------|--------|---------|
+| `Certificate <release>-sbom-graph-falkordb-server` | `<release>-sbom-graph-tls` | FalkorDB server cert (service DNS SANs) |
+| `Certificate <release>-sbom-graph-falkordb-client` | `<release>-sbom-graph-tls-client` | client cert used by every component |
+| `Issuer …-selfsigned`, `Certificate …-ca`, `Issuer …-ca` | `<release>-sbom-graph-ca` | only when `issuerRef.name` is empty |
+
+Pods mount both Secrets through a projected volume with the same file names
+as the other modes (`/tls/ca.crt`, `tls.crt`, `tls.key`, `client.crt`,
+`client.key`), so nothing else changes.
+
+How renewal reaches running processes:
+
+- **FalkorDB** loads its certificates once at start. A `tls-reloader`
+  sidecar in the FalkorDB pod checks every
+  `falkordb.tls.certManager.reloader.intervalSeconds` (default 60) whether
+  the kubelet has updated the files and, if so, runs
+  `CONFIG SET tls-cert-file … tls-key-file … tls-ca-cert-file …`. Redis 7+
+  re-reads the files on that command even when the paths are unchanged, and
+  uses them for new connections. Its log line `tls-reloader: applied
+  certificates` confirms each reload. The sidecar sends the command over a
+  Unix socket shared only with the FalkorDB container (`/run/falkordb`, mode
+  700), not over TLS, so it still works when a renewal changes the CA. It
+  logs in as its own Redis ACL user, `tls-reloader`, which may run
+  `CONFIG SET` and nothing else: it cannot read or write graph data, and it
+  never holds the main FalkorDB password. The chart generates that user's
+  password into the FalkorDB Secret (key `reloader-password`) and reuses it
+  on upgrade; FalkorDB itself is given only its SHA-256. If the new files are unusable (for example a key
+  that does not match its certificate), FalkorDB keeps serving the previous
+  certificate and the sidecar logs `reload failed` and retries each interval.
+- **API, workers, listener** read the client certificate and CA file each
+  time they open a new FalkorDB/Redis connection, so they pick up renewals
+  without a restart. Established connections keep working.
+- The chart-created CA keeps its private key on renewal
+  (`rotationPolicy: Never`), so certificates issued before and after a CA
+  renewal stay valid together.
+- **An external issuer that changes its CA** breaks this overlap. Each pod's
+  files update on the kubelet's own schedule (up to about two minutes apart),
+  and in that window a client holding only the old CA rejects FalkorDB's new
+  certificate, and vice versa, so expect connection errors for a minute or
+  two. To avoid them, have the issuer publish a `ca.crt` that holds both the
+  old and the new CA for the length of the rotation.
+
+Notes:
+
+- The issuer must be CA-based and populate `ca.crt`. ACME issuers (Let's
+  Encrypt) cannot issue these internal certificates.
+- `certManager.enabled` cannot be combined with `falkordb.tls.key`/`cert`.
+- `helm template` needs `--api-versions cert-manager.io/v1`; an install
+  fails with a clear message when cert-manager is missing.
+- On first install, pods wait in `ContainerCreating` for a few seconds
+  until cert-manager has written the Secrets.
+- A third Certificate, `<release>-sbom-graph-sbom-graph-api`, issues the
+  API's HTTPS certificate into `<release>-sbom-graph-tls-api`. Gunicorn's
+  `gthread` worker (the chart default) loads the certificate files for every
+  new connection, so renewals are served without a restart. Other worker
+  classes (`gevent`, `tornado`) load them once per worker and would need one.
+- Switching an existing release from Option A to Option D replaces the
+  chart-generated Secret with cert-manager's. All pods restart once during
+  that upgrade.
+
+### Ingress Backend TLS
+
+With `ingress.enabled` and FalkorDB TLS on, the API serves HTTPS and Traefik
+connects to it over TLS. The chart's `ServersTransport` has Traefik verify
+that connection:
+
+- `serverName` is the API Service name, `<release>-sbom-graph-sbom-graph-api.<namespace>.svc`.
+  Traefik sends it as SNI and rejects a certificate not issued for it.
+- `rootCAs` points at a Secret holding only the chart CA (`<release>-sbom-graph-tls-ca`,
+  or the cert-manager API Secret, whose `ca.crt` the issuer keeps current).
+  Traefik rejects certificates from any other CA.
+- The API serves its own certificate (`/tls/api.crt`), not FalkorDB's, and no
+  longer mounts FalkorDB's server key.
+
+Requirements and checks:
+
+- Traefik must support `rootCAs` in `ServersTransport` (tested with Traefik
+  3.8). For older Traefik set `ingress.backendTLS.legacyRootCAsSecrets=true`.
+  The Secret must be in the release namespace, and Traefik must be able to
+  read Secrets there (the Traefik Helm chart's default RBAC allows it).
+- If Traefik cannot load the CA it logs `Error while loading CA Secret` and
+  returns errors rather than connecting unverified. Check with
+  `kubectl logs -n <traefik-namespace> deploy/traefik | grep -i "CA Secret\|x509"`.
+- `ingress.backendTLS.verify=false` restores the previous unverified
+  transport. Do not use it outside testing.
+
 ## Helm Values Reference
 
 The umbrella chart is located at `helm/charts/sbom-graph/`. Below are the key
@@ -370,18 +618,23 @@ configuration values and their defaults.
 |-------|---------|-------------|
 | `global.internalPrefixes` | `"group:com.acme,name:acme-"` | Comma-separated prefixes to identify internal dependencies |
 | `graphName` | `"acme-corp"` | FalkorDB graph name |
-| `initData.enabled` | `true` | Load demo data (acme-corp) on first install |
+| `initData.enabled` | `false` | Load demo data (acme-corp) after install. Only loads into an empty graph |
+| `initData.reset` | `false` | With `initData.enabled`, wipe a graph that already holds data and reload the demo. Destroys data |
 
 ### FalkorDB
 
 | Value | Default | Description |
 |-------|---------|-------------|
-| `falkordb.image.repository` | `falkordb/falkordb` | FalkorDB container image |
-| `falkordb.image.tag` | `latest` | Image tag |
+| `falkordb.image.repository` | `falkordb/falkordb-server` | FalkorDB container image |
+| `falkordb.image.tag` | `v4.24.1` | Image tag (Redis 8.10.2). Releases from CI pin it by digest |
 | `falkordb.password` | `""` (auto-generated) | FalkorDB password. Leave empty to auto-generate a 32-char random password |
 | `falkordb.persistence.enabled` | `true` | Persist FalkorDB data to a PVC |
 | `falkordb.persistence.size` | `5Gi` | PVC size |
 | `falkordb.persistence.storageClass` | `""` (cluster default) | Storage class name |
+| `falkordb.server.module.resultsetSize` | `"10000"` | Rows per query result (a safety net; the code pages at 5,000 and errors at the cap). Must be above 5000. Also given to every graph client as `FALKORDB_RESULTSET_CAP` |
+| `falkordb.server.module.timeoutDefault` / `timeoutMax` | `"30000"` / `"120000"` | Query timeout in ms for queries that set none, and the largest a client may ask for. A timed-out write is rolled back. `timeoutDefault` must be below 60000, `timeoutMax` at least 60000. See `docs/design/falkordb-query-limits.md` |
+| `falkordb.server.module.maxQueuedQueries` | `"50"` | Queries waiting for a FalkorDB thread before new ones are refused. Raise with replicas |
+| `falkordb.server.clientOutputBufferLimitNormal` | `"256mb 0 0"` | Hard cap on one client's unsent reply; a client over it is disconnected |
 | `falkordb.tls.enabled` | `true` | Enable TLS for FalkorDB connections |
 | `falkordb.tls.requireClientAuth` | `true` | Require mutual TLS (client certificates). When `false`, traffic is encrypted but clients connect without presenting a cert |
 | `falkordb.tls.key` | `""` | PEM-encoded server TLS private key (auto-generates self-signed if empty) |
@@ -389,6 +642,17 @@ configuration values and their defaults.
 | `falkordb.tls.caCert` | `""` | PEM-encoded CA certificate |
 | `falkordb.tls.clientKey` | `""` | PEM-encoded client TLS private key (auto-generates if empty) |
 | `falkordb.tls.clientCert` | `""` | PEM-encoded client TLS certificate |
+| `falkordb.tls.apiKey` / `apiCert` | `""` | User-provided mode: the API's HTTPS key pair, for the API Service names and signed by `caCert`. Required with the ingress unless `ingress.backendTLS.verify=false` |
+| `falkordb.tls.selfSigned.validityDays` | `365` | Lifetime of chart-generated CA, server, client and API certificates |
+| `falkordb.tls.certManager.enabled` | `false` | Issue and renew the certificates with cert-manager ([Option D](#option-d-cert-manager)) |
+| `falkordb.tls.certManager.issuerRef` | `{name: "", kind: Issuer, group: cert-manager.io}` | CA-type Issuer/ClusterIssuer to sign with; empty name = chart creates a namespaced CA |
+| `falkordb.tls.certManager.duration` / `renewBefore` | `2160h` / `360h` | Lifetime and renewal lead time of the server, client and API certificates |
+| `falkordb.tls.certManager.privateKey` | `{algorithm: RSA, size: 2048}` | Leaf (and chart CA) key type |
+| `falkordb.tls.certManager.ca.duration` / `renewBefore` | `87600h` / `720h` | Chart-created CA only |
+| `falkordb.tls.certManager.reloader.intervalSeconds` | `60` | How often FalkorDB's `tls-reloader` sidecar checks for renewed files |
+| `ingress.backendTLS.verify` | `true` | Traefik verifies the API's certificate against the chart CA and the API Service name. `false` restores the old unverified hop |
+| `ingress.backendTLS.legacyRootCAsSecrets` | `false` | Write the deprecated `rootCAsSecrets` field instead of `rootCAs`, for Traefik versions without `rootCAs` |
+| `falkordb.tls.selfSigned.renewBeforeDays` | `30` | An install/upgrade regenerates chart-generated certificates once fewer than this many days remain (must be below `validityDays`) |
 
 ### SBOM Graph API
 
@@ -422,6 +686,18 @@ configuration values and their defaults.
 |-------|---------|-------------|
 | `enrichment.enabled` | `true` | Enable enrichment pipeline |
 | `enrichment.sources` | (varies) | JSON string list of certifier names to enable (e.g. osv, clearlydefined, scorecard, ossindex, depsdev, eol, source_repo) |
+| `enrichment.upstreamLatest.enabled` | `""` | deps.dev upstream-latest lookup for `/reports/dependency-freshness` (`UPSTREAM_LATEST_ENABLED`). Empty follows `enrichment.sources`: on when it includes `depsdev` (or is empty, meaning all), so off with the default sources. `"true"` / `"false"` override. It sends deps.dev the names of external packages that internal latest releases use directly |
+| `enrichment.upstreamLatest.interval` | `"600"` | Seconds between `refresh_upstream_latest` runs (`UPSTREAM_LATEST_INTERVAL`) |
+| `enrichment.upstreamLatest.ttl` | `"86400"` | Seconds before a package is asked again (`UPSTREAM_LATEST_TTL`) |
+| `enrichment.upstreamLatest.batch` | `"200"` | deps.dev calls per run (`UPSTREAM_LATEST_BATCH`) |
+| `enrichment.upstreamLatest.runSeconds` | `"240"` | Wall-time budget per run, capped at 250 (`UPSTREAM_LATEST_RUN_SECONDS`) |
+| `enrichment.upstreamLatest.rate` | `"60"` | deps.dev calls per minute for this task (`UPSTREAM_LATEST_RATE`) |
+| `enrichment.upstreamLatest.internalBatch` | `"500"` | Internal projects recomputed per run (`UPSTREAM_LATEST_INTERNAL_BATCH`) |
+| `enrichment.freshnessRows.enabled` | `"true"` | Precompute the rows of `/reports/dependency-freshness` (`FRESHNESS_ROWS_ENABLED`); graph-only, no outbound calls |
+| `enrichment.freshnessRows.interval` | `"600"` | Seconds between `refresh_freshness_rows` runs (`FRESHNESS_ROWS_INTERVAL`). Must be below `sbomGraphApi.freshnessPrecomputedMaxAge` (the chart refuses otherwise). Each run rewrites every row, so FalkorDB's save rules make an RDB save about every run: allow memory headroom of about the graph's size for its copy-on-write, or lengthen the interval |
+| `enrichment.freshnessRows.runSeconds` | `"600"` | Wall-time budget per run, at most 780 (`FRESHNESS_ROWS_RUN_SECONDS`) |
+| `enrichment.freshnessRows.batch` | `"100"` | Consumer project names per write batch (`FRESHNESS_ROWS_BATCH`). The chart refuses `interval`, `runSeconds` or `batch` that is not a whole number of 1 or more |
+| `sbomGraphApi.freshnessPrecomputedMaxAge` | `"21600"` | The report uses precomputed rows at most this many seconds old, else runs the live query; `"0"` turns them off (`FRESHNESS_PRECOMPUTED_MAX_AGE`); the chart refuses anything but a whole number of 0 or more |
 | `enrichment.trustScore.enabled` | `true` | Enable trust score computation |
 | `enrichment.trustScore.interval` | `"7200"` | Trust score propagation interval (seconds) |
 | `enrichment.trustScore.alertThreshold` | `"4.0"` | Effective score below which WARNING-level logs are emitted |
@@ -456,7 +732,7 @@ requirements (e.g., sharing the webhook secret with an external system).
 ### Quick Start (Minimal Configuration)
 
 Build images and deploy with all defaults (self-signed TLS, auto-generated
-secrets, demo data loaded):
+secrets; `deploy.sh` turns on the demo data, which loads only into an empty graph):
 
 ```bash
 # Build images and update Helm tags (recommended)
@@ -562,8 +838,14 @@ kubectl create namespace sbom-graph
 
 helm install sbom-graph ./helm/charts/sbom-graph \
   -n sbom-graph \
+  -f ./helm/charts/sbom-graph/values-production.yaml \
   -f my-values.yaml
 ```
+
+The production profile has cert-manager issue the FalkorDB certificates
+([Option D](#option-d-cert-manager)), so install cert-manager in the cluster
+first. List `my-values.yaml` after the profile so your values win; to sign
+with an existing CA issuer, set `falkordb.tls.certManager.issuerRef` there.
 
 ### 4. Expose the Service
 
@@ -590,7 +872,8 @@ that preserve persistent volumes and auto-generated secrets across upgrades.
 |------|---------|-------------|
 | `--namespace NS` | `sbom-graph` | Kubernetes namespace (also `NAMESPACE` env var) |
 | `--release NAME` | `sbom-graph` | Helm release name (also `RELEASE` env var) |
-| `--values FILE` | — | Additional Helm values file for overrides |
+| `--production` | — | Apply the production profile (`values-production.yaml`): FalkorDB certificates from cert-manager, which must be installed. Checked before Helm runs. |
+| `--values FILE` | — | Additional Helm values file for overrides (applied after `--production`) |
 | `--dry-run` | — | Run `helm upgrade --dry-run` to preview changes |
 
 ### How it works
@@ -619,8 +902,13 @@ that preserve persistent volumes and auto-generated secrets across upgrades.
 
 ```bash
 ./release.sh --registry ghcr.io/myorg --push
-./deploy.sh --namespace production --values prod-overrides.yaml
+./deploy.sh --production --namespace production --values prod-overrides.yaml
 ```
+
+Because `deploy.sh` uses `--reuse-values`, a release first deployed with
+`--production` keeps cert-manager on later runs without the flag. Moving an
+existing release from self-signed certificates to cert-manager restarts
+every pod once.
 
 ### Volume preservation
 
@@ -765,6 +1053,29 @@ SCA scans complete. To set this up:
 
 ## Upgrading
 
+> **Breaking change (FalkorDB TLS host-name check, CWE-297):** with
+> `falkordb.tls.enabled`, the API, workers and the init-data job now check
+> that FalkorDB's certificate names the host they connect to. Before this
+> release they accepted any certificate the CA had signed. The chart's
+> default host (`<release>-falkordb.<namespace>.svc.cluster.local`) is in the
+> chart-generated and cert-manager certificates, so default installs need
+> nothing. If you set `falkordb.connectHost`, its name must be in the
+> server certificate's SANs. A ClusterIP host still needs mutual TLS, as
+> before.
+
+> **Breaking change (session revocation, threat model S7):** with LDAP
+> sign-in, every API token must be re-created after this upgrade. Tokens
+> created before it carry no directory identity and are refused (`401`).
+> Everyone also signs in again once. See `sbom-graph-api/README.md`,
+> "Leaver detection".
+
+> **Changed defaults:** `initData.enabled` is now `false` (the chart no
+> longer loads demo data unless asked; `deploy.sh` still asks for it outside
+> `--production`), and the demo loader never wipes a graph that already holds
+> data unless `initData.reset=true`. Outside Helm, the API's default graph
+> name is now `acme-corp`, the same as the workers; set
+> `FALKORDB_GRAPH_NAME=acme_corp` if you relied on the old API default.
+
 ### Using `release.sh` and `deploy.sh` (Recommended)
 
 The simplest upgrade path uses the release and deploy scripts together.
@@ -791,7 +1102,7 @@ For a remote registry:
 
 ```bash
 ./release.sh --registry ghcr.io/myorg --push
-./deploy.sh --namespace production
+./deploy.sh --production --namespace production
 ```
 
 ### Manual upgrade
@@ -803,8 +1114,101 @@ helm upgrade sbom-graph ./helm/charts/sbom-graph
 ```
 
 - Secrets are preserved automatically across upgrades (via `lookup`).
-- Self-signed TLS certificates are reused, not regenerated.
+- Self-signed TLS certificates are reused until fewer than
+  `falkordb.tls.selfSigned.renewBeforeDays` remain, then regenerated and all
+  pods using them are rolled (see [Renewal](#renewal)).
+- Upgrading to chart 0.1.16 regenerates the self-signed certificates once,
+  to add the API's own HTTPS certificate, so every pod restarts once.
+  With user-provided certificates and the ingress enabled, add
+  `falkordb.tls.apiKey`/`apiCert` first ([Option C](#option-c-user-provided-certificates));
+  the upgrade fails with a message naming them otherwise.
 - If you pass new `--set` values, they take precedence.
+
+#### Upgrading to server-side sign-in sessions (threat model S7)
+
+Sign-out, disabling or deleting a user, and password changes now end every
+copy of a browser session at once. This release changes sign-in behaviour:
+
+- **Everyone signs in again** after the upgrade: sessions from before it are
+  not recognised. API tokens keep working.
+- **A sign-in lasts at most 12 hours** (`sbomGraphApi.auth.sessionMaxHours`,
+  `SESSION_MAX_HOURS`), even while in use; the cookie still expires after 8
+  idle hours.
+- **Browser sign-in no longer sets a refresh-token cookie.**
+- **`GET /auth/logout` returns `405`.** Sign out with the page's Logout button
+  (a `POST` from the same site). Scripts must `POST` with an `Origin` header
+  matching the site.
+- **One API replica only.** Login sessions live in the per-pod SQLite token
+  database, so the chart refuses `sbomGraphApi.replicas` above 1.
+- **LDAP:** set `sbomGraphApi.auth.ldap.bindDn` if users removed from the
+  directory or its groups should lose access within a minute; without it,
+  they keep access until their session ends (at most 8 hours). During a
+  directory outage, users last seen active keep access for
+  `statusStaleSeconds` (default 300), then are signed out until it recovers.
+  LDAP connections now time out after 3 seconds (`connectTimeoutSeconds`,
+  `receiveTimeoutSeconds`).
+
+The token database gains a `login_sessions` table and two columns on the
+first start; nothing existing is changed.
+
+#### Upgrading FalkorDB from v4.18.11 to v4.24.1
+
+The chart's FalkorDB image moved to `falkordb/falkordb-server:v4.24.1` on
+2026-12-30. It includes Redis 8.10.2 and with it the Redis 8.6.6 security fixes
+(an ACL key-permission bypass, a TLS use-after-free and RDB-loading memory
+corruption) that v4.18.11's Redis 8.6.3 lacked.
+
+- **Forward:** v4.24.1 loads data saved by v4.18.11 (nodes, relationships and
+  indexes; tested with a read-only root filesystem as UID 999).
+- **No rollback by image alone:** v4.18.11 cannot load data saved by v4.24.1.
+  It exits with `Fatal error loading the DB`. Take a backup first
+  ([FalkorDB backup and restore](docs/falkordb-backup-and-restore.md)); to go
+  back, restore that backup together with the old image.
+- The per-component users below work on both versions.
+
+#### Upgrading to per-component FalkorDB users
+
+From this chart revision, with the bundled FalkorDB each component logs in
+to FalkorDB as its own Redis ACL user (`sbom-api`, `sbom-enrichment`,
+`sbom-ingest`, `sbom-beat`, `sbom-listener`, `sbom-init`, plus `probe` and
+`admin`), and the Redis `default` user is turned off
+([design](docs/design/e4-s2-falkordb-acl-users.md)). On `helm upgrade`:
+
+- The chart generates a password for each new user and keeps it across later
+  upgrades. The old shared `password` key is dropped from the
+  `<release>-falkordb` Secret and is no longer accepted: every pod had it,
+  including the internet-facing release listener, so it is not re-used.
+- FalkorDB restarts (it uses the `Recreate` strategy) and every client
+  Deployment rolls, because their environment changes. Expect a short
+  outage of ingest and enrichment while that happens; queued Celery tasks
+  and the graph are kept.
+- With `falkordb.existingSecret`, add the new keys to your Secret first
+  (listed in `values.yaml` under `existingSecret`), or FalkorDB refuses to
+  start. For each component `c`:
+  `printf %s "$PW" | sha256sum | cut -d' ' -f1` gives `c-password-sha256`.
+- Operator commands inside the FalkorDB pod (backups, `INFO`, `BGSAVE`) now
+  use the `admin` user:
+  `kubectl exec deploy/sbom-graph-falkordb -c falkordb -- redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key --user admin INFO persistence`
+  (the container's `REDISCLI_AUTH` holds the admin password, so none is
+  typed or shown in process listings).
+- FalkorDB and every client pod carry a `checksum/falkordb-credentials`
+  annotation, so a credentials change rolls them all together.
+- GitOps (`helm template | kubectl apply`, Argo CD, Flux): helm cannot read
+  the previous Secret there, so the chart would generate new passwords on
+  every render and restart every FalkorDB client. Create the Secret yourself
+  (for example with External Secrets or Sealed Secrets) and set
+  `falkordb.existingSecret`.
+- To keep the old shared password instead, set `falkordb.acl.enabled=false`.
+  The bundled FalkorDB is then given that password only as a SHA-256 hash
+  (`--user default on "#<hash>"`, no longer `--requirepass`), so with
+  `falkordb.existingSecret` your Secret must also hold `password-sha256`
+  (`printf %s "$PW" | sha256sum | cut -d' ' -f1`), or FalkorDB refuses to
+  start. An external FalkorDB (`falkordb.enabled=false`) is unaffected: the
+  chart cannot configure its users, so components keep using `password`.
+- The ingest worker now runs `celery -A sbom_graph_enrichment.ingest_app`,
+  which runs only the ingest tasks and drops any other message on the
+  `ingest` queue. Ingest jobs no longer report `STARTED`: their state goes
+  from `PENDING` to `SUCCESS` or `FAILURE`.
 
 To upgrade images after a rebuild:
 
@@ -870,6 +1274,10 @@ helm upgrade sbom-graph ./helm/charts/sbom-graph
 
 - **Self-signed mode:** Ensure the CA certificate is being mounted correctly.
   Check `kubectl describe pod <api-pod>` and look for the `tls-ca` volume mount.
+- **Every component failing at once:** the chart-generated certificates have
+  probably expired. Check the `sbom-graph.io/tls-not-after` annotation (see
+  [Renewal](#renewal)) and run `helm upgrade`, which regenerates them and
+  rolls all pods.
 - **User-provided certs:** Verify the SAN names match the FalkorDB service DNS
   name (`<release>-falkordb.<namespace>.svc`).
 
@@ -900,20 +1308,29 @@ kubectl get secret sbom-graph-tls -o jsonpath='{.data.ca\.crt}' | base64 -d > /t
 kubectl get secret sbom-graph-tls -o jsonpath='{.data.client\.crt}' | base64 -d > /tmp/client.crt
 kubectl get secret sbom-graph-tls -o jsonpath='{.data.client\.key}' | base64 -d > /tmp/client.key
 
-# Connect with mTLS
+# Connect with mTLS.  The password goes in REDISCLI_AUTH, not -a, so it is
+# not visible in process listings.
+export REDISCLI_AUTH="$(kubectl get secret sbom-graph-falkordb -o jsonpath='{.data.admin-password}' | base64 -d)"
 redis-cli -h 127.0.0.1 -p 6379 --tls \
   --cacert /tmp/ca.crt \
   --cert /tmp/client.crt \
   --key /tmp/client.key \
-  -a "$(kubectl get secret sbom-graph-falkordb -o jsonpath='{.data.password}' | base64 -d)"
+  --user admin
 ```
+
+With per-component ACL users (the default with the bundled FalkorDB), log in
+as `admin` as above, or as a component's own user to see exactly what that
+component may do (for example `--user sbom-listener` with
+`{.data.listener-password}` in `REDISCLI_AUTH`). With
+`falkordb.acl.enabled=false` or an external FalkorDB, drop `--user` and use
+`{.data.password}`.
 
 If `requireClientAuth` is `false`, omit `--cert` and `--key`:
 
 ```bash
 redis-cli -h 127.0.0.1 -p 6379 --tls \
   --cacert /tmp/ca.crt \
-  -a "$(kubectl get secret sbom-graph-falkordb -o jsonpath='{.data.password}' | base64 -d)"
+  --user admin
 ```
 
 ### PVC pending (no storage provisioner)

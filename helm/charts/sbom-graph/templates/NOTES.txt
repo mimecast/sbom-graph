@@ -12,10 +12,27 @@ Components:
 {{- if .Values.falkordb.tls.enabled }}
 
 TLS: Enabled
-{{- if include "sbom-graph.tls.isProvided" . }}
+{{- if include "sbom-graph.tls.certManager" . }}
+  Certificates: cert-manager (server Secret {{ include "sbom-graph.tls.secretName" . }}, client Secret {{ include "sbom-graph.tls.clientSecretName" . }}, API Secret {{ include "sbom-graph.tls.apiSecretName" . }})
+  Issuer:       {{ with .Values.falkordb.tls.certManager.issuerRef }}{{ if .name }}{{ .kind | default "Issuer" }}/{{ .name }}{{ else }}chart-created CA (Issuer {{ include "sbom-graph.fullname" $ }}-ca){{ end }}{{ end }}
+  Renewal:      automatic, {{ .Values.falkordb.tls.certManager.renewBefore }} before expiry; FalkorDB reloads via its
+                tls-reloader sidecar.  Check: kubectl get certificate -n {{ .Release.Namespace }}
+{{- else if include "sbom-graph.tls.isProvided" . }}
   Certificates: User-provided (stored in Secret {{ include "sbom-graph.tls.secretName" . }})
 {{- else }}
   Certificates: Auto-generated self-signed (stored in Secret {{ include "sbom-graph.tls.secretName" . }})
+  Expires:      {{ include "sbom-graph.tls.notAfter" . | int64 | date "2006-01-02" }} UTC{{ if include "sbom-graph.tls.reuseExisting" . }} (reused){{ else }} (newly generated; all pods using them are rolled){{ end }}
+  Renewal:      run `helm upgrade` within {{ .Values.falkordb.tls.selfSigned.renewBeforeDays }} days of that date; the chart
+                then regenerates the certificates.  If no upgrade runs before
+                the expiry, every component loses its FalkorDB connection.
+{{- end }}
+{{- if and .Values.ingress.enabled .Values.sbomGraphApi.enabled }}
+{{- $bt := .Values.ingress.backendTLS | default dict }}
+{{- if ternary $bt.verify true (hasKey $bt "verify") }}
+  Ingress hop:  Traefik verifies the API certificate ({{ include "sbom-graph.sbomGraphApi.serverName" . }}, CA Secret {{ include "sbom-graph.tls.caSecretName" . }})
+{{- else }}
+  Ingress hop:  WARNING ingress.backendTLS.verify=false: Traefik does not verify the API certificate
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -26,11 +43,32 @@ Init Data: The acme-corp demo graph will be loaded into FalkorDB after deploymen
 
 ─── Retrieving auto-generated secrets ───
 
+{{- if and (include "sbom-graph.falkordb.aclEnabled" .) .Values.falkordb.password }}
+WARNING: falkordb.password is set but is not used: each component has its own
+FalkorDB ACL user and generated password.  Remove it from your values, or set
+falkordb.acl.enabled=false to keep one shared password.
+{{- end }}
+{{- if not .Values.falkordb.existingSecret }}
+NOTE: FalkorDB passwords are kept across upgrades by reading the existing
+Secret (helm lookup).  Where lookup returns nothing (helm template | kubectl
+apply, Argo CD, Flux), every render generates new passwords and every
+FalkorDB client restarts.  For GitOps, create the Secret yourself and set
+falkordb.existingSecret.
+{{- end }}
+{{- if include "sbom-graph.falkordb.aclEnabled" . }}
+FalkorDB admin password (Redis ACL user "admin"; each component has its own
+user and password in the same Secret, see GETTING_STARTED.md):
+
+  kubectl get secret {{ include "sbom-graph.falkordb.secretName" . }} \
+    -n {{ .Release.Namespace }} \
+    -o jsonpath='{.data.admin-password}' | base64 -d; echo
+{{- else }}
 FalkorDB password:
 
   kubectl get secret {{ include "sbom-graph.falkordb.secretName" . }} \
     -n {{ .Release.Namespace }} \
     -o jsonpath='{.data.password}' | base64 -d; echo
+{{- end }}
 
 Webhook HMAC secret (generate once, configure in Sonatype Lifecycle Admin → Webhooks):
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from unittest.mock import MagicMock, patch
 
 import httpx
@@ -142,16 +143,22 @@ class TestCreatePersistence:
         monkeypatch.setenv("FALKORDB_SSL", "true")
         monkeypatch.setenv("FALKORDB_CACERTS", "/tls/ca.crt")
         monkeypatch.setenv("INTERNAL_PREFIXES", "group:com.acme")
+        monkeypatch.delenv("FALKORDB_USERNAME", raising=False)
 
         mock_cls.parse_internal_prefixes.return_value = ["group:com.acme"]
 
         create_persistence()
 
+        # Requirement changed (docs/design/e4-s2-falkordb-acl-users.md): each
+        # component now authenticates as its own Redis ACL user, so
+        # create_persistence also passes FALKORDB_USERNAME (None when unset,
+        # meaning the default user).
         mock_cls.assert_called_once_with(
             host="redis.example.com",
             port=6380,
             graph_name="test-graph",
             password="s3cret",
+            username=None,
             ssl=True,
             ssl_ca_certs="/tls/ca.crt",
             ssl_certfile=None,
@@ -160,9 +167,7 @@ class TestCreatePersistence:
         )
 
     @patch("sbom_graph_enrichment.persistence_helpers.Persistence")
-    def test_ssl_ca_certs_from_env(
-        self, mock_cls: MagicMock, monkeypatch
-    ) -> None:  # type: ignore[no-untyped-def]
+    def test_ssl_ca_certs_from_env(self, mock_cls: MagicMock, monkeypatch) -> None:  # type: ignore[no-untyped-def]
         monkeypatch.setenv("FALKORDB_PASSWORD", "s3cret")
         monkeypatch.setenv("FALKORDB_CACERTS", "/custom/ca.pem")
 
@@ -198,3 +203,39 @@ class TestCreatePersistence:
 
         mock_cls.assert_called_once()
         assert mock_cls.call_args.kwargs["password"] == ""
+
+
+class TestWorkerProcessInitIndexes:
+    """Each worker process creates the graph indexes once at start-up.
+
+    Requirement (2026-12-30): before this nothing in production called
+    ``Persistence.create_indexes``, so a deployed graph had no indexes. A
+    failure is logged and never stops the worker: indexes affect speed only.
+    """
+
+    def setup_method(self) -> None:
+        _reset_persistence()
+
+    def teardown_method(self) -> None:
+        _reset_persistence()
+
+    @patch("sbom_graph_enrichment.persistence_helpers.create_persistence")
+    def test_signal_creates_indexes(self, mock_create: MagicMock) -> None:
+        pers = MagicMock(name="persistence")
+        mock_create.return_value = pers
+        _on_worker_process_init()
+        pers.create_indexes.assert_called_once_with()
+
+    @patch("sbom_graph_enrichment.persistence_helpers.create_persistence")
+    def test_index_failure_is_logged_not_raised(
+        self, mock_create: MagicMock, caplog
+    ) -> None:
+        pers = MagicMock(name="persistence")
+        pers.create_indexes.side_effect = RuntimeError("connection refused")
+        mock_create.return_value = pers
+        with caplog.at_level(logging.ERROR):
+            _on_worker_process_init()
+        assert get_persistence() is pers
+        records = [r for r in caplog.records if "indexes" in r.getMessage()]
+        # The redaction layer renders the traceback to exc_text.
+        assert records and (records[0].exc_info or records[0].exc_text)

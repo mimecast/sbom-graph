@@ -18,7 +18,7 @@
         <div class="nav-links">
             <a href="/auth/tokens">&larr; Back to Tokens</a>
             <a href="/">API Home</a>
-            <a href="/auth/logout">Logout</a>
+            {% include "_logout_form.html" %}
         </div>
 
         <h1>Create API Token</h1>
@@ -28,6 +28,9 @@
             <h3>Token Created Successfully!</h3>
             <p>Your new API token has been created. Copy it now - you won't be able to see it again.</p>
             <div class="token-display" id="tokenValue">{{ created_token }}</div>
+            {% if created_scopes %}
+            <p>Scopes: {% for scope in created_scopes %}<code>{{ scope }}</code>{% if not loop.last %}, {% endif %}{% endfor %}</p>
+            {% endif %}
             <button class="btn" onclick="copyToken()">Copy to Clipboard</button>
             <div class="warning">
                 <strong>Important:</strong> Store this token securely. It cannot be retrieved again after you leave this page.
@@ -70,9 +73,38 @@
                         <option value="90" selected>90 days</option>
                         <option value="180">180 days</option>
                         <option value="365">1 year</option>
-                        <option value="">Never (not recommended)</option>
                     </select>
-                    <div class="help-text">Tokens should expire for security. Default: 90 days</div>
+                    <div class="help-text">Every token expires, after at most 1 year. Default: 90 days</div>
+                    {% if capped_at_session_end %}
+                    <div class="help-text"><strong>This server signs in with LDAP without a directory service account, so a token created here expires when your sign-in session ends (at most 8 hours from sign-in), whatever you choose above.</strong></div>
+                    {% endif %}
+                </div>
+
+                <div class="warning">
+                    <strong>Note:</strong> a token created here is revoked when the browser session that created it is signed out:
+                    when you sign out, change your password, or an administrator disables your account or resets your password.
+                    It is not revoked when that session simply expires. For a long-lived token (CI jobs), create it from a session
+                    you will not sign out of, and expect to create it again after a password change.
+                </div>
+
+                <div class="form-group">
+                    <span class="form-label">Scopes</span>
+                    {% for scope in available_scopes %}
+                    <div class="checkbox-group">
+                        <input type="checkbox" id="scope_{{ scope }}" name="scopes" value="{{ scope }}"
+                               {% if scope in default_scopes %}checked{% endif %}>
+                        <label for="scope_{{ scope }}" style="margin-bottom: 0;"><code>{{ scope }}</code></label>
+                    </div>
+                    {% endfor %}
+                    <div class="help-text">
+                        Grant only what the token needs. <code>read</code>: GET requests;
+                        <code>ingest</code>: SBOM upload and enrichment;
+                        <code>annotate</code>: policy annotations and contacts;
+                        <code>vex</code>: VEX upload (VEX authors and admins);
+                        <code>admin</code>: admin endpoints (admins).
+                        Only the scopes you hold are shown, and a scope stops working if you lose the right behind it.
+                        Nothing ticked means <code>read</code>.
+                    </div>
                 </div>
 
                 <div class="btn-group">

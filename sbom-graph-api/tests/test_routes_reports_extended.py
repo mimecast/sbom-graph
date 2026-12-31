@@ -233,9 +233,7 @@ class TestBipartiteReportEndpoint:
     def test_recency_filter_not_latest_or_prev(self, client):
         with patch("sbom_graph_api.routes.reports.dependencies.get_falkordb_service") as m:
             m.return_value = self._mock_service()
-            response = client.get(
-                "/reports/bipartite/lib?format=json&recency=not_latest_or_prev"
-            )
+            response = client.get("/reports/bipartite/lib?format=json&recency=not_latest_or_prev")
             data = response.get_json()
             assert [r["dependant_project"] for r in data["data"]] == ["app-y"]
 
@@ -567,15 +565,21 @@ class TestVersionDependenciesEndpoint:
             m.return_value = self._mock_service(
                 ["1.0.0"],
                 [
-                    {"depth": 1, "dependency_project": "alpha", "dependency_version": "1.0",
-                     "is_internal": False},
-                    {"depth": 1, "dependency_project": "beta", "dependency_version": "2.0",
-                     "is_internal": False},
+                    {
+                        "depth": 1,
+                        "dependency_project": "alpha",
+                        "dependency_version": "1.0",
+                        "is_internal": False,
+                    },
+                    {
+                        "depth": 1,
+                        "dependency_project": "beta",
+                        "dependency_version": "2.0",
+                        "is_internal": False,
+                    },
                 ],
             )
-            response = client.get(
-                "/reports/version-dependencies/proj/1.0.0?format=json&name=alpha"
-            )
+            response = client.get("/reports/version-dependencies/proj/1.0.0?format=json&name=alpha")
             data = response.get_json()
             assert [d["dependency_project"] for d in data["data"]] == ["alpha"]
 
@@ -584,8 +588,14 @@ class TestVersionDependenciesEndpoint:
         with patch("sbom_graph_api.routes.reports.dependencies.get_falkordb_service") as m:
             m.return_value = self._mock_service(
                 ["1.0.0"],
-                [{"depth": 1, "dependency_project": "alpha", "dependency_version": "1.0",
-                  "is_internal": False}],
+                [
+                    {
+                        "depth": 1,
+                        "dependency_project": "alpha",
+                        "dependency_version": "1.0",
+                        "is_internal": False,
+                    }
+                ],
             )
             response = client.get("/reports/version-dependencies/proj/1.0.0?name=alpha")
             html = response.data.decode("utf-8")
@@ -656,7 +666,75 @@ class TestCentralityEndpoint:
     def _mock_service(self, data=None):
         mock = MagicMock()
         mock.get_internal_centrality.return_value = data or []
+        # Requirement changed 2026-12-30 (centrality modes, query-limits audit
+        # row 19): totals come from the service over every row, not from the
+        # page, so the mock provides them.
+        rows = data or []
+        mock.get_internal_centrality_stats.return_value = {
+            "total": len(rows),
+            "total_in": sum(r.get("inDegree", 0) for r in rows),
+            "total_out": sum(r.get("outDegree", 0) for r in rows),
+            "max_in": max((r.get("inDegree", 0) for r in rows), default=0),
+            "max_out": max((r.get("outDegree", 0) for r in rows), default=0),
+        }
         return mock
+
+    def test_default_mode_is_latest(self, client):
+        with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as m:
+            m.return_value = self._mock_service([])
+            response = client.get("/reports/centrality?format=json")
+            assert response.get_json()["mode"] == "latest"
+            assert m.return_value.get_internal_centrality.call_args.kwargs["mode"] == "latest"
+            assert m.return_value.get_internal_centrality_stats.call_args.kwargs["mode"] == "latest"
+
+    def test_library_mode_is_passed_through(self, client):
+        with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as m:
+            m.return_value = self._mock_service([])
+            response = client.get("/reports/centrality?mode=library")
+            assert response.status_code == 200
+            assert m.return_value.get_internal_centrality.call_args.kwargs["mode"] == "library"
+            assert "Whole library" in response.get_data(as_text=True)
+
+    def test_unknown_mode_is_refused_with_a_fixed_message(self, client):
+        with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as m:
+            m.return_value = self._mock_service([])
+            response = client.get("/reports/centrality?mode=<script>")
+            assert response.status_code == 400
+            assert "<script>" not in response.get_data(as_text=True)
+            m.return_value.get_internal_centrality.assert_not_called()
+
+    def test_stats_come_from_the_whole_set_not_the_page(self, client):
+        rows = [{"inDegree": 1, "outDegree": 1, "project_name": "a", "version_name": "1"}]
+        with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as m:
+            m.return_value = self._mock_service(rows)
+            m.return_value.get_internal_centrality_stats.return_value = {
+                "total": 4321,
+                "total_in": 9,
+                "total_out": 8,
+                "max_in": 7,
+                "max_out": 6,
+            }
+            stats = client.get("/reports/centrality?format=json&limit=1").get_json()["stats"]
+            assert stats["total_libraries"] == 4321
+            assert stats["max_in_degree"] == 7
+
+    def test_drill_down_links_encode_names(self, client):
+        rows = [
+            {
+                "inDegree": 2,
+                "outDegree": 1,
+                "project_name": "a/b",
+                "project_group": "g",
+                "version_name": "1.0#x",
+                "dependant_versions": 2,
+                "versions": 1,
+            }
+        ]
+        with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as m:
+            m.return_value = self._mock_service(rows)
+            html = client.get("/reports/centrality").get_data(as_text=True)
+            assert "/visualizations/dependants-multi/a%2Fb/1.0%23x" in html
+            assert "/visualizations/dependants-multi/a/b/" not in html
 
     def test_html_format(self, client):
         with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as m:
@@ -758,9 +836,7 @@ class TestPurlCoverageEndpoint:
 
     def test_html_format(self, client):
         with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as m:
-            m.return_value = self._mock_service(
-                {"total": 10, "with_purl": 7, "without_purl": 3}
-            )
+            m.return_value = self._mock_service({"total": 10, "with_purl": 7, "without_purl": 3})
             response = client.get("/reports/purl-coverage")
             assert response.status_code == 200
             html = response.data.decode("utf-8")
@@ -769,9 +845,7 @@ class TestPurlCoverageEndpoint:
 
     def test_json_format(self, client):
         with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as m:
-            m.return_value = self._mock_service(
-                {"total": 10, "with_purl": 7, "without_purl": 3}
-            )
+            m.return_value = self._mock_service({"total": 10, "with_purl": 7, "without_purl": 3})
             response = client.get("/reports/purl-coverage?format=json")
             assert response.status_code == 200
             data = response.get_json()
@@ -782,9 +856,7 @@ class TestPurlCoverageEndpoint:
 
     def test_excel_format(self, client):
         with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as m:
-            m.return_value = self._mock_service(
-                {"total": 0, "with_purl": 0, "without_purl": 0}
-            )
+            m.return_value = self._mock_service({"total": 0, "with_purl": 0, "without_purl": 0})
             response = client.get("/reports/purl-coverage?format=excel")
             assert response.status_code == 200
             assert "spreadsheetml" in response.content_type
@@ -836,7 +908,15 @@ class TestUnreleasedInProdEndpoint:
 
 
 class TestDependencyFreshnessEndpoint:
-    """Tests for /reports/dependency-freshness endpoint."""
+    """Tests for /reports/dependency-freshness?scope=all (the fleet view).
+
+    Rule-14 note: the requirement moved. The default view of this report is
+    now the latest-scope comparison with the upstream latest (design
+    docs/design/dependency-freshness-upstream.md §2 decision 3), and the
+    fleet view these tests cover is ``scope=all``, so each request below
+    names ``scope=all``. The latest scopes are tested in
+    tests/test_dependency_freshness_report.py.
+    """
 
     def _row(self):
         return {
@@ -859,7 +939,7 @@ class TestDependencyFreshnessEndpoint:
     def test_html_format(self, client):
         with patch("sbom_graph_api.routes.reports.dependencies.get_falkordb_service") as m:
             m.return_value = self._mock_service([self._row()])
-            response = client.get("/reports/dependency-freshness")
+            response = client.get("/reports/dependency-freshness?scope=all")
             assert response.status_code == 200
             html = response.data.decode("utf-8")
             assert "libx" in html
@@ -868,7 +948,7 @@ class TestDependencyFreshnessEndpoint:
     def test_json_format(self, client):
         with patch("sbom_graph_api.routes.reports.dependencies.get_falkordb_service") as m:
             m.return_value = self._mock_service([self._row()])
-            response = client.get("/reports/dependency-freshness?format=json")
+            response = client.get("/reports/dependency-freshness?scope=all&format=json")
             assert response.status_code == 200
             data = response.get_json()
             assert data["report_type"] == "dependency-freshness"
@@ -879,14 +959,14 @@ class TestDependencyFreshnessEndpoint:
     def test_excel_format(self, client):
         with patch("sbom_graph_api.routes.reports.dependencies.get_falkordb_service") as m:
             m.return_value = self._mock_service([])
-            response = client.get("/reports/dependency-freshness?format=excel")
+            response = client.get("/reports/dependency-freshness?scope=all&format=excel")
             assert response.status_code == 200
             assert "spreadsheetml" in response.content_type
 
     def test_empty(self, client):
         with patch("sbom_graph_api.routes.reports.dependencies.get_falkordb_service") as m:
             m.return_value = self._mock_service([])
-            response = client.get("/reports/dependency-freshness")
+            response = client.get("/reports/dependency-freshness?scope=all")
             assert response.status_code == 200
             assert b"No data found" in response.data
 

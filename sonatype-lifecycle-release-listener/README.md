@@ -42,11 +42,12 @@ Set the following environment variables:
 | `SONATYPE_USERNAME` | SonaType Lifecycle username | Required |
 | `SONATYPE_PASSWORD` | SonaType Lifecycle password | Required |
 | `SONATYPE_HOST` | SonaType API base URL (optional) | (empty) |
-| `SONATYPE_CACERTS` | Path to CA certificates file | `certs/ca_bundle.pem` |
+| `SONATYPE_CACERTS` | Path to the CA bundle that verifies Sonatype's certificate. Must not be empty: an empty value is refused rather than turning verification off | `certs/ca_bundle.pem` |
 | `FALKORDB_HOST` | FalkorDB host | (empty) |
 | `FALKORDB_PORT` | FalkorDB port | `6379` |
 | `FALKORDB_GRAPH_NAME` | FalkorDB graph name | `acme-corp` |
 | `FALKORDB_PASSWORD` | FalkorDB password (optional) | (empty) |
+| `FALKORDB_USERNAME` | Redis ACL user (the chart sets the broker-only `sbom-listener`; empty = `default` user) | (empty) |
 | `FALKORDB_CACERTS` | CA cert path for FalkorDB TLS | `certs/ca_bundle.pem` |
 | `INTERNAL_PREFIXES` | Comma-separated `field:prefix` pairs for INTERNAL label assignment (e.g., `"group:com.acme,name:acme-"`) | (empty) |
 | `FLASK_DEBUG` | Enable Flask debug mode | `false` |

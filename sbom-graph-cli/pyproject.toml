@@ -1,6 +1,6 @@
 [project]
 name = "sbom-graph-cli"
-version = "1.0.1"
+version = "2.0.0"
 description = "CLI for sbom-graph API"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -38,6 +38,12 @@ select = ["E", "F", "I", "N", "W", "UP"]
 dev = [
     "mypy>=1.19.1",
     "pylint>=4.0.5",
-    "pytest>=8.0.0",
+    "pytest>=9.0.3",  # 9.0.3 fixes GHSA-6w46-j5rx-g56g (insecure tmpdir)
     "pytest-cov>=4.0.0",
 ]
+
+[tool.coverage.report]
+# CI coverage gate (scripts/ci/check-project.sh). Set a little below the
+# coverage measured on 2026-12-30; raise it as coverage improves, never lower
+# it to make a build pass (root AGENTS.md rule 13).
+fail_under = 95

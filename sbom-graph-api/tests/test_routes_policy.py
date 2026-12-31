@@ -101,7 +101,9 @@ class TestCreatePolicyAnnotation:
                     "purl": "pkg:maven/org.example/lib@1.0",
                     "type": "hold",
                     "justification": "Under review",
-                    "expires_at": "2025-12-31T23:59:59Z",
+                    # Requirement moved (threat model L2, 2026-12-30): expires_at
+                    # must be in the future, so the old fixed 2025 date is refused.
+                    "expires_at": "2099-12-31T23:59:59Z",
                 },
                 content_type="application/json",
             )
@@ -121,7 +123,10 @@ class TestDeletePolicyAnnotation:
     def test_deletes_existing(self, client) -> None:
         """Deleting existing annotation returns 200."""
         mock_service = MagicMock()
-        mock_service.execute_write.return_value = [[1]]
+        mock_service.get_policy_annotation_owner.return_value = "sec"
+        mock_service.delete_policy_annotation.return_value = [
+            {"annotation_id": "x", "type": "bad", "created_by": "sec", "purl": "p"}
+        ]
 
         with patch(
             "sbom_graph_api.routes.api_v1.get_falkordb_service",
@@ -136,7 +141,7 @@ class TestDeletePolicyAnnotation:
     def test_not_found_returns_404(self, client) -> None:
         """Deleting non-existent annotation returns 404."""
         mock_service = MagicMock()
-        mock_service.execute_write.return_value = [[0]]
+        mock_service.get_policy_annotation_owner.return_value = None
 
         with patch(
             "sbom_graph_api.routes.api_v1.get_falkordb_service",
@@ -277,9 +282,7 @@ class TestPolicyViolationsReport:
             "version_name": "0.1",
             "dependant_count": 12,
         }
-        mock_service = self._make_policy_mock(
-            violations=[violation], count=1, total_dependants=12
-        )
+        mock_service = self._make_policy_mock(violations=[violation], count=1, total_dependants=12)
 
         with patch(
             "sbom_graph_api.routes.reports.compliance.get_falkordb_service",

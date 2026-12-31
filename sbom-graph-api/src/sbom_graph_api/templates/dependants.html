@@ -36,6 +36,7 @@
             </label>
             <span class="toggle-status" id="toggleStatus">{{ 'Internal Only' if internal_only else 'All projects' }}</span>
         </div>
+        {% include '_version_scope.html' %}
         <div class="toggle-container">
             <span class="toggle-label">Paths:</span>
             <label class="toggle-switch">
@@ -79,6 +80,7 @@
                     <th title="Number of alternative paths found (up to 50, longest first)">Path Count</th>
                     <th>Dependency Paths</th>
                     <th>Labels</th>
+                    <th title="Does this project's latest release still depend on the target? Says nothing about what is deployed.">Latest Release</th>
                 </tr>
             </thead>
             <tbody>
@@ -108,6 +110,7 @@
                         {% endif %}
                     </td>
                     <td>{{ dep.labels|join(', ') }}</td>
+                    <td>{% if dep.latest_version %}{{ dep.latest_version }}{% if dep.latest_approximate %} (approx.){% endif %} {% endif %}{% if dep.latest_status == 'vulnerable_in_latest' %}<span class="badge badge-vulnerable-latest">Latest release depends on it</span>{% elif dep.latest_status == 'patched_in_latest' %}<span class="badge badge-patched-latest">Only older releases</span>{% elif dep.latest_status %}<span class="badge badge-unknown">Unknown</span>{% endif %}</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -132,7 +135,7 @@
             if (this.checked) {
                 url.searchParams.set('internal_only', 'true');
             } else {
-                url.searchParams.delete('internal_only');
+                url.searchParams.set('internal_only', 'false');
             }
             window.location.href = url.toString();
         });

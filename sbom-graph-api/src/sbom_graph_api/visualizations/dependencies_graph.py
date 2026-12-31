@@ -220,20 +220,10 @@ class _EnrichmentMaps:  # pylint: disable=too-few-public-methods
             if d.get("properties", {}).get("package_url")
         ]
         if purls:
-            self.severity = (
-                service.get_vulnerability_severities_for_versions(
-                    purls
-                )
-            )
-            self.license_risk = (
-                service.get_license_risks_for_versions(purls)
-            )
-            self.vex_status = (
-                service.get_vex_statuses_for_versions(purls)
-            )
-            self.policy = (
-                service.get_policy_annotations_for_purls(purls)
-            )
+            self.severity = service.get_vulnerability_severities_for_versions(purls)
+            self.license_risk = service.get_license_risks_for_versions(purls)
+            self.vex_status = service.get_vex_statuses_for_versions(purls)
+            self.policy = service.get_policy_annotations_for_purls(purls)
 
 
 def _build_node_label(
@@ -267,9 +257,7 @@ def _build_node_tooltip(
     is_in_cycle: bool,
 ) -> str:
     """Build the hover tooltip for a graph node."""
-    labels_str = escape(
-        ", ".join(data.get("labels", []))
-    )
+    labels_str = escape(", ".join(data.get("labels", [])))
     parts = [
         f"{safe_project}\n",
         f"Version: {safe_version}\n",
@@ -277,23 +265,13 @@ def _build_node_tooltip(
         f"Labels: {labels_str}\n",
     ]
     if severity:
-        parts.append(
-            f"Highest vulnerability severity: {severity}\n"
-        )
+        parts.append(f"Highest vulnerability severity: {severity}\n")
     if risk_category:
-        parts.append(
-            f"License risk: "
-            f"{escape(risk_category.replace('_', ' '))}\n"
-        )
+        parts.append(f"License risk: {escape(risk_category.replace('_', ' '))}\n")
     if vex_status:
-        parts.append(
-            f"VEX status: "
-            f"{escape(vex_status.replace('_', ' '))}\n"
-        )
+        parts.append(f"VEX status: {escape(vex_status.replace('_', ' '))}\n")
     if policy_type:
-        policy_label = _POLICY_LABELS.get(
-            policy_type, policy_type
-        )
+        policy_label = _POLICY_LABELS.get(policy_type, policy_type)
         parts.append(f"Policy: {escape(policy_label)}\n")
     if is_in_cycle:
         parts.append("** HAS CYCLIC DEPENDENCY **\n")
@@ -302,9 +280,7 @@ def _build_node_tooltip(
     if properties:
         parts.append("=======================\n")
         parts.append("All Properties:\n")
-        parts.append(
-            format_properties_for_tooltip(properties)
-        )
+        parts.append(format_properties_for_tooltip(properties))
     return "\n".join(parts)
 
 
@@ -327,24 +303,27 @@ def _add_nodes_to_network(
         vex_status = enrichment.vex_status.get(purl) if purl else None
         policy_type = enrichment.policy.get(purl) if purl else None
 
-        color = _resolve_node_color(
-            severity, risk_cat, depth
-        )
-        is_in_cycle = any(
-            node_id in (e[0], e[1])
-            for e in all_cycle_members
-        )
+        color = _resolve_node_color(severity, risk_cat, depth)
+        is_in_cycle = any(node_id in (e[0], e[1]) for e in all_cycle_members)
 
         safe_project = escape(data["project_name"])
         safe_version = escape(data["version"])
 
         label = _build_node_label(
-            safe_project, safe_version,
-            vex_status, policy_type,
+            safe_project,
+            safe_version,
+            vex_status,
+            policy_type,
         )
         title = _build_node_tooltip(
-            safe_project, safe_version, depth, data,
-            severity, risk_cat, vex_status, policy_type,
+            safe_project,
+            safe_version,
+            depth,
+            data,
+            severity,
+            risk_cat,
+            vex_status,
+            policy_type,
             is_in_cycle,
         )
 
@@ -390,13 +369,11 @@ def _add_edges_to_network(
     for edge in edges:
         source = edge["source"]
         target = edge["target"]
-        is_cycle = (
-            (source, target) in cycle_edges_set
-            or source == target
-        )
+        is_cycle = (source, target) in cycle_edges_set or source == target
         if is_cycle:
             net.add_edge(
-                source, target,
+                source,
+                target,
                 title=f"{edge['type']} (CYCLE)",
                 arrows="to",
                 color="#ff0000",
@@ -405,7 +382,8 @@ def _add_edges_to_network(
             )
         else:
             net.add_edge(
-                source, target,
+                source,
+                target,
                 title=edge["type"],
                 arrows="to",
             )
@@ -443,15 +421,15 @@ def create_dependencies_graph_visualization(
     if service is None:
         service = get_falkordb_service()
 
-    root = service.find_version(
-        project_name, version_name, project_group
-    )
+    root = service.find_version(project_name, version_name, project_group)
     if not root:
         return None
 
     nodes, edges = service.get_transitive_dependencies(
-        project_name, version_name,
-        max_depth, internal_only,
+        project_name,
+        version_name,
+        max_depth,
+        internal_only,
         project_group=project_group,
     )
 
@@ -462,7 +440,10 @@ def create_dependencies_graph_visualization(
     if _truncated:
         logger.warning(
             "Dependencies graph for %s@%s truncated at %d nodes (%d dropped)",
-            project_name, version_name, MAX_VIZ_NODES, _dropped,
+            project_name,
+            version_name,
+            MAX_VIZ_NODES,
+            _dropped,
         )
     node_data = {n["id"]: n for n in nodes}
     if root_id not in node_data:
@@ -498,11 +479,17 @@ def create_dependencies_graph_visualization(
     net.set_options(_SPRING_LAYOUT_OPTIONS)
 
     _add_nodes_to_network(
-        net, node_data, depths,
-        enrichment, cycle_edges_set, self_loops,
+        net,
+        node_data,
+        depths,
+        enrichment,
+        cycle_edges_set,
+        self_loops,
     )
     _add_edges_to_network(
-        net, edges, cycle_edges_set,
+        net,
+        edges,
+        cycle_edges_set,
     )
 
     html = net.generate_html()

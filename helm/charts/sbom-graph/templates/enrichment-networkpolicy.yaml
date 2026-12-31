@@ -33,14 +33,29 @@ spec:
           port: 6379
     # Allow HTTPS egress to external enrichment APIs
     # (api.osv.dev, api.clearlydefined.io, api.scorecard.dev, ossindex.sonatype.org,
-    # api.deps.dev, and any future certifiers)
+    # api.deps.dev, and any future certifiers) -- public addresses only.
+    # The exceptions keep the rule off private networks, loopback, carrier-grade
+    # NAT, and link-local 169.254.0.0/16, which holds the cloud instance-metadata
+    # service (169.254.169.254) and its credentials. Until 2026-12-30 only the
+    # RFC 1918 ranges were excluded. scripts/ci/check-egress-policy.py fails CI
+    # if a range is dropped. A metadata proxy on the node (e.g. GKE's metadata
+    # server) is outside what a NetworkPolicy controls; also limit metadata
+    # access on the node (e.g. IMDSv2 with hop limit 1 on AWS).
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
             except:
+              - 0.0.0.0/8
               - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
               - 172.16.0.0/12
+              - 192.0.0.0/24
               - 192.168.0.0/16
+              - 198.18.0.0/15
+              - 224.0.0.0/4
+              - 240.0.0.0/4
       ports:
         - protocol: TCP
           port: 443
@@ -76,5 +91,43 @@ spec:
       ports:
         - protocol: TCP
           port: 6379
+{{- if .Values.enrichment.ingest.enabled }}
+---
+# Ingest workers parse attacker-influenced SBOMs and make no external calls,
+# so they get only DNS and FalkorDB. They carry the enrichment-ingest
+# component label, so the enrichment policy above does not select them
+# (until 2026-12-30 they had no policy at all).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "sbom-graph.enrichmentIngest.fullname" . }}
+  labels:
+    {{- include "sbom-graph.enrichmentIngest.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "sbom-graph.enrichmentIngest.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress:
+    # Allow DNS resolution
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Allow traffic to FalkorDB (graph writes and the Celery broker)
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "sbom-graph.falkordb.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: 6379
+{{- end }}
 {{- end }}
 {{- end }}

@@ -54,12 +54,8 @@ def paginate_params(
 
     Returns (offset, limit) tuple with validated bounds.
     """
-    offset = validate_int_param(
-        offset_raw, default=0, min_val=0, max_val=1000000
-    )
-    limit = validate_int_param(
-        limit_raw, default=default_limit, min_val=1, max_val=max_limit
-    )
+    offset = validate_int_param(offset_raw, default=0, min_val=0, max_val=1000000)
+    limit = validate_int_param(limit_raw, default=default_limit, min_val=1, max_val=max_limit)
     return offset, limit
 
 

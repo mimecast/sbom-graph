@@ -123,7 +123,9 @@ class TestAllVulnerabilitiesRoute:
 
         mock_service.get_all_vulnerabilities_paged.assert_called_once()
         call_args = mock_service.get_all_vulnerabilities_paged.call_args
-        assert call_args.args[1] == "CVE-2024" or call_args.kwargs.get("defect_id_match") == "CVE-2024"
+        assert (
+            call_args.args[1] == "CVE-2024" or call_args.kwargs.get("defect_id_match") == "CVE-2024"
+        )
 
     """Tests for GET /reports/vulnerability-dependants/<defect_id>."""
 

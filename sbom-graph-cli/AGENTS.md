@@ -4,6 +4,19 @@ This document provides project-specific context for AI agents. It inherits all
 standards from the root [`AGENTS.md`](../AGENTS.md) and adds CLI-specific
 guidance.
 
+## Threat model
+
+There is one threat model for the whole repository:
+[`../threat-model.md`](../threat-model.md), assembled from
+`../threat-model.parts/`. This sub-project's `threat-model.md` is only a
+pointer to it. Findings that concern this component: T15, I10, I11, E7, D13, and the shared items IA1, AP2, SF1. Open items found
+when the component model was folded in: T15, I10, I11, E7, D13.
+
+When a change affects a finding or a trust boundary, update the finding in
+`../threat-model.parts/`, reassemble, and run the checks listed in the root
+`AGENTS.md` ("Quality gates"). Cite findings by ID in code comments, for
+example `# threat model S1`.
+
 ## Project Overview
 
 sbom-graph-cli is a command-line interface for the sbom-graph API. It enables
@@ -50,3 +63,5 @@ cli.py (main group)
 - Use `pytest` with `CliRunner` from Click.
 - Mock HTTP via `httpx.MockTransport` or `respx` (if added).
 - Test success, error, and `--output json` for each command.
+- Run the gates with `scripts/ci/check-project.sh sbom-graph-cli` from the
+  repository root.

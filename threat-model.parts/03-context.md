@@ -1,0 +1,25 @@
+## 2. Context & Scope
+
+- **What is the system?** SBOM Graph ingests CycloneDX, SPDX and OpenVEX documents, stores packages, versions, dependencies, vulnerabilities, licences and source repositories in FalkorDB, enriches them from public APIs, computes supply-chain trust scores, and serves reports, visualisations and a CI trust gate (`/api/v1/package/<purl>/trust-check`). Its outputs decide whether builds pass, so the integrity of the graph is the asset that matters most.
+- **What was analysed:** the v1 system threat model; source in `sbom-graph-api`, `sbom-graph-enrichment`, `sbom-graph-model`, `sonatype-lifecycle-release-listener` and `sbom-graph-cli` (added in v3.1); the five component threat models, now folded into this one (§12); the umbrella chart `helm/charts/sbom-graph/`; the three Dockerfiles; `docs/falkordb-backup-and-restore.md`; `AGENTS.md` and `SPECIFICATION.md`. Both the design as documented and the system as built were modelled; where they diverge, the divergence is a finding (E4, O1).
+- **Languages & frameworks in scope:** Python 3.14, Flask 3, Flask-JWT-Extended, Gunicorn, Celery and kombu on Redis, FalkorDB 4.18, httpx, SQLAlchemy on SQLite, Helm 3, Traefik ingress.
+- **Compliance triggers:** GDPR / UK GDPR (staff names, emails, Slack channels, usernames, client IPs); NIS2 (supply-chain security tooling for an operator that may be in scope); SOC 2 / ISO 27001 change-management evidence. CRA, PSTI, PCI-DSS, HIPAA, EU AI Act, DORA, RED, the Data Act and IEC 62443 are assessed in §9.
+- **Surfaces in scope:** STRIPED · privacy · containers (image, registry, runtime, orchestrator) · software factory · API · identity · crypto/PQC · dependencies.
+- **Out of scope:** the AI/ML surface — the system contains no model inference, embeddings or agents, and trust scores are deterministic arithmetic (template §6b removed). Cloud-provider IaC — the chart is provider-neutral and the repo holds no Terraform or IAM policy; the optional IRSA annotation for AWS Secrets Manager CSI is noted under I2 (template §6c removed). Email (§6f), domain taxonomies (§6g), mobile (§6h) and client applications (§6j) — no mail flow, no regulated physical domain, no mobile or desktop client; the UI is server-rendered Flask pages, and the one command-line client, `sbom-graph-cli`, is analysed as part of the STRIPED pass (T15, I10, I11, E7, D13) rather than under §6j. Business logic and fraud (§6l) — the system moves no money, credit or entitlement; the abuse it can suffer is gate integrity, which STRIPED and §6e cover. The Kubernetes control plane, registry and cluster audit logging are operator-provided and recorded as `not in scope` in the CN coverage table. Component-internal threats remain in the component threat models.
+- **Headline finding(s):** **E2 / S1 together (KC1)** — any authenticated user could delete a security team's `bad` annotation so the policy gate passed, and the API token they used could be issued with no expiry, could not actually be revoked, and survived their leaving. Both are mitigated in the working tree (2026-12-30, not yet committed), with R1. **S2 / E4 / T11** — one FalkorDB password and one client certificate are shared by every component, including the internet-facing release listener, and that credential can write the graph and enqueue ingest tasks directly.
+
+### Taxonomy relevance
+
+| Taxonomy | Groups screened | Checked entry by entry | Relevant | Groups dealt | Reason |
+|---|---|---|---|---|---|
+| AI and Agentic Systems (EOA) | 5/5 | — | No | — | no model inference, embeddings, agents or MCP in the runtime system; trust scores are deterministic arithmetic |
+| Software Factory (SF) | 18/18 | SF-WS, SF-PD, SF-RN, SF-ID, SF-FW, SF-IC, SF-RG, SF-DL | Yes | SF-WS, SF-VC, SF-ID, SF-BS, SF-DR, SF-SG, SF-PV, SF-RG, SF-BM, SF-IM, SF-RT, SF-OR, SF-DL | sbom-graph is an SBOM/VEX store and a CI gate, built with `build-images.sh`/`release.sh` and deployed with Helm; SF-PD and SF-RN out because the repo has no pipeline definition or runner; SF-FW out because the design contains no dependency firewall; SF-IC out because the only infrastructure code is the Helm chart, which SF-DL and SF-OR cover |
+| Email Infrastructure (EM) | 10/10 | — | No | — | the system sends and receives no mail; contact emails are stored strings only |
+| Care Assistant (EOC) | 10/10 | — | No | — | no sensing, monitoring of a person, alerting or care circle |
+| Smart Home (OPH) | 14/14 | — | No | — | no devices, hub, radio, vendor cloud or household |
+| Critical Infrastructure (BKS) | 19/19 | — | No | — | no OT, SCADA, field devices or essential-service process |
+| Hospital and Medical Devices (CRI) | 18/18 | — | No | — | no clinical systems, devices or patient data |
+
+Taxonomies used: "Software Factory Threat Taxonomy" by Jonathan Brett Crawley, ostering.com, licensed under CC BY-NC-ND 4.0. The other six were screened at group level and not dealt.
+
+---

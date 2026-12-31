@@ -1,4 +1,15 @@
 #!/usr/bin/env bash
+# build-images.sh — build the container images from this working tree.
+#
+# For local development and testing only. Release images are built, signed
+# and pushed by .github/workflows/release.yml from a tag on main (threat
+# model SF2); do not push images built here to a registry that clusters
+# deploy from.
+#
+# Each image installs exactly the third-party packages in its sub-project's
+# uv.lock (hash-checked, inside the Dockerfile) plus this repository's own
+# wheels, which this script builds into <sub-project>/dist/ (threat model
+# SF1, SF3).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,7 +38,7 @@ print(m.group(1).strip())
 PY
 }
 
-# OCI-safe image tag suffix (same as .github/workflows/build-subproject.yml: + -> -).
+# OCI-safe image tag suffix (same as .github/workflows/release.yml: + -> -).
 docker_safe_version() {
     local raw="$1"
     echo "${raw//+/-}"
@@ -309,6 +320,8 @@ docker_build_python_image() {
         cmd+=( --no-cache )
     fi
     cmd+=( --build-arg "PYTHON_PACKAGE_VERSION=${pkg_version}" )
+    # Shared Dockerfile helpers (scripts/docker/) as a named build context.
+    cmd+=( --build-context "docker-scripts=${SCRIPT_DIR}/scripts/docker" )
     local t
     for t in "${tags[@]}"; do
         cmd+=( -t "$t" )
@@ -332,13 +345,45 @@ docker_build_python_image() {
     "${cmd[@]}"
 }
 
+# Python used to build wheels. The sub-projects' .python-version files name
+# a patch release that may not be installed; any 3.14 builds the same wheel.
+PYTHON_VERSION="${PYTHON_VERSION:-3.14}"
+BUILD_CONSTRAINTS="${SCRIPT_DIR}/scripts/ci/build-constraints.txt"
+
+# Build one sub-project's wheel into <dest>/dist/. hatchling and its
+# dependencies are pinned with hashes (scripts/ci/build-constraints.txt).
+build_wheel() {
+    local subproject="$1"
+    local dest="$2"
+    uv build --quiet --wheel --python "${PYTHON_VERSION}" \
+        --build-constraints "${BUILD_CONSTRAINTS}" --require-hashes \
+        --out-dir "${dest}/dist" "${SCRIPT_DIR}/${subproject}"
+}
+
+# Put exactly the wheels an image needs into <sub-project>/dist/, removing
+# stale ones first: the Dockerfile installs every wheel in dist/ and refuses
+# to build unless it finds exactly one of each it expects.
+stage_wheels() {
+    local subproject="$1"
+    shift
+    local dest="${SCRIPT_DIR}/${subproject}"
+    rm -f "${dest}"/dist/*.whl
+    build_wheel "${subproject}" "${dest}"
+    local dep
+    for dep in "$@"; do
+        build_wheel "${dep}" "${dest}"
+    done
+    echo "    Wheels in ${subproject}/dist/: $(cd "${dest}/dist" && echo *.whl)"
+}
+
 build_model() {
     echo "==> Building sbom-graph-model wheel..."
-    (cd "$SCRIPT_DIR/sbom-graph-model" && uv build)
+    build_wheel sbom-graph-model "${SCRIPT_DIR}/sbom-graph-model"
     echo "    Wheel built in sbom-graph-model/dist/"
 }
 
 build_sbom_graph_api() {
+    stage_wheels sbom-graph-api sbom-graph-model
     _pkg_version="$(read_python_package_version "${SCRIPT_DIR}/sbom-graph-api")"
     _safe="$(docker_safe_version "${_pkg_version}")"
     if [[ -n "${ADV_TAG}" ]]; then
@@ -353,10 +398,7 @@ build_sbom_graph_api() {
 }
 
 build_sonatype_lifecycle_release_listener() {
-    if ! ls sbom-graph-model/dist/sbom_graph_model-*.whl >/dev/null 2>&1; then
-        echo "    sbom-graph-model wheel not found, building it first..."
-        build_model
-    fi
+    stage_wheels sonatype-lifecycle-release-listener
 
     _pkg_version="$(read_python_package_version "${SCRIPT_DIR}/sonatype-lifecycle-release-listener")"
     _safe="$(docker_safe_version "${_pkg_version}")"
@@ -380,10 +422,7 @@ build_sonatype_lifecycle_release_listener() {
 }
 
 build_sbom_graph_enrichment() {
-    if ! ls sbom-graph-model/dist/sbom_graph_model-*.whl >/dev/null 2>&1; then
-        echo "    sbom-graph-model wheel not found, building it first..."
-        build_model
-    fi
+    stage_wheels sbom-graph-enrichment sbom-graph-model
 
     _pkg_version="$(read_python_package_version "${SCRIPT_DIR}/sbom-graph-enrichment")"
     _safe="$(docker_safe_version "${_pkg_version}")"

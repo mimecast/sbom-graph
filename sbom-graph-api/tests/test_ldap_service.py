@@ -221,9 +221,7 @@ class TestAuthenticate:
         service.authenticate("alice,cn=admin", "password")
 
         bind_dn = mock_conn_cls.call_args.kwargs["user"]
-        expected = (
-            "uid=" + escape_rdn("alice,cn=admin") + ",ou=users,dc=example,dc=com"
-        )
+        expected = "uid=" + escape_rdn("alice,cn=admin") + ",ou=users,dc=example,dc=com"
         assert bind_dn == expected
         # the raw, unescaped injection must NOT appear structurally
         assert bind_dn != "uid=alice,cn=admin,ou=users,dc=example,dc=com"

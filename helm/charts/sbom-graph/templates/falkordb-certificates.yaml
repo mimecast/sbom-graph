@@ -1,0 +1,154 @@
+{{- if include "sbom-graph.tls.certManager" . }}
+{{/*
+  cert-manager issued FalkorDB certificates (falkordb.tls.certManager.enabled).
+
+  Three Certificates replace the chart-generated tls-secret.yaml:
+    - server: Secret <fullname>-tls        (tls.crt, tls.key, ca.crt)
+    - client: Secret <fullname>-tls-client (tls.crt, tls.key, ca.crt)
+    - API:    Secret <fullname>-tls-api    (tls.crt, tls.key, ca.crt), the
+              API's HTTPS certificate; Traefik verifies it with ca.crt
+  Pods see them through a projected volume with the usual file names
+  (sbom-graph.tls.volume), so no container changes paths.
+
+  With no issuerRef the chart bootstraps a namespaced CA:
+    selfSigned Issuer -> CA Certificate (key never rotated) -> CA Issuer.
+  The CA key is kept on renewal (rotationPolicy: Never) so leaf certificates
+  issued before and after a CA renewal chain to the same key and nothing
+  breaks during the overlap.  Leaf keys rotate on every renewal.
+
+  cert-manager renews in place, FalkorDB's tls-reloader sidecar applies the
+  new files with CONFIG SET, and clients read the files on each new
+  connection, so renewal needs neither a Helm run nor a pod restart.
+*/}}
+{{- $cm := .Values.falkordb.tls.certManager }}
+{{- $fullname := include "sbom-graph.fullname" . }}
+{{- $issuerRef := $cm.issuerRef | default dict }}
+{{- if not $issuerRef.name }}
+{{- $issuerRef = dict "name" (printf "%s-ca" $fullname) "kind" "Issuer" "group" "cert-manager.io" }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-selfsigned
+  labels:
+    {{- include "sbom-graph.falkordb.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-ca
+  labels:
+    {{- include "sbom-graph.falkordb.labels" . | nindent 4 }}
+spec:
+  isCA: true
+  commonName: sbom-graph-ca
+  secretName: {{ $fullname }}-ca
+  duration: {{ $cm.ca.duration | quote }}
+  renewBefore: {{ $cm.ca.renewBefore | quote }}
+  privateKey:
+    algorithm: {{ $cm.privateKey.algorithm }}
+    size: {{ $cm.privateKey.size }}
+    rotationPolicy: Never
+  issuerRef:
+    name: {{ $fullname }}-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-ca
+  labels:
+    {{- include "sbom-graph.falkordb.labels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $fullname }}-ca
+---
+{{- end }}
+{{- $cn := include "sbom-graph.falkordb.fullname" . }}
+{{- $svcName := printf "%s.%s.svc" $cn .Release.Namespace }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-falkordb-server
+  labels:
+    {{- include "sbom-graph.falkordb.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "sbom-graph.tls.secretName" . }}
+  commonName: {{ $cn }}
+  dnsNames:
+    - {{ $cn }}
+    - {{ $svcName }}
+    - {{ $svcName }}.cluster.local
+  duration: {{ $cm.duration | quote }}
+  renewBefore: {{ $cm.renewBefore | quote }}
+  privateKey:
+    algorithm: {{ $cm.privateKey.algorithm }}
+    size: {{ $cm.privateKey.size }}
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+  issuerRef:
+    name: {{ $issuerRef.name }}
+    kind: {{ $issuerRef.kind | default "Issuer" }}
+    group: {{ $issuerRef.group | default "cert-manager.io" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-falkordb-client
+  labels:
+    {{- include "sbom-graph.falkordb.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "sbom-graph.tls.clientSecretName" . }}
+  commonName: sbom-graph-client
+  duration: {{ $cm.duration | quote }}
+  renewBefore: {{ $cm.renewBefore | quote }}
+  privateKey:
+    algorithm: {{ $cm.privateKey.algorithm }}
+    size: {{ $cm.privateKey.size }}
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - key encipherment
+    - client auth
+  issuerRef:
+    name: {{ $issuerRef.name }}
+    kind: {{ $issuerRef.kind | default "Issuer" }}
+    group: {{ $issuerRef.group | default "cert-manager.io" }}
+{{- if .Values.sbomGraphApi.enabled }}
+---
+{{- /* Gunicorn's gthread worker loads certfile/keyfile for every new
+       connection, so a renewal is served without a restart. */}}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-sbom-graph-api
+  labels:
+    {{- include "sbom-graph.sbomGraphApi.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "sbom-graph.tls.apiSecretName" . }}
+  commonName: {{ include "sbom-graph.sbomGraphApi.fullname" . }}
+  dnsNames:
+    {{- range include "sbom-graph.sbomGraphApi.dnsNames" . | fromJsonArray }}
+    - {{ . }}
+    {{- end }}
+  duration: {{ $cm.duration | quote }}
+  renewBefore: {{ $cm.renewBefore | quote }}
+  privateKey:
+    algorithm: {{ $cm.privateKey.algorithm }}
+    size: {{ $cm.privateKey.size }}
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+  issuerRef:
+    name: {{ $issuerRef.name }}
+    kind: {{ $issuerRef.kind | default "Issuer" }}
+    group: {{ $issuerRef.group | default "cert-manager.io" }}
+{{- end }}
+{{- end }}

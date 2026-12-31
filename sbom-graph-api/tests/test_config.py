@@ -47,9 +47,15 @@ class TestFalkorDBConfig:
 
     def _kwargs(self, **overrides):
         base = {
-            "host": "h", "port": 6379, "password": None, "graph_name": "g",
-            "socket_timeout": 30.0, "socket_connect_timeout": 10.0,
-            "internal_label": "INTERNAL", "ssl": False, "ssl_ca_certs": None,
+            "host": "h",
+            "port": 6379,
+            "password": None,
+            "graph_name": "g",
+            "socket_timeout": 30.0,
+            "socket_connect_timeout": 10.0,
+            "internal_label": "INTERNAL",
+            "ssl": False,
+            "ssl_ca_certs": None,
         }
         base.update(overrides)
         return base
@@ -58,9 +64,16 @@ class TestFalkorDBConfig:
         """SECURITY (CWE-943): an internal_label that isn't a safe Cypher
         identifier must be rejected — it is interpolated into Cypher labels."""
         import pytest
+
         for bad in ["INTERNAL' OR 1=1 //", "Bad Label", "1NTERNAL", "x;y", ""]:
             with pytest.raises(ValueError):
                 FalkorDBConfig(**self._kwargs(internal_label=bad))
+
+    def test_rejects_label_with_trailing_newline(self):
+        """``re.match`` with ``$`` let "INTERNAL\\n" through; the label is
+        interpolated into Cypher, so it must match in full (review L5)."""
+        with pytest.raises(ValueError):
+            FalkorDBConfig(**self._kwargs(internal_label="INTERNAL\n"))
 
     def test_accepts_safe_internal_label(self):
         cfg = FalkorDBConfig(**self._kwargs(internal_label="INTERNAL"))
@@ -87,7 +100,10 @@ class TestFalkorDBConfig:
         assert config.host == "localhost"
         assert config.port == 6379
         assert config.password is None
-        assert config.graph_name == "acme_corp"
+        # Requirement moved (threat model L12): one default graph name for every
+        # component, the Helm default `acme-corp`; the API used `acme_corp`, so a
+        # deployment without FALKORDB_GRAPH_NAME read a different graph.
+        assert config.graph_name == "acme-corp"
         assert config.internal_label == "INTERNAL"
 
     def test_from_env_with_custom_values(self):
@@ -117,7 +133,7 @@ class TestFalkorDBConfig:
         assert config.host == "partial-host"
         assert config.port == 6379  # default
         assert config.password is None  # default
-        assert config.graph_name == "acme_corp"  # default
+        assert config.graph_name == "acme-corp"  # default (L12, see above)
 
     def test_from_env_prefers_k8s_service_link_host(self, monkeypatch):
         """When the service-link opt-in is on, ClusterIP overrides Cluster DNS.
@@ -188,7 +204,9 @@ class TestAppConfig:
             config = AppConfig.from_env()
 
         assert config.debug is False
-        assert config.host == "0.0.0.0"
+        # Requirement changed 2026-12-30: the development server defaults to
+        # loopback (was 0.0.0.0) so the Werkzeug debugger is never exposed.
+        assert config.host == "127.0.0.1"
         assert config.port == 8080
         assert config.secret_key == "dev-secret-key-change-in-production"
         assert config.falkordb is not None

@@ -6,23 +6,23 @@ import hashlib
 import hmac
 import json
 import uuid
+from pathlib import Path
+from typing import Any, ClassVar
+from unittest.mock import ANY, MagicMock, patch
+
 import pytest
 import requests as requests_lib
-from unittest.mock import patch, MagicMock, ANY
-from pathlib import Path
-
 from flask.testing import FlaskClient
 from werkzeug.exceptions import NotFound
 
 from sonatype_lifecycle_release_listener.app import (
-    create_app,
-    process_release_scan,
     CycloneDXHelper,
     SonaTypeClient,
     VexHelper,
     _verify_hmac,
+    create_app,
+    process_release_scan,
 )
-
 
 RESOURCES_DIR = Path(__file__).parent / "resources"
 
@@ -55,10 +55,16 @@ class _SigningClient(FlaskClient):
         path = args[0] if args else kwargs.get("path", "")
         headers = dict(kwargs.get("headers") or {})
         secret = self.application.config.get("WEBHOOK_SECRET", "")
-        if secret and "/webhook" in str(path) and "X-Nexus-Webhook-Signature" not in headers:
+        if (
+            secret
+            and "/webhook" in str(path)
+            and "X-Nexus-Webhook-Signature" not in headers
+        ):
             data = kwargs.get("data", b"")
             body = data.encode() if isinstance(data, str) else (data or b"")
-            headers["X-Nexus-Webhook-Signature"] = _nexus_webhook_signature(secret, body)
+            headers["X-Nexus-Webhook-Signature"] = _nexus_webhook_signature(
+                secret, body
+            )
             kwargs["headers"] = headers
         return super().post(*args, **kwargs)
 
@@ -320,7 +326,7 @@ class TestWebhookEndpoint:
 class TestProcessReleaseScan:
     """Tests for the process_release_scan function."""
 
-    TEST_CONFIG = {
+    TEST_CONFIG: ClassVar[dict[str, Any]] = {
         "SONATYPE_HOST": "sonatype.example.com",
         "SONATYPE_USERNAME": "test_user",
         "SONATYPE_PASSWORD": "test_pass",
@@ -524,15 +530,13 @@ class TestSbomRecordIdempotency:
     content enqueues the same record_id -- an idempotent MERGE downstream in
     the ``ingest`` worker -- rather than a fresh node per replay."""
 
-    CONFIG = {"SONATYPE_HOST": "sonatype.example.com"}
+    CONFIG: ClassVar[dict[str, Any]] = {"SONATYPE_HOST": "sonatype.example.com"}
 
-    SBOM = {
+    SBOM: ClassVar[dict[str, Any]] = {
         "bomFormat": "CycloneDX",
         "specVersion": "1.5",
         "serialNumber": "urn:uuid:1111",
-        "components": [
-            {"name": "lib", "version": "1.0", "purl": "pkg:pypi/lib@1.0"}
-        ],
+        "components": [{"name": "lib", "version": "1.0", "purl": "pkg:pypi/lib@1.0"}],
     }
 
     def _make_helper(self, sbom):
@@ -547,9 +551,7 @@ class TestSbomRecordIdempotency:
         doc_hash = hashlib.sha256(
             json.dumps(sbom, sort_keys=True).encode("utf-8")
         ).hexdigest()
-        return str(
-            uuid.uuid5(uuid.NAMESPACE_URL, f"sbom:{public_app_id}:{doc_hash}")
-        )
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, f"sbom:{public_app_id}:{doc_hash}"))
 
     @patch("sonatype_lifecycle_release_listener.app.get_celery_client")
     def test_same_content_yields_same_record_id(self, mock_get_celery):
@@ -602,9 +604,10 @@ class TestResourceCleanup:
         helper.sonatype_client.close.assert_called_once()
 
     def test_process_release_scan_closes_helpers_on_success(self):
-        with patch(f"{self._APP}.CycloneDXHelper") as mock_cyc, patch(
-            f"{self._APP}.VexHelper"
-        ) as mock_vex:
+        with (
+            patch(f"{self._APP}.CycloneDXHelper") as mock_cyc,
+            patch(f"{self._APP}.VexHelper") as mock_vex,
+        ):
             mock_vex.return_value.process_vex_for_application.return_value = None
             result = process_release_scan("app", "pub", {})
         assert result["success"] is True
@@ -623,7 +626,7 @@ class TestResourceCleanup:
 class TestSonaTypeClient:
     """Tests for the SonaTypeClient class."""
 
-    TEST_CONFIG = {
+    TEST_CONFIG: ClassVar[dict[str, Any]] = {
         "SONATYPE_HOST": "sonatype.example.com",
         "SONATYPE_USERNAME": "test_user",
         "SONATYPE_PASSWORD": "test_pass",
@@ -753,7 +756,7 @@ class TestSonaTypeClient:
 class TestVexHelper:
     """Tests for the VexHelper class."""
 
-    TEST_CONFIG = {
+    TEST_CONFIG: ClassVar[dict[str, Any]] = {
         "SONATYPE_HOST": "sonatype.example.com",
         "SONATYPE_USERNAME": "test_user",
         "SONATYPE_PASSWORD": "test_pass",
@@ -854,7 +857,7 @@ class TestVexHelper:
 class TestCycloneDXHelper:
     """Tests for the CycloneDXHelper class."""
 
-    TEST_CONFIG = {
+    TEST_CONFIG: ClassVar[dict[str, Any]] = {
         "SONATYPE_HOST": "sonatype.example.com",
         "SONATYPE_USERNAME": "test_user",
         "SONATYPE_PASSWORD": "test_pass",
@@ -1035,9 +1038,7 @@ class TestEdgeCases:
 
     def test_invalid_public_id_format_returns_400(self, client, example_message):
         """Test that invalid publicId format returns 400."""
-        example_message["applicationEvaluation"]["application"]["publicId"] = (
-            "x" * 300
-        )
+        example_message["applicationEvaluation"]["application"]["publicId"] = "x" * 300
 
         response = client.post(
             "/webhook",
@@ -1071,7 +1072,7 @@ class TestVerifyHmac:
 class TestProcessCycloneSbom:
     """Tests for process_cyclone_sbom backwards-compat wrapper."""
 
-    TEST_CONFIG = {
+    TEST_CONFIG: ClassVar[dict[str, Any]] = {
         "SONATYPE_HOST": "sonatype.example.com",
         "SONATYPE_USERNAME": "test_user",
         "SONATYPE_PASSWORD": "test_pass",
@@ -1090,9 +1091,7 @@ class TestProcessCycloneSbom:
         mock_get_celery.return_value.send_task.return_value = MagicMock(id="job-1")
 
         helper = CycloneDXHelper(self.TEST_CONFIG)
-        result = helper.process_cyclone_sbom(
-            app_id="app123", public_app_id="MyApp"
-        )
+        result = helper.process_cyclone_sbom(app_id="app123", public_app_id="MyApp")
 
         assert isinstance(result["record_id"], str)
         assert result["job_id"] == "job-1"

@@ -66,8 +66,15 @@ def auto_adjust_column_widths(ws) -> None:
 def create_source_impact_excel(
     impact: dict[str, Any],
     repo_url: str,
+    scope_meta: dict[str, Any] | None = None,
 ) -> BytesIO:
-    """Create an Excel file for the source impact report."""
+    """Create an Excel file for the source impact report.
+
+    ``scope_meta`` (``version_scope``, ``internal_only``,
+    ``version_flags_complete``) is recorded on the Summary sheet, and an
+    "Affected Applications" sheet carries each application's latest-release
+    status.
+    """
     packages = impact.get("packages", [])
     stats = impact.get("stats", {})
 
@@ -104,9 +111,31 @@ def create_source_impact_excel(
     summary_ws.cell(row=3, column=2, value=stats.get("total_downstream_consumers", 0))
     summary_ws.cell(row=4, column=1, value="Affected Applications")
     summary_ws.cell(row=4, column=2, value=stats.get("affected_applications", 0))
+    for offset, (key, value) in enumerate((scope_meta or {}).items(), start=5):
+        summary_ws.cell(row=offset, column=1, value=key)
+        summary_ws.cell(row=offset, column=2, value=str(value))
     auto_adjust_column_widths(summary_ws)
 
+    apps_ws = wb.create_sheet("Affected Applications")
+    app_headers = ["Application", "Version", "Latest Version", "Latest Release Status"]
+    for col, header in enumerate(app_headers, start=1):
+        apps_ws.cell(row=1, column=col, value=header)
+    style_header_row(apps_ws, len(app_headers))
+    for idx, app in enumerate(impact.get("affected_applications", []), start=2):
+        apps_ws.cell(row=idx, column=1, value=app.get("project_name", ""))
+        apps_ws.cell(row=idx, column=2, value=app.get("version", ""))
+        apps_ws.cell(row=idx, column=3, value=app.get("latest_version") or "")
+        apps_ws.cell(row=idx, column=4, value=app.get("latest_status") or "")
+    auto_adjust_column_widths(apps_ws)
+
     buffer = BytesIO()
+    # CWE-1236: SBOM-derived names must not become formulas (openpyxl stores
+    # any string starting with "=" as one); see exports/streaming.py.
+    for sheet in wb.worksheets:
+        for row in sheet.iter_rows():
+            for cell in row:
+                if isinstance(cell.value, str) and cell.value.startswith("="):
+                    cell.data_type = "s"
     wb.save(buffer)
     buffer.seek(0)
     return buffer

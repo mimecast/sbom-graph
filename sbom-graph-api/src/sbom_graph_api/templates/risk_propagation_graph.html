@@ -6,7 +6,8 @@
     <title>{{ title }}</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/common.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/report.css') }}">
-    <script src="https://unpkg.com/vis-network/standalone/umd/vis-network.min.js"></script>
+    {# vis-network bundled with pyvis, served from this origin (CSP script-src 'self'; threat model L9). #}
+    <script src="{{ url_for('visualizations.vis_network_asset') }}"></script>
     <style>
         .risk-graph-container {
             background: white;
@@ -116,22 +117,32 @@
                             const node = nodes.get(nodeId);
                             if (node && node.title) {
                                 document.getElementById('pathInfo').style.display = 'block';
-                                document.getElementById('pathList').innerHTML =
-                                    '<p>Selected: ' + (node.title || node.label) + '</p>' +
-                                    '<p><em>Path highlighting requires additional API data.</em></p>';
+                                // The purl comes from an uploaded SBOM: build the panel with
+                                // textContent, never markup (threat model L9).
+                                const list = document.getElementById('pathList');
+                                const selected = document.createElement('p');
+                                selected.textContent = 'Selected: ' + (node.title || node.label);
+                                const note = document.createElement('p');
+                                const em = document.createElement('em');
+                                em.textContent = 'Path highlighting requires additional API data.';
+                                note.appendChild(em);
+                                list.replaceChildren(selected, note);
                             }
                         }
                     });
                 }).catch(err => {
-                    document.getElementById('riskGraph').innerHTML =
-                        '<p style="padding:20px;color:#666">Failed to load graph data. Ensure API is accessible.</p>';
+                    const msg = document.createElement('p');
+                    msg.style.padding = '20px';
+                    msg.style.color = '#666';
+                    msg.textContent = 'Failed to load graph data. Ensure API is accessible.';
+                    document.getElementById('riskGraph').replaceChildren(msg);
                 });
             }
 
             document.getElementById('internalOnlyToggle').addEventListener('change', function() {
                 const url = new URL(window.location.href);
                 if (this.checked) url.searchParams.set('internal_only', 'true');
-                else url.searchParams.delete('internal_only');
+                else url.searchParams.set('internal_only', 'false');
                 window.location.href = url.toString();
             });
 

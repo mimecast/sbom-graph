@@ -108,9 +108,7 @@ def build_bounded_network(
             dropped += 1
             continue
         _add_node(target_id, edge["target_project"], edge["target_version"], _TARGET_COLOR, 0)
-        _add_node(
-            dep_id, edge["dependant_project"], edge["dependant_version"], _DEPENDANT_COLOR, 1
-        )
+        _add_node(dep_id, edge["dependant_project"], edge["dependant_version"], _DEPENDANT_COLOR, 1)
         net.add_edge(dep_id, target_id, title="depends_on", arrows="to")
         edge_count += 1
 
@@ -124,8 +122,11 @@ def create_bipartite_visualization(
     width: str = "100vw",
     service: FalkorDBService | None = None,
     project_group: str | None = None,
+    version_scope: str = "all",
 ) -> str | None:
     """Create a bounded bi-partite visualization of project versions and dependants.
+
+    ``version_scope`` selects the dependant versions drawn (design §9, R2).
 
     Returns the HTML string, or ``None`` if the project has no versions.
     """
@@ -138,7 +139,9 @@ def create_bipartite_visualization(
     if not versions:
         return None
 
-    dependants = service.get_direct_dependants(project_name, internal_only=internal_only)
+    dependants = service.get_direct_dependants(
+        project_name, internal_only=internal_only, version_scope=version_scope
+    )
 
     net, truncated, dropped = build_bounded_network(
         dependants,

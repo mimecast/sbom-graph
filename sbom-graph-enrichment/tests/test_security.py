@@ -6,8 +6,10 @@ handle malicious or oversized payloads from external data sources.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from sbom_graph_enrichment.certifiers.base import Finding, FindingKind
 from sbom_graph_enrichment.tasks import (
@@ -16,6 +18,12 @@ from sbom_graph_enrichment.tasks import (
     _persist_source_repo,
     enrich_package,
 )
+
+# Requirement change 2026-12-30 (certifier review, item 1): requests are made
+# only for packages the internal-package guard allows, and the guard fails
+# closed without a graph; these tests are about external packages. See
+# conftest.external_packages_only and tests/test_internal_never_sent.py.
+pytestmark = pytest.mark.usefixtures("external_packages_only")
 
 
 class TestPersistDepsdevInjection:
@@ -382,7 +390,7 @@ class TestEnrichPackageMaliciousFindings:
             kind=FindingKind.DEPSDEV,
             source="depsdev",
             package_url=malicious_purl,
-            timestamp=datetime.now(timezone.utc),
+            timestamp=datetime.now(UTC),
             data={
                 "advisory_count": 0,
                 "licenses": [],

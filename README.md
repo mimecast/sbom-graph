@@ -93,7 +93,7 @@ sbom-graph/
 ├── helm/
 │   └── sbom-graph/                          # Umbrella Helm chart for all components
 ├── build-images.sh                          # Docker build script
-├── release.sh                               # Build, tag, push images + update Helm values
+├── release.sh                               # Local builds only: build, tag, load images + update Helm values
 ├── deploy.sh                                # Helm upgrade/install preserving volumes
 ├── sync-helm-tags.sh                        # Sync pyproject.toml versions to Helm tags
 └── SPECIFICATION.md                         # Detailed architecture documentation
@@ -134,7 +134,7 @@ effective_score(v) = α × direct_score(v) + (1 − α) × inherited_score(v)
 - **α** (default 0.4) controls the balance between own-score and inherited risk
 - **Depth attenuation** (decay factor δ = 0.8) reduces influence at each dependency level: direct = 1.0, depth 2 = 0.8, depth 5 ≈ 0.41
 - **Minimum-path score** tracks the worst individual component on any path from an application to a leaf node ("weakest link")
-- Scores are computed **bottom-up** via reverse topological order; improvements propagate automatically when dependencies are upgraded
+- Scores are computed **bottom-up**, one dependency level per round, down to `TRUST_SCORE_MAX_DEPTH` levels (default 20); improvements propagate automatically when dependencies are upgraded
 
 ### Trust Score Drop Alerting
 
@@ -188,11 +188,21 @@ The `sbom-graph-enrichment` component is a Celery-based asynchronous worker that
 - **Source Repository Enrichment**: Queries deps.dev for source repository URLs, with host allowlist for SSRF mitigation
 - **Trust Score Computation**: Queries OpenSSF Scorecard, OSV, Sonatype, and deps.dev to compute the composite trust score and propagate inherited risk through the dependency graph
 
-Enrichment tasks can be triggered on-demand via the API (`POST /api/v1/enrich/vulnerabilities`) or run on a configurable schedule. The pipeline is designed to be idempotent: re-running enrichment updates existing nodes rather than creating duplicates.
+Enrichment tasks run on a configurable schedule (Celery beat). The on-demand route `POST /api/v1/enrich/vulnerabilities` was removed on 2026-12-30: it never worked under Helm, and making it work would have given the API write access to the enrichment queue. The pipeline is designed to be idempotent: re-running enrichment updates existing nodes rather than creating duplicates.
 
 ## Deployment
 
-### Recommended: `release.sh` + `deploy.sh`
+### Published releases
+
+Releases are built, signed and published by
+[`.github/workflows/release.yml`](.github/workflows/release.yml) when a
+`v<version>` tag is pushed on `main`: images on GHCR with SBOM, provenance and
+cosign signatures, the Helm chart as an OCI artefact with every image pinned by
+digest, and `sbom-graph-model` and `sbom-graph-cli` on PyPI. See
+[GETTING_STARTED.md](GETTING_STARTED.md#releases-and-local-builds) for how to
+cut a release, verify signatures and install it.
+
+### Local development: `release.sh` + `deploy.sh`
 
 Build images (only those that changed), update Helm tags, and deploy:
 
@@ -208,12 +218,19 @@ For minikube, load images directly into the VM:
 ./deploy.sh
 ```
 
-For a remote registry:
+For a test cluster that pulls from a registry (workstation-built images are
+unsigned; production should install a published release):
 
 ```bash
-./release.sh --registry ghcr.io/myorg --push
-./deploy.sh --namespace production
+./release.sh --registry registry.example.com/test --push
+./deploy.sh --production --namespace staging
 ```
+
+`--production` applies `helm/charts/sbom-graph/values-production.yaml`, which
+has [cert-manager](https://cert-manager.io) issue and renew the FalkorDB TLS
+certificates; install cert-manager in the cluster first. Without it the chart
+generates self-signed certificates that renew only when Helm runs (see
+[GETTING_STARTED.md](GETTING_STARTED.md#tls-certificates)).
 
 Use `--force-build` to rebuild all images from scratch (passes `--no-cache` to
 Docker), and `--dry-run` to preview without executing:
@@ -234,7 +251,12 @@ helm install sbom-graph ./helm/charts/sbom-graph
 
 ## Docker Builds
 
-### Using `release.sh` (Recommended)
+Every image installs exactly the third-party packages in its sub-project's
+committed `uv.lock`, hash-checked, plus this repository's own wheels built from
+the same tree; base images are pinned by digest. After changing a dependency in
+a `pyproject.toml`, run `uv lock` in that sub-project and commit `uv.lock`.
+
+### Using `release.sh` (local builds)
 
 The `release.sh` script reads versions from each sub-project's `pyproject.toml`,
 builds only images whose tags don't already exist locally, and updates Helm
@@ -243,7 +265,7 @@ values automatically:
 ```bash
 ./release.sh                                    # Build changed images
 ./release.sh --force-build                      # Clean rebuild of all images
-./release.sh --registry ghcr.io/myorg --push    # Build, tag with registry prefix, push
+./release.sh --registry registry.example.com/test --push    # Build, tag, push to a test registry
 ./release.sh --load-minikube                    # Build and load into minikube
 ```
 
@@ -261,7 +283,7 @@ CI), not the monorepo root. The script handles build ordering and dependencies.
 
 This will:
 
-1. Build the `sbom-graph-model` wheel (required by `sonatype-lifecycle-release-listener`)
+1. Build the `sbom-graph-model` wheel (installed into the API and enrichment images)
 2. Build the `sbom-graph-api` Docker image
 3. Build the `sonatype-lifecycle-release-listener` Docker image
 4. Build the `sbom-graph-enrichment` Docker image
@@ -294,6 +316,25 @@ raw PEP 440 version string.
 ```
 
 Run `./build-images.sh --help` for the full list of options.
+
+## Continuous Integration
+
+`.github/workflows/ci.yml` runs on every push to `main`, every pull request,
+and weekly. Each sub-project gets lint and format (ruff), Python SAST (Bandit),
+and tests with a coverage floor. Then it runs:
+
+- SCA over each sub-project's committed `uv.lock` (OSV-Scanner)
+- pattern SAST (Opengrep) and dataflow SAST (CodeQL)
+- a secret scan of the whole history (gitleaks)
+- a workflow audit (zizmor)
+- `helm lint` and `helm template` on the chart
+
+Every gate can be run locally with the same script; [`AGENTS.md`](AGENTS.md#quality-gates)
+lists the commands. Each test job installs from the sub-project's `uv.lock`
+with `uv sync --locked`, so a stale lock fails the build.
+
+Releases are built by `.github/workflows/release.yml` (see
+[Published releases](#published-releases)).
 
 ## License
 

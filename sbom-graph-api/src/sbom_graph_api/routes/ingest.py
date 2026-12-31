@@ -24,10 +24,11 @@ from sbom_graph_model import Persistence
 from sbom_graph_model.cyclonedx import CycloneDXProcessor, CycloneDXValidationError
 from sbom_graph_model.spdx import SPDXProcessor, SPDXValidationError
 
-from sbom_graph_api.routes.auth import auth_required
+from sbom_graph_api.routes.auth import audit_principal_fields, auth_required, get_current_user
 from sbom_graph_api.schemas.inbound import SBOM_UPLOAD_SCHEMA, VEX_UPLOAD_SCHEMA
 from sbom_graph_api.services.celery_client import get_celery_client
 from sbom_graph_api.services.ingestion_persistence import create_ingestion_persistence
+from sbom_graph_api.utils.audit import audit
 from sbom_graph_api.utils.validation import validate_json_body
 
 logger = logging.getLogger(__name__)
@@ -47,7 +48,12 @@ def _derive_app_id(component_name: str) -> str:
 
     Matches the pattern used by the Sonatype lifecycle release listener.
     """
-    return hashlib.sha1(component_name.encode("utf-8")).hexdigest()  # noqa: S324  # nosec B324
+    # SHA-1 is an identifier here, not a security control: app_id must stay
+    # identical to the IDs already stored, so the algorithm cannot change.
+    digest = hashlib.sha1(  # nosemgrep: insecure-hash-algorithm-sha1
+        component_name.encode("utf-8"), usedforsecurity=False
+    )
+    return digest.hexdigest()
 
 
 def _should_run_sync() -> bool:
@@ -72,8 +78,7 @@ def _enqueue_async(
 
     Returns a ``202 Accepted`` response with the job id and a polling
     URL.  When the broker is unreachable or the Celery client fails to
-    initialise the endpoint degrades to ``503`` -- mirroring the
-    fallback used by ``/api/v1/enrich/vulnerabilities``.
+    initialise the endpoint degrades to ``503``.
 
     The API never imports any ``sbom_graph_enrichment`` symbols; the
     task name + queue is the only contract between the two packages.
@@ -295,7 +300,13 @@ def upload_sbom() -> tuple[Response, int]:
 @bp.route("/vex", methods=["POST"])
 @auth_required
 def upload_vex() -> tuple[Response, int]:
-    """Upload an OpenVEX document (async by default)."""
+    """Upload an OpenVEX document (async by default).
+
+    Needs an admin or a VEX author, and for API tokens the ``vex`` scope.
+    Both are enforced before this view runs, by
+    ``routes.auth.enforce_request_authorisation`` (threat model T7, IA1).
+    Every accepted upload writes a ``vex_uploaded`` audit record.
+    """
     body = request.get_json(silent=True)
     if not isinstance(body, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
@@ -305,14 +316,47 @@ def upload_vex() -> tuple[Response, int]:
         return jsonify({"error": "Validation failed", "details": errors}), 400
 
     if not _should_run_sync():
-        return _enqueue_async(
+        response, status = _enqueue_async(
             task_name="sbom_graph_enrichment.ingest_tasks.ingest_vex",
             args=[body],
             record_id=str(uuid.uuid4()),  # informational only for VEX
             format_hint=None,
         )
+        mode = "async"
+    else:
+        response, status = _run_vex_inline(body)
+        mode = "sync"
 
-    return _run_vex_inline(body)
+    if status in (201, 202):
+        _audit_vex_upload(body, mode, (response.get_json(silent=True) or {}).get("job_id"))
+    return response, status
+
+
+def _audit_vex_upload(body: dict, mode: str, job_id: str | None) -> None:
+    """Write the ``vex_uploaded`` audit record for an accepted upload (T7).
+
+    Records who uploaded, how they authenticated, how many statements the
+    document held and how many of them say ``not_affected`` (the status
+    that suppresses findings), so a reviewer can find suppressions by actor.
+    """
+    statements = body.get("statements")
+    statements = statements if isinstance(statements, list) else []
+    not_affected = sum(
+        1 for st in statements if isinstance(st, dict) and st.get("status") == "not_affected"
+    )
+    document_id = body.get("@id")
+    audit(
+        "vex_uploaded",
+        actor=get_current_user() or "anonymous",
+        **audit_principal_fields(),
+        # Uploader-supplied: audit() writes it with repr(), so control
+        # characters are escaped; the length is capped as well.
+        document_id=document_id[:200] if isinstance(document_id, str) else None,
+        mode=mode,
+        job_id=job_id,
+        statements=len(statements),
+        not_affected=not_affected,
+    )
 
 
 @bp.route("/jobs/<job_id>", methods=["GET"])
@@ -425,7 +469,7 @@ def _parse_spdx_tool_creator(value: str) -> tuple[str | None, str | None]:
 
     dash_idx = value.rfind("-")
     if 0 < dash_idx < len(value) - 1:
-        candidate = value[dash_idx + 1:]
+        candidate = value[dash_idx + 1 :]
         if candidate[0].isdigit() and all(c.isdigit() or c == "." for c in candidate):
             name = value[:dash_idx].strip() or None
             return name, candidate
@@ -461,17 +505,21 @@ def _link_versions_to_sbom_record(
     projects: dict[str, tuple[Any, Any]],
     record_id: str,
 ) -> None:
-    """Link every project version to the SBOM record."""
-    for _bom_ref, (project, version) in projects.items():
-        if project.purl:
-            persistence.link_version_to_sbom_record(project.purl, record_id)
-        elif project.name and version.version:
-            persistence.link_version_to_sbom_record_by_name(
-                project.name,
-                project.group,
-                version.version,
-                record_id,
-            )
+    """Link every project version to the SBOM record.
+
+    The same rule as the worker (``ingest_tasks._link_versions_to_sbom_record``):
+    each occurrence is linked by its whole identity (review M1, decision F1),
+    because the purl alone also linked another group's node with the same
+    purl, and a version-less occurrence is linked too (review L2).
+    """
+    for project, version in projects.values():
+        persistence.link_version_to_sbom_record_by_name(
+            project.name,
+            project.group,
+            version.version,
+            record_id,
+            package_url=project.purl,
+        )
 
 
 def _detect_sbom_format(sbom: dict) -> str | None:
@@ -505,9 +553,7 @@ def _run_cyclonedx_inline(
         )
 
         ingested_at = datetime.now(UTC).isoformat()
-        document_hash = hashlib.sha256(
-            json.dumps(sbom, sort_keys=True).encode("utf-8")
-        ).hexdigest()
+        document_hash = hashlib.sha256(json.dumps(sbom, sort_keys=True).encode("utf-8")).hexdigest()
         tool_name, tool_version = _extract_cyclonedx_tool_info(sbom)
         serial_number = (
             sbom.get("serialNumber") if isinstance(sbom.get("serialNumber"), str) else None
@@ -522,8 +568,18 @@ def _run_cyclonedx_inline(
             tool_version=tool_version,
             serial_number=serial_number,
             document_hash=document_hash,
+            # Whether "direct" edges are real (dependency-freshness design §4.5).
+            dependency_graph=processor.dependency_graph,
         )
         _link_versions_to_sbom_record(persistence, projects, record_id)
+        # Same as the worker path: refresh is_latest / is_latest_minor for the
+        # projects in this SBOM, then the consumer counts starting from the
+        # ingested versions only (review finding 5); never fails the ingest
+        # (docs/design/version-scope-filtering.md §3.1).
+        persistence.refresh_version_flags_safely(
+            Persistence.project_keys_from_processed(projects),
+            Persistence.version_keys_from_processed(projects),
+        )
 
         summary = {
             "status": "ok",
@@ -554,9 +610,7 @@ def _run_cyclonedx_inline(
 
     except Exception:  # pylint: disable=broad-exception-caught
         logger.exception("Unexpected error processing SBOM")
-        return jsonify(
-            {"error": "An unexpected error occurred while processing the SBOM"}
-        ), 500
+        return jsonify({"error": "An unexpected error occurred while processing the SBOM"}), 500
 
 
 def _run_spdx_inline(
@@ -579,9 +633,7 @@ def _run_spdx_inline(
         )
 
         ingested_at = datetime.now(UTC).isoformat()
-        document_hash = hashlib.sha256(
-            json.dumps(sbom, sort_keys=True).encode("utf-8")
-        ).hexdigest()
+        document_hash = hashlib.sha256(json.dumps(sbom, sort_keys=True).encode("utf-8")).hexdigest()
         tool_name, tool_version = _extract_spdx_tool_info(sbom)
 
         persistence.create_sbom_record(
@@ -593,8 +645,18 @@ def _run_spdx_inline(
             tool_version=tool_version,
             serial_number=None,
             document_hash=document_hash,
+            # Whether "direct" edges are real (dependency-freshness design §4.5).
+            dependency_graph=processor.dependency_graph,
         )
         _link_versions_to_sbom_record(persistence, packages, record_id)
+        # Same as the worker path: refresh is_latest / is_latest_minor for the
+        # projects in this SBOM, then the consumer counts starting from the
+        # ingested versions only (review finding 5); never fails the ingest
+        # (docs/design/version-scope-filtering.md §3.1).
+        persistence.refresh_version_flags_safely(
+            Persistence.project_keys_from_processed(packages),
+            Persistence.version_keys_from_processed(packages),
+        )
 
         summary = {
             "status": "ok",
@@ -608,8 +670,7 @@ def _run_spdx_inline(
         }
 
         logger.info(
-            "SPDX SBOM ingested (sync): record_id=%s app_id=%s, "
-            "projects=%d, deps=%d, defects=%d",
+            "SPDX SBOM ingested (sync): record_id=%s app_id=%s, projects=%d, deps=%d, defects=%d",
             record_id,
             app_id,
             summary["projects_count"],
@@ -625,9 +686,7 @@ def _run_spdx_inline(
 
     except Exception:  # pylint: disable=broad-exception-caught
         logger.exception("Unexpected error processing SPDX SBOM")
-        return jsonify(
-            {"error": "An unexpected error occurred while processing the SBOM"}
-        ), 500
+        return jsonify({"error": "An unexpected error occurred while processing the SBOM"}), 500
 
 
 def _run_vex_inline(body: dict) -> tuple[Response, int]:

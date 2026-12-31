@@ -1,0 +1,6 @@
+{# Badge for a latest_status value; expects `status`. Labels say "latest
+   release", never "safe" (threat model SF5). #}
+{% if status == 'vulnerable_in_latest' %}<span class="badge badge-vulnerable-latest" title="The project's latest release is affected">Vulnerable in latest release</span>
+{% elif status == 'patched_in_latest' %}<span class="badge badge-patched-latest" title="Only older releases are affected; this says nothing about what is deployed">Patched in latest release</span>
+{% elif status %}<span class="badge badge-unknown" title="Version flags not computed yet">Unknown</span>
+{% endif %}

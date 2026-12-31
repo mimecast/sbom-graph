@@ -177,6 +177,8 @@ import uuid
 from dataclasses import dataclass, field
 
 from falkordb import FalkorDB
+from sbom_graph_model import consumer_flags, direct_flags, version_flags
+from sbom_graph_model.falkordb_tls import hostname_check_kwargs
 from sbom_graph_model.k8s_service_host import resolve_k8s_service_link_host
 
 
@@ -207,7 +209,7 @@ class Version:
     def package_url(self) -> str:
         """Generate package URL (purl) for this version."""
         return f"pkg:maven/{self.project_group}/{self.project_name}@{self.name}?type=jar"
-        
+
 
     @property
     def node_type(self) -> str:
@@ -1889,17 +1891,53 @@ def _log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def reset_requested() -> bool:
+    """Whether ``INIT_DATA_RESET=true`` asks to wipe a non-empty graph first."""
+    return os.environ.get("INIT_DATA_RESET", "").strip().lower() == "true"
+
+
+def prepare_graph(graph, *, reset: bool) -> bool:
+    """Decide whether to load demo data into ``graph``; clear it only on request.
+
+    The Helm init-data job runs this after every install. It used to run
+    ``MATCH (n) DETACH DELETE n`` unconditionally, so a reinstall onto an
+    existing volume destroyed real data. Now a graph that already holds nodes
+    is left alone unless ``reset`` is true.
+
+    Returns:
+        ``True`` to load the demo data, ``False`` to stop without changes.
+    """
+    # The first query also opens the connection.
+    rows = graph.query("MATCH (n) RETURN count(n)").result_set
+    existing = int(rows[0][0]) if rows else 0
+    if existing and not reset:
+        _log(
+            f"Graph already holds {existing} nodes; not loading demo data "
+            "(set INIT_DATA_RESET=true to wipe it and reload)."
+        )
+        return False
+    if existing:
+        graph.query("MATCH (n) DETACH DELETE n")
+        _log("Cleared existing data (INIT_DATA_RESET=true)")
+    return True
+
+
 def create_graph(
     host: str,
     port: int,
     password: str | None = None,
-    graph_name: str = "acme_corp",
+    graph_name: str = "acme-corp",
     ssl_enabled: bool = False,
     ssl_ca_certs: str | None = None,
     ssl_certfile: str | None = None,
     ssl_keyfile: str | None = None,
+    username: str | None = None,
 ) -> None:
-    """Create and populate the FalkorDB graph with acme-corp demo data."""
+    """Create and populate the FalkorDB graph with acme-corp demo data.
+
+    ``username`` is the Redis ACL user (the chart's init-data job has its
+    own); ``None`` means the ``default`` user.
+    """
     _log(f"Connecting to FalkorDB at {host}:{port} (ssl={ssl_enabled}, ca={ssl_ca_certs})...")
 
     socket_timeout = float(os.environ.get("FALKORDB_SOCKET_TIMEOUT", "60.0"))
@@ -1913,6 +1951,8 @@ def create_graph(
     }
     if password:
         connection_kwargs["password"] = password
+    if username:
+        connection_kwargs["username"] = username
     if ssl_enabled:
         connection_kwargs["ssl"] = True
         connection_kwargs["ssl_cert_reqs"] = ssl.CERT_REQUIRED
@@ -1922,6 +1962,10 @@ def create_graph(
             connection_kwargs["ssl_certfile"] = ssl_certfile
         if ssl_keyfile:
             connection_kwargs["ssl_keyfile"] = ssl_keyfile
+        # falkordb defaults ssl_check_hostname=False; use the shared rule (CWE-297).
+        connection_kwargs.update(
+            hostname_check_kwargs(host, ssl=True, mutual_tls=bool(ssl_certfile and ssl_keyfile))
+        )
 
     _log("Creating FalkorDB client...")
     db = FalkorDB(**connection_kwargs)
@@ -1930,13 +1974,8 @@ def create_graph(
 
     _log(f"Creating {graph_name} graph...")
 
-    # Clear existing data if any (first query triggers actual connection)
-    try:
-        _log("Testing connection (MATCH/DETACH DELETE)...")
-        graph.query("MATCH (n) DETACH DELETE n")
-        _log("Cleared existing data")
-    except Exception as e:
-        _log(f"Note: {e}")
+    if not prepare_graph(graph, reset=reset_requested()):
+        return
 
     # Create versions and dependencies
     versions = create_versions()
@@ -2125,6 +2164,37 @@ def create_graph(
     except Exception:
         pass
 
+    # Latest / latest-minor flags, so the reports' default version_scope=latest
+    # works on the demo graph (docs/design/version-scope-filtering.md §3.2).
+    # Every value is a parameter; the query texts are constants.
+    def _rows(query: str, params: dict) -> list[dict]:
+        result = graph.query(query, params)
+        header = [h[1] if isinstance(h, (list, tuple)) else h for h in result.header]
+        if len(result.result_set) >= version_flags.RESULT_CAP:
+            # FalkorDB may have cut the result; never write flags from it.
+            raise version_flags.ResultCapReached("flag query reached the result-set cap")
+        return [dict(zip(header, row, strict=False)) for row in result.result_set]
+
+    _log("Computing latest-version flags...")
+    try:
+        graph.query("CREATE INDEX FOR (v:Version) ON (v.is_latest)")
+    except Exception as exc:  # index already exists on a re-run
+        _log(f"Note: is_latest index not created ({type(exc).__name__})")
+    internal_label = os.environ.get("FALKORDB_INTERNAL_LABEL") or "INTERNAL"
+
+    def _consumer_and_direct_backfill() -> int:
+        written = consumer_flags.refresh_all_consumer_flags(_rows, internal_label=internal_label)
+        direct_flags.refresh_all_direct_flags(_rows, internal_label=internal_label)
+        return written
+
+    flag_counts = version_flags.refresh_all_version_flags(
+        _rows, before_marker=_consumer_and_direct_backfill
+    )
+    _log(
+        f"Version flags: {flag_counts['projects']} projects, {flag_counts['versions']} versions,"
+        f" consumer flags on {flag_counts['consumers']} versions"
+    )
+
     # Print summary statistics
     _log("\n" + "=" * 60)
     _log("GRAPH STATISTICS")
@@ -2198,7 +2268,7 @@ def main():
         host = resolve_k8s_service_link_host(_host_raw)
         port = int(os.environ.get("FALKORDB_PORT", "6379"))
         password = os.environ.get("FALKORDB_PASSWORD")
-        graph_name = os.environ.get("FALKORDB_GRAPH_NAME", "acme_corp")
+        graph_name = os.environ.get("FALKORDB_GRAPH_NAME", "acme-corp")
         ssl_enabled = os.environ.get("FALKORDB_SSL", "false").lower() == "true"
         ssl_ca_certs = os.environ.get("FALKORDB_CA_FILE") or os.environ.get("FALKORDB_CACERTS")
         ssl_certfile = os.environ.get("FALKORDB_CLIENT_CERT")
@@ -2213,6 +2283,7 @@ def main():
             ssl_ca_certs=ssl_ca_certs,
             ssl_certfile=ssl_certfile,
             ssl_keyfile=ssl_keyfile,
+            username=os.environ.get("FALKORDB_USERNAME") or None,
         )
     except Exception as e:
         _log(f"FATAL: {e}")

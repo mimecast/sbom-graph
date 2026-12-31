@@ -1,4 +1,8 @@
 [report]
+# CI coverage gate (scripts/ci/check-project.sh). Set a little below the
+# coverage measured on 2026-12-30; raise it as coverage improves, never lower
+# it to make a build pass (root AGENTS.md rule 13).
+fail_under = 90
 exclude_also =
     no cover: start(.|\n)*?no cover: stop
     def __repr__

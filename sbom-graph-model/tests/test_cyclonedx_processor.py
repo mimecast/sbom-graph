@@ -13,7 +13,6 @@ from sbom_graph_model.cyclonedx.processor import (
 )
 from sbom_graph_model.model import Defect, Project, ProjectType, Version
 
-
 # ---------------------------------------------------------------------------
 # CycloneDXValidationError
 # ---------------------------------------------------------------------------
@@ -208,7 +207,10 @@ class TestParseApplicationFromCycloneDx:
             },
         }
         _, (_, version) = CycloneDXProcessor.parse_application_from_cyclone_dx(
-            app_id="a", public_app_id="b", scan_id="s", metadata_json=metadata,
+            app_id="a",
+            public_app_id="b",
+            scan_id="s",
+            metadata_json=metadata,
         )
         assert version.version == "UNKNOWN"
 
@@ -220,7 +222,10 @@ class TestParseApplicationFromCycloneDx:
             },
         }
         _, (project, _) = CycloneDXProcessor.parse_application_from_cyclone_dx(
-            app_id="a", public_app_id="b", scan_id="s", metadata_json=metadata,
+            app_id="a",
+            public_app_id="b",
+            scan_id="s",
+            metadata_json=metadata,
         )
         assert project.group is None
         assert project.type is None
@@ -234,7 +239,10 @@ class TestParseApplicationFromCycloneDx:
             },
         }
         _, (project, _) = CycloneDXProcessor.parse_application_from_cyclone_dx(
-            app_id="a", public_app_id="b", scan_id="s", metadata_json=metadata,
+            app_id="a",
+            public_app_id="b",
+            scan_id="s",
+            metadata_json=metadata,
         )
         assert project.repo is None
 
@@ -382,9 +390,7 @@ class TestGetAffectsList:
         version.project = project
         projects = {"ref-1": (project, version)}
 
-        result = CycloneDXProcessor._get_affects_list(
-            [{"ref": "ref-1"}], projects
-        )
+        result = CycloneDXProcessor._get_affects_list([{"ref": "ref-1"}], projects)
         assert len(result) == 1
         assert result[0].version == "1.0"
 
@@ -412,9 +418,7 @@ class TestGetAffectsList:
 
     def test_missing_ref_key(self):
         projects = {"ref-1": (Project(), Version())}
-        result = CycloneDXProcessor._get_affects_list(
-            [{"not-ref": "value"}], projects
-        )
+        result = CycloneDXProcessor._get_affects_list([{"not-ref": "value"}], projects)
         assert result == []
 
 
@@ -427,7 +431,7 @@ class TestProcessCycloneDxJson:
     """Tests for CycloneDXProcessor.process_cyclone_dx_json."""
 
     def test_processes_minimal_sbom(self, processor, minimal_cyclonedx):
-        projects, deps, defects = processor.process_cyclone_dx_json(
+        projects, _deps, defects = processor.process_cyclone_dx_json(
             app_id="app-1",
             public_app_id="pub-1",
             gitlab_project_url="https://gitlab.example.com",
@@ -440,7 +444,7 @@ class TestProcessCycloneDxJson:
         assert "CVE-2024-00001" in defects
 
     def test_processes_admin_console_sbom(self, processor, admin_console_sbom):
-        projects, deps, defects = processor.process_cyclone_dx_json(
+        projects, _deps, defects = processor.process_cyclone_dx_json(
             app_id="portal-app-id",
             public_app_id="customer-portal",
             gitlab_project_url=None,
@@ -467,7 +471,7 @@ class TestProcessCycloneDxJson:
         del minimal_cyclonedx["components"]
         del minimal_cyclonedx["dependencies"]
         del minimal_cyclonedx["vulnerabilities"]
-        projects, deps, defects = processor.process_cyclone_dx_json(
+        projects, _deps, defects = processor.process_cyclone_dx_json(
             app_id="a",
             public_app_id="b",
             gitlab_project_url=None,
@@ -478,7 +482,7 @@ class TestProcessCycloneDxJson:
 
     def test_no_dependencies_section(self, processor, minimal_cyclonedx):
         del minimal_cyclonedx["dependencies"]
-        projects, deps, defects = processor.process_cyclone_dx_json(
+        projects, _deps, _defects = processor.process_cyclone_dx_json(
             app_id="a",
             public_app_id="b",
             gitlab_project_url=None,
@@ -488,7 +492,7 @@ class TestProcessCycloneDxJson:
 
     def test_no_vulnerabilities_section(self, processor, minimal_cyclonedx):
         del minimal_cyclonedx["vulnerabilities"]
-        projects, deps, defects = processor.process_cyclone_dx_json(
+        _projects, _deps, defects = processor.process_cyclone_dx_json(
             app_id="a",
             public_app_id="b",
             gitlab_project_url=None,
@@ -498,14 +502,16 @@ class TestProcessCycloneDxJson:
 
     def test_unlinked_libraries_assigned_to_root(self, processor, minimal_cyclonedx):
         """Components not in the dependency tree are linked to the root."""
-        minimal_cyclonedx["components"].append({
-            "bom-ref": "orphan-1",
-            "name": "orphan-lib",
-            "group": "org.orphan",
-            "version": "0.1.0",
-            "type": "library",
-        })
-        projects, deps, defects = processor.process_cyclone_dx_json(
+        minimal_cyclonedx["components"].append(
+            {
+                "bom-ref": "orphan-1",
+                "name": "orphan-lib",
+                "group": "org.orphan",
+                "version": "0.1.0",
+                "type": "library",
+            }
+        )
+        _projects, deps, _defects = processor.process_cyclone_dx_json(
             app_id="a",
             public_app_id="b",
             gitlab_project_url=None,
@@ -549,9 +555,11 @@ class TestProcessCycloneDxJson:
         minimal_cyclonedx["components"] = []
         minimal_cyclonedx["dependencies"] = []
         minimal_cyclonedx["vulnerabilities"] = []
-        projects, deps, defects = processor.process_cyclone_dx_json(
-            app_id="a", public_app_id="b",
-            gitlab_project_url=None, json_data=minimal_cyclonedx,
+        projects, _deps, defects = processor.process_cyclone_dx_json(
+            app_id="a",
+            public_app_id="b",
+            gitlab_project_url=None,
+            json_data=minimal_cyclonedx,
         )
         assert "root-ref" in projects
         assert len(defects) == 0
@@ -744,7 +752,7 @@ class TestAdminConsoleSBOMIntegration:
             assert "bom-ref" in comp, f"Component {i} missing bom-ref"
 
     def test_all_vulnerabilities_parsed(self, processor, admin_console_sbom):
-        projects, deps, defects = processor.process_cyclone_dx_json(
+        _projects, _deps, defects = processor.process_cyclone_dx_json(
             app_id="test-id",
             public_app_id="customer-portal",
             gitlab_project_url=None,
@@ -765,5 +773,44 @@ class TestAdminConsoleSBOMIntegration:
         assert root_project.name == "customer-portal"
         assert root_project.group == "com.acme.apps"
         assert root_project.type == ProjectType.Application
-        assert root_project.repo == "https://bitbucket.acme-corp.internal/customer-portal"
+        assert (
+            root_project.repo == "https://bitbucket.acme-corp.internal/customer-portal"
+        )
         assert root_version.version == "2.1.0"
+
+
+class TestIdentityTextNormalised:
+    """Identity text leaves the parser in its stored form (review D3, 2026-12-30).
+
+    FalkorDB's index cannot find a blank or whitespace-padded string, so the
+    parser strips it and turns a blank value into ``None``
+    (``sbom_graph_model.identity_text``).
+    """
+
+    def test_component_blank_group_is_none(self):
+        project, _ = CycloneDXProcessor.parse_component_from_cyclone_dx(
+            {"name": "x", "group": "", "version": "1", "purl": "pkg:npm/x@1"}, "s"
+        )
+        assert project.group is None
+
+    def test_component_padded_values_are_stripped(self):
+        project, version = CycloneDXProcessor.parse_component_from_cyclone_dx(
+            {"name": " x\n", "group": "\tacme ", "version": " 1 ", "purl": " p "},
+            "s",
+        )
+        assert (project.name, project.group, project.purl) == ("x", "acme", "p")
+        assert version.version == "1"
+
+    def test_component_blank_version_is_none(self):
+        _, version = CycloneDXProcessor.parse_component_from_cyclone_dx(
+            {"name": "x", "version": "  "}, "s"
+        )
+        assert version.version is None
+
+    def test_root_blank_group_and_version(self):
+        metadata = {"component": {"name": "app", "group": " ", "version": ""}}
+        _, (project, version) = CycloneDXProcessor.parse_application_from_cyclone_dx(
+            app_id="a", public_app_id="b", scan_id="s", metadata_json=metadata
+        )
+        assert project.group is None
+        assert version.version == "UNKNOWN"

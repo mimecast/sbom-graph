@@ -7,12 +7,13 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
 
 from flask import Response, jsonify, render_template, request
+from markupsafe import Markup
 
 from sbom_graph_api.exports.streaming import (
     SheetSpec,
@@ -27,6 +28,7 @@ from sbom_graph_api.utils.validation import (
     validate_boolean,
     validate_page,
     validate_page_size,
+    validate_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,6 +53,7 @@ def _excel_sheet_title(title: str) -> str:
     """
     cleaned = _EXCEL_TITLE_INVALID.sub(" ", title).strip()
     return cleaned[:31] or "Report"
+
 
 PAGE_SIZE_OPTIONS = (25, 50, 100, 250, 1000)
 
@@ -200,7 +203,9 @@ def _check_report_rate_limit() -> tuple[Response, int] | None:
         _rate_state[client] = (count, window_start)
         if count > limit:
             retry_after = int(_RATE_WINDOW_SECONDS - (now - window_start)) + 1
-            logger.warning("report rate limit exceeded for %s (%d/%ds)", client, count, _RATE_WINDOW_SECONDS)
+            logger.warning(
+                "report rate limit exceeded for %s (%d/%ds)", client, count, _RATE_WINDOW_SECONDS
+            )
             resp = jsonify({"error": "Too many report requests. Please retry later."})
             resp.headers["Retry-After"] = str(retry_after)
             return resp, 429
@@ -215,6 +220,41 @@ def log_report_access(**fields: Any) -> None:
 # ---------------------------------------------------------------------------
 # Central paged-report renderer (one choke point for all reports)
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ExtraTable:
+    """A second table streamed into the Excel and JSON exports of a report.
+
+    Used for a report's summary (``/reports/dependency-freshness``): Excel
+    gets it as its own sheet, after the main sheet and before the key/value
+    ``Summary`` sheet; JSON gets it as a top-level array named ``json_key``
+    after ``data``. Both stream ``pages()`` one page at a time.
+
+    Attributes:
+        sheet_title: Excel sheet name (sanitised like the main sheet's).
+        json_key: Top-level JSON key of the array.
+        headers: Excel header row.
+        to_cells: One row dict to its Excel cells.
+        pages: Returns an iterable of row pages (called once per export).
+        to_json_row: One row dict to its JSON object (default: unchanged).
+    """
+
+    sheet_title: str
+    json_key: str
+    headers: list[str]
+    to_cells: Callable[[dict[str, Any]], list[Any]]
+    pages: Callable[[], Iterable[list[dict[str, Any]]]]
+    to_json_row: Callable[[dict[str, Any]], dict[str, Any]] | None = None
+
+    def excel_rows(self) -> Iterator[list[Any]]:
+        """Excel rows, streamed page by page."""
+        return (self.to_cells(row) for page in self.pages() for row in page)
+
+    def json_rows(self) -> Iterator[dict[str, Any]]:
+        """JSON rows, streamed page by page."""
+        convert = self.to_json_row or (lambda row: row)
+        return (convert(row) for page in self.pages() for row in page)
 
 
 def render_paged_report(
@@ -241,11 +281,23 @@ def render_paged_report(
     internal_only: bool = False,
     extra_context: dict[str, Any] | None = None,
     page_context_fn: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
+    export_pages: Callable[[], Iterable[list[dict[str, Any]]]] | None = None,
+    export_headers: list[str] | None = None,
+    extra_tables: list[ExtraTable] | None = None,
 ) -> Response | tuple[Response, int]:
     """Render a report as paged HTML, streamed Excel, or streamed JSON.
 
     HTML returns exactly one bounded page; Excel/JSON stream the FULL result set
     page-by-page so memory stays flat (no buffered path → ``all=true`` cannot OOM).
+
+    Optional export hooks (unset, every report behaves as before):
+
+    * ``export_pages``: returns the row pages Excel and JSON stream instead
+      of offset-paging ``fetch_page`` with :func:`iterate_pages` (for
+      example keyset pages, which do not re-sort for every chunk).
+    * ``export_headers``: Excel header row when ``to_export_cells`` writes
+      other columns than the HTML table.
+    * ``extra_tables``: further streamed tables (:class:`ExtraTable`).
     """
     limited = _check_report_rate_limit()
     if limited is not None:
@@ -262,16 +314,31 @@ def render_paged_report(
     export_cells = to_export_cells or to_cells
     json_row = to_json_row or (lambda row: row)
 
+    def _export_row_pages() -> Iterable[list[dict[str, Any]]]:
+        return export_pages() if export_pages is not None else iterate_pages(fetch_page)
+
     if output_format == "excel":
         filename = f"{filename_stem}.xlsx"
         total_for_stats = _safe_int(count(), 0)
         stats_dict = stats_builder(total_for_stats) if stats_builder else {}
-        rows = (export_cells(row) for page in iterate_pages(fetch_page) for row in page)
-        main_sheet = SheetSpec(title=_excel_sheet_title(title), headers=headers, rows=rows)
+        rows = (export_cells(row) for page in _export_row_pages() for row in page)
+        main_sheet = SheetSpec(
+            title=_excel_sheet_title(title), headers=export_headers or headers, rows=rows
+        )
         sheets: list[SheetSpec] = [main_sheet]
+        for table in extra_tables or []:
+            sheets.append(
+                SheetSpec(
+                    title=_excel_sheet_title(table.sheet_title),
+                    headers=table.headers,
+                    rows=table.excel_rows(),
+                )
+            )
         if stats_dict:
             summary_rows = [[str(k), str(v)] for k, v in stats_dict.items()]
-            sheets.append(SheetSpec(title="Summary", headers=["Metric", "Value"], rows=iter(summary_rows)))
+            sheets.append(
+                SheetSpec(title="Summary", headers=["Metric", "Value"], rows=iter(summary_rows))
+            )
         resp = stream_multi_sheet_workbook_response(sheets, filename)
         resp.headers[TOTAL_COUNT_HEADER] = str(total_for_stats)
         return resp
@@ -284,11 +351,14 @@ def render_paged_report(
         meta = {"report_type": report_type, "generated_at": ts()}
         if json_meta:
             meta.update(json_meta)
-        json_rows = (json_row(row) for page in iterate_pages(fetch_page) for row in page)
+        json_rows = (json_row(row) for page in _export_row_pages() for row in page)
+        extra_arrays = [(table.json_key, table.json_rows()) for table in extra_tables or []]
         # X-Total-Count only (not in the body): several report schemas set
         # additionalProperties:false at the top level, so the total is exposed
         # via the header rather than a new document field.
-        resp = stream_json_response(meta, json_rows, filename, stats=stats)
+        resp = stream_json_response(
+            meta, json_rows, filename, stats=stats, extra_arrays=extra_arrays or None
+        )
         resp.headers[TOTAL_COUNT_HEADER] = str(total)
         return resp
 
@@ -363,3 +433,58 @@ def ts() -> str:
     keep importing the short ``ts`` name.
     """
     return get_utc_timestamp()
+
+
+# ------------------------------------------------------------------
+# HTML cell helpers
+#
+# Every helper builds markup from a literal template with Markup.format(),
+# which HTML-escapes each argument.  Never pass an f-string to Markup():
+# that marks unescaped data as safe (Bandit B704).
+# ------------------------------------------------------------------
+
+
+def trust_score_cell(score: float | None) -> Markup | str:
+    """Return a colour-coded trust score cell (0-3 red, 4-6 amber, 7-10 green)."""
+    if score is None:
+        return ""
+    try:
+        s = float(score)
+    except (TypeError, ValueError):
+        return ""
+    if s < 4:
+        css = "trust-score-low"
+    elif s < 7:
+        css = "trust-score-medium"
+    else:
+        css = "trust-score-high"
+    return Markup('<span class="trust-score {}">{}</span>').format(css, f"{s:.1f}")
+
+
+def confidence_badge(confidence: float | None) -> Markup | str:
+    """Return a confidence percentage badge."""
+    if confidence is None:
+        return ""
+    try:
+        pct = float(confidence) * 100
+    except (TypeError, ValueError):
+        return ""
+    return Markup('<span class="confidence-badge">{}%</span>').format(f"{pct:.0f}")
+
+
+def external_link(url: str | None) -> Markup | str:
+    """Return a link for an http(s) URL, or the escaped text for anything else.
+
+    URLs shown in reports (for example ``source_repo_url``) come from
+    ingested SBOMs, so the uploader controls them.  HTML escaping does not
+    neutralise ``javascript:``, ``data:`` or ``vbscript:`` in an ``href``,
+    so only absolute http/https URLs (``validate_url``) become links.
+    """
+    if not url:
+        return ""
+    safe = validate_url(url)
+    if safe is None:
+        return Markup("{}").format(url)
+    return Markup('<a href="{}" target="_blank" rel="noopener noreferrer">{}</a>').format(
+        safe, safe
+    )

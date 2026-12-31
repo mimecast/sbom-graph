@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 # release.sh — Build, tag, optionally push Docker images and update Helm values.
+#
+# LOCAL DEVELOPMENT ONLY. Despite the name, this script does not make
+# releases. Release images, the Helm chart and the PyPI packages are built,
+# signed and published only by .github/workflows/release.yml, from a v* tag
+# on main (threat model SF2). Use this script for minikube and test
+# registries; never push its images to a registry production deploys from.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +30,10 @@ Usage: release.sh [options]
 
 Read sub-project versions from pyproject.toml files, build container images for
 any that have changed, and update the Helm chart values.
+
+For local development and test clusters only. Releases are built and
+published by .github/workflows/release.yml when a v<version> tag is pushed
+on main; images built here are unsigned and have no provenance.
 
 Uses Docker or Podman automatically (prefers docker when buildx works; otherwise
 podman). Override by exporting DOCKER=podman or DOCKER=docker.
@@ -210,6 +220,8 @@ fi
 
 IMAGES_PUSHED_WITH_BUILDX=false
 if $PUSH; then
+    echo "WARNING: --push from a workstation is for test registries only; releases come from" >&2
+    echo "         .github/workflows/release.yml (tag v<version> on main)." >&2
     REGISTRY_ARGS+=(--multi-arch --push)
     IMAGES_PUSHED_WITH_BUILDX=true
 fi

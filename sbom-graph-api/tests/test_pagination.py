@@ -18,15 +18,22 @@ from sbom_graph_api.config import FalkorDBConfig
 @pytest.fixture
 def fdb_config():
     return FalkorDBConfig(
-        host="h", port=6379, password="p", graph_name="g",
-        socket_timeout=30.0, socket_connect_timeout=10.0,
-        internal_label="INTERNAL", ssl=False, ssl_ca_certs=None,
+        host="h",
+        port=6379,
+        password="p",
+        graph_name="g",
+        socket_timeout=30.0,
+        socket_connect_timeout=10.0,
+        internal_label="INTERNAL",
+        ssl=False,
+        ssl_ca_certs=None,
     )
 
 
 @pytest.fixture
 def service(fdb_config):
     from sbom_graph_api.services.falkordb_service import FalkorDBService
+
     return FalkorDBService(fdb_config)
 
 
@@ -34,20 +41,32 @@ def service(fdb_config):
 # Validation bounds — TA-009 (page_size), TA-010 (page/offset)
 # --------------------------------------------------------------------------
 
+
 class TestValidationBounds:
     @pytest.mark.parametrize(
         "raw,expected",
-        [(None, 100), (50, 50), (1, 1), (1000, 1000), (1001, 100),
-         (0, 100), (-1, 100), (99999999, 100), ("abc", 100)],
+        [
+            (None, 100),
+            (50, 50),
+            (1, 1),
+            (1000, 1000),
+            (1001, 100),
+            (0, 100),
+            (-1, 100),
+            (99999999, 100),
+            ("abc", 100),
+        ],
     )
     def test_validate_page_size_clamps(self, raw, expected):
         """TA-009: page_size ∈ [1,1000] default 100; invalid/oversized → default."""
         from sbom_graph_api.utils.validation import validate_page_size
+
         assert validate_page_size(raw) == expected
 
     def test_max_page_size_constant(self):
         """TA-009: MAX_PAGE_SIZE is 1000."""
         from sbom_graph_api.utils.validation import MAX_PAGE_SIZE
+
         assert MAX_PAGE_SIZE == 1000
 
     @pytest.mark.parametrize(
@@ -57,6 +76,7 @@ class TestValidationBounds:
     def test_validate_page_clamps(self, raw, expected):
         """TA-010: page ≥ 1, default 1; invalid → default."""
         from sbom_graph_api.utils.validation import validate_page
+
         assert validate_page(raw) == expected
 
 
@@ -64,10 +84,12 @@ class TestValidationBounds:
 # parse_pagination / PageRequest — TA-001, TA-019
 # --------------------------------------------------------------------------
 
+
 class TestPageRequest:
     def test_offset_is_zero_based_from_page(self, app):
         """TA-001: offset = (page-1)*page_size."""
         from sbom_graph_api.routes.reports._common import parse_pagination
+
         with app.test_request_context("/x?page=3&page_size=100"):
             req = parse_pagination()
         assert req.page == 3
@@ -78,6 +100,7 @@ class TestPageRequest:
     def test_all_flag_parsed(self, app):
         """TA-002: all=true sets unlimited."""
         from sbom_graph_api.routes.reports._common import parse_pagination
+
         with app.test_request_context("/x?all=true"):
             req = parse_pagination()
         assert req.unlimited is True
@@ -85,6 +108,7 @@ class TestPageRequest:
     def test_offset_capped_at_result_window(self, app):
         """TA-019: deep offset clamped to MAX_RESULT_WINDOW (no unbounded SKIP)."""
         from sbom_graph_api.routes.reports._common import MAX_RESULT_WINDOW, parse_pagination
+
         with app.test_request_context("/x?page=999999999&page_size=1000"):
             req = parse_pagination()
         assert req.offset <= MAX_RESULT_WINDOW
@@ -94,17 +118,19 @@ class TestPageRequest:
 # Generic page generator — TA-008 (no buffered path / constant memory)
 # --------------------------------------------------------------------------
 
+
 class TestIteratePages:
     def test_yields_pages_until_short_page(self):
         """TA-008: iterate_pages walks offsets and stops on a short final page."""
         from sbom_graph_api.services.falkordb_service import iterate_pages
+
         data = list(range(250))
 
         calls = []
 
         def fetch(offset, limit):
             calls.append((offset, limit))
-            return data[offset:offset + limit]
+            return data[offset : offset + limit]
 
         pages = list(iterate_pages(fetch, chunk=100))
         assert [len(p) for p in pages] == [100, 100, 50]
@@ -123,6 +149,7 @@ class TestIteratePages:
 
     def test_empty_first_page_terminates(self):
         from sbom_graph_api.services.falkordb_service import iterate_pages
+
         assert list(iterate_pages(lambda _offset, _limit: [], chunk=100)) == []
 
 
@@ -130,11 +157,13 @@ class TestIteratePages:
 # Paged service methods + counts — TA-011, TA-016, TA-017
 # --------------------------------------------------------------------------
 
+
 class TestPagedServiceMethods:
     def test_get_all_projects_accepts_offset_and_parameterises(self, service):
         """TA-011: SKIP/LIMIT use query params or a validated integer literal —
         never an interpolated user string."""
         import re
+
         with patch.object(service, "execute_query", return_value=[]) as ex:
             service.get_all_projects(limit=10, offset=20, internal_only=False)
         assert ex.called
@@ -165,12 +194,15 @@ class TestPagedServiceMethods:
 
         with patch.object(service, "execute_query", side_effect=spy):
             service.count_all_projects(internal_only=True)
-        assert any("INTERNAL" in q for q in captured["queries"]), \
+        assert any("INTERNAL" in q for q in captured["queries"]), (
             "count must include the INTERNAL label when internal_only=True"
+        )
 
     def test_internal_only_false_count_has_no_internal_label(self, service):
         captured = []
-        with patch.object(service, "execute_query", side_effect=lambda q, p=None: captured.append(q) or [[0]]):
+        with patch.object(
+            service, "execute_query", side_effect=lambda q, p=None: captured.append(q) or [[0]]
+        ):
             service.count_all_projects(internal_only=False)
         assert not any(":INTERNAL" in q for q in captured)
 
@@ -178,6 +210,7 @@ class TestPagedServiceMethods:
 # --------------------------------------------------------------------------
 # HTML paging behaviour at the route — TA-001, TA-005, TA-007, TA-016, TA-018
 # --------------------------------------------------------------------------
+
 
 class TestProjectsPagingRoute:
     def _mock_service(self, rows, total):
@@ -190,9 +223,11 @@ class TestProjectsPagingRoute:
     def test_html_requests_single_bounded_page(self, client):
         """TA-001/TA-008: HTML fetches ONE page (offset/limit), never the whole set."""
         from sbom_graph_api.utils.validation import MAX_PAGE_SIZE
+
         with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as g:
             g.return_value = self._mock_service(
-                [{"project_name": "a", "version": "1", "package_url": None}], 500)
+                [{"project_name": "a", "version": "1", "package_url": None}], 500
+            )
             resp = client.get("/reports/projects?page=2&page_size=100")
         assert resp.status_code == 200
         _, kwargs = g.return_value.get_all_projects.call_args
@@ -204,7 +239,8 @@ class TestProjectsPagingRoute:
         """TA-005: page nav + 'Page X of Y (N total)' present."""
         with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as g:
             g.return_value = self._mock_service(
-                [{"project_name": "a", "version": "1", "package_url": None}], 500)
+                [{"project_name": "a", "version": "1", "package_url": None}], 500
+            )
             resp = client.get("/reports/projects?page=2&page_size=100")
         html = resp.data.decode()
         assert "Page 2 of 5" in html
@@ -213,6 +249,7 @@ class TestProjectsPagingRoute:
     def test_oversized_page_size_does_not_blow_up(self, client):
         """TA-009 (route): page_size=99999999 → clamped, still 200, bounded fetch."""
         from sbom_graph_api.utils.validation import MAX_PAGE_SIZE
+
         with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as g:
             g.return_value = self._mock_service([], 0)
             resp = client.get("/reports/projects?page_size=99999999")
@@ -236,6 +273,7 @@ class TestProjectsPagingRoute:
 # Rolled-out list reports — snapshots & self-dependencies (follow-on)
 # --------------------------------------------------------------------------
 
+
 class TestRolledOutListReports:
     def _svc(self, rows, total):
         svc = MagicMock()
@@ -249,8 +287,16 @@ class TestRolledOutListReports:
         """Snapshots: HTML page is offset-aware and a count query backs the pager."""
         with patch("sbom_graph_api.routes.reports.dependencies.get_falkordb_service") as g:
             g.return_value = self._svc(
-                [{"application": "a", "app_version": "1", "dependency": "d",
-                  "dep_version": "1-SNAPSHOT"}], 500)
+                [
+                    {
+                        "application": "a",
+                        "app_version": "1",
+                        "dependency": "d",
+                        "dep_version": "1-SNAPSHOT",
+                    }
+                ],
+                500,
+            )
             resp = client.get("/reports/snapshots?page=2&page_size=100&internal_only=true")
         assert resp.status_code == 200
         assert "Page 2 of 5" in resp.data.decode()
@@ -269,7 +315,8 @@ class TestRolledOutListReports:
     def test_self_dependencies_paged_and_counted(self, client):
         with patch("sbom_graph_api.routes.reports.dependencies.get_falkordb_service") as g:
             g.return_value = self._svc(
-                [{"project_name": "p", "version": "1", "relationship_type": "DEPENDS_ON"}], 7)
+                [{"project_name": "p", "version": "1", "relationship_type": "DEPENDS_ON"}], 7
+            )
             resp = client.get("/reports/self-dependencies?page=1&page_size=25")
         assert resp.status_code == 200
         _, kw = g.return_value.find_self_dependencies.call_args
@@ -280,8 +327,14 @@ class TestRolledOutListReports:
         with patch("sbom_graph_api.routes.reports.inventory.get_falkordb_service") as g:
             svc = MagicMock()
             svc.get_all_source_repos.return_value = [
-                {"url": "https://g/r", "vcs_type": "git", "namespace": "g",
-                 "name": "r", "package_count": 3}]
+                {
+                    "url": "https://g/r",
+                    "vcs_type": "git",
+                    "namespace": "g",
+                    "name": "r",
+                    "package_count": 3,
+                }
+            ]
             svc.count_source_repos.return_value = 300
             g.return_value = svc
             resp = client.get("/reports/source-repos?page=2&page_size=100&internal_only=true")

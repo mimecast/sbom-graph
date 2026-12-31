@@ -1,5 +1,14 @@
 {{- if and .Values.sbomGraphApi.enabled .Values.ingress.enabled .Values.falkordb.tls.enabled }}
-# Traefik backend transport: sbom-graph-api serves HTTPS (self-signed pod cert).
+{{- $bt := .Values.ingress.backendTLS | default dict }}
+{{- $verify := ternary $bt.verify true (hasKey $bt "verify") }}
+{{- if and $verify (include "sbom-graph.tls.isProvided" .) (not (include "sbom-graph.tls.apiProvided" .)) }}
+{{- fail (printf "ingress.backendTLS.verify needs an API certificate in the user-provided TLS mode: set falkordb.tls.apiKey and falkordb.tls.apiCert (SANs %s, signed by caCert), or set ingress.backendTLS.verify=false to accept an unverified ingress-to-API hop" (include "sbom-graph.sbomGraphApi.dnsNames" . | fromJsonArray | join ", ")) }}
+{{- end }}
+# Traefik backend transport: sbom-graph-api serves HTTPS with its own
+# certificate, issued for the API Service by the chart CA (finding T1).
+# Traefik sends serverName as SNI and checks the certificate against it and
+# against the CA in the referenced Secret (key ca.crt), which must be in
+# this namespace.
 apiVersion: traefik.io/v1alpha1
 kind: ServersTransport
 metadata:
@@ -7,6 +16,19 @@ metadata:
   labels:
     {{- include "sbom-graph.sbomGraphApi.labels" . | nindent 4 }}
 spec:
+  {{- if $verify }}
+  serverName: {{ include "sbom-graph.sbomGraphApi.serverName" . | quote }}
+  insecureSkipVerify: false
+  {{- if $bt.legacyRootCAsSecrets }}
+  rootCAsSecrets:
+    - {{ include "sbom-graph.tls.caSecretName" . }}
+  {{- else }}
+  rootCAs:
+    - secret: {{ include "sbom-graph.tls.caSecretName" . }}
+  {{- end }}
+  {{- else }}
+  # ingress.backendTLS.verify=false: certificate not verified (finding T1).
   serverName: {{ .Values.ingress.host | quote }}
   insecureSkipVerify: true
+  {{- end }}
 {{- end }}

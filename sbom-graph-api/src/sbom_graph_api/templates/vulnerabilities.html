@@ -31,6 +31,8 @@
             <span class="toggle-status" id="toggleStatus">{{ 'Internal Only' if internal_only else 'All projects' }}</span>
         </div>
 
+        {% include '_version_scope.html' %}
+
         <div class="vex-filter-container">
             <label for="vexFilterSelect" class="toggle-label">VEX:</label>
             <select id="vexFilterSelect" class="vex-filter-select">
@@ -83,6 +85,9 @@
                     <th>Last Scanned</th>
                     <th>VEX Status</th>
                     <th>Affected Versions</th>
+                    <th title="Per project: is its latest release affected? Says nothing about what is deployed.">Latest Release</th>
+                    <th title="Does the latest release of an application in scope still ship an affected version? Says nothing about what is deployed.">Latest Applications</th>
+                    <th title="Latest releases of projects in scope that depend directly (one edge) on an affected version.">Latest Direct Dependants</th>
                     <th>Actions</th>
                 </tr>
             </thead>
@@ -90,7 +95,7 @@
                 {% for vuln in vulnerabilities %}
                 <tr class="{{ 'vex-highlight-under-investigation' if vuln.vex_status == 'under_investigation' else '' }}">
                     <td>
-                        <a href="/reports/vulnerability-dependants/{{ vuln.defect_id }}{% if internal_only %}?internal_only=true{% endif %}" class="vuln-link">
+                        <a href="/reports/vulnerability-dependants/{{ vuln.defect_id|path_segment }}?{{ scope_query }}" class="vuln-link">
                             {{ vuln.defect_id }}
                         </a>
                     </td>
@@ -112,15 +117,49 @@
                         <ul class="affected-versions">
                             {% for affected in vuln.affected_versions %}
                             <li>
-                                <a href="/visualizations/dependants/{{ affected.project_name }}/{{ affected.version }}{% if internal_only %}?internal_only=true{% endif %}" title="View dependants graph">
+                                <a href="/visualizations/dependants/{{ affected.project_name|path_segment }}/{{ affected.version|path_segment }}{% if internal_only %}?internal_only=true{% endif %}" title="View dependants graph">
                                     {{ affected.project_name }}:{{ affected.version }}
                                 </a>
+                                {% if affected.is_latest %}<span class="badge badge-unknown" title="This is the project's latest release">latest</span>{% endif %}
                             </li>
                             {% endfor %}
                         </ul>
                     </td>
                     <td>
-                        <a href="/reports/vulnerability-dependants/{{ vuln.defect_id }}{% if internal_only %}?internal_only=true{% endif %}" class="download-link" style="padding: 5px 10px; font-size: 12px;">
+                        <ul class="affected-versions">
+                            {% for proj in vuln.project_status %}
+                            <li>{{ proj.project_name }}{% if proj.latest_version %} ({{ proj.latest_version }}{% if proj.latest_approximate %}, approx.{% endif %}){% endif %}:
+                                {% set status = proj.status %}{% include '_latest_status_badge.html' %}</li>
+                            {% endfor %}
+                        </ul>
+                    </td>
+                    <td>
+                        {% set status = vuln.consumer_status %}{% include '_latest_status_badge.html' %}
+                        {% if vuln.consuming_apps %}
+                        <div class="consumers" title="Applications in scope that ship an affected version">
+                            {{ vuln.consuming_apps_min_count }}{% if vuln.consuming_apps_min_count > vuln.consuming_apps|length or vuln.consumers_approximate %}+{% endif %}
+                            app{{ '' if vuln.consuming_apps_min_count == 1 else 's' }}: {{ vuln.consuming_apps|join(', ') }}
+                        </div>
+                        {% elif vuln.consumers_approximate %}
+                        <div class="consumers">Consumers not computed yet</div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% set status = vuln.direct_status %}{% include '_latest_status_badge.html' %}
+                        {% if vuln.direct_dependants %}
+                        <div class="consumers" title="Latest project releases in scope that depend directly on an affected version">
+                            {{ vuln.direct_dependants_min_count }}{% if vuln.direct_dependants_min_count > vuln.direct_dependants|length %}+{% endif %}:
+                            {{ vuln.direct_dependants|join(', ') }}
+                        </div>
+                        {% elif vuln.direct_counts_missing %}
+                        <div class="consumers">Not computed yet</div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        <a href="/reports/cve-impact/{{ vuln.defect_id|path_segment }}?{{ scope_query }}" class="download-link" style="padding: 5px 10px; font-size: 12px;">
+                            CVE Impact
+                        </a>
+                        <a href="/reports/vulnerability-dependants/{{ vuln.defect_id|path_segment }}?{{ scope_query }}" class="download-link" style="padding: 5px 10px; font-size: 12px;">
                             View Affected
                         </a>
                     </td>
@@ -152,7 +191,7 @@
             if (isChecked) {
                 currentUrl.searchParams.set('internal_only', 'true');
             } else {
-                currentUrl.searchParams.delete('internal_only');
+                currentUrl.searchParams.set('internal_only', 'false');
             }
 
             applyDefectIdMatchToUrl(currentUrl);

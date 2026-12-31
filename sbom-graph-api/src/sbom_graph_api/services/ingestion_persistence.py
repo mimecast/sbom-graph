@@ -47,6 +47,7 @@ def create_ingestion_persistence(app_config: AppConfig | None = None) -> Persist
         port=falk.port,
         graph_name=falk.graph_name,
         password=falk.password or "",
+        username=falk.username,
         ssl=falk.ssl,
         ssl_ca_certs=falk.ssl_ca_certs,
         ssl_certfile=falk.ssl_certfile,
@@ -58,8 +59,7 @@ def create_ingestion_persistence(app_config: AppConfig | None = None) -> Persist
         persistence.reload_internal_prefixes_from_env_and_overlay(env_csv)
     except ValueError as exc:
         logger.warning(
-            "Invalid internal-prefix overlay in FalkorDB; using env INTERNAL_PREFIXES "
-            "only: %s",
+            "Invalid internal-prefix overlay in FalkorDB; using env INTERNAL_PREFIXES only: %s",
             exc,
         )
         persistence.internal_prefixes = list(base_prefixes)

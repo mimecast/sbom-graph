@@ -42,6 +42,7 @@
             </label>
             <span class="toggle-status" id="toggleStatus">{{ 'Internal Only' if internal_only else 'All projects' }}</span>
         </div>
+        {% include '_version_scope.html' %}
         <div class="download-links">
             {% if json_url %}
             <a href="{{ json_url }}" class="download-link">Download as JSON</a>
@@ -80,7 +81,7 @@
         document.getElementById('internalOnlyToggle').addEventListener('change', function() {
             const url = new URL(window.location.href);
             if (this.checked) url.searchParams.set('internal_only', 'true');
-            else url.searchParams.delete('internal_only');
+            else url.searchParams.set('internal_only', 'false');
             window.location.href = url.toString();
         });
     </script>

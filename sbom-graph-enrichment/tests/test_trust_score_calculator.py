@@ -20,24 +20,44 @@ class TestTrustScoreCalculator:
 
     def test_all_sources_present(self) -> None:
         findings = [
-            _make_finding(FindingKind.SCORECARD, "scorecard", {
-                "overall_score": 7.5,
-                "checks": {
-                    "Code-Review": 8,
-                    "Maintained": 10,
-                    "Branch-Protection": 6,
-                    "Pinned-Dependencies": 7,
+            _make_finding(
+                FindingKind.SCORECARD,
+                "scorecard",
+                {
+                    "overall_score": 7.5,
+                    "checks": {
+                        "Code-Review": 8,
+                        "Maintained": 10,
+                        "Branch-Protection": 6,
+                        "Pinned-Dependencies": 7,
+                    },
                 },
-            }),
-            _make_finding(FindingKind.VULNERABILITY, "osv", {
-                "id": "GHSA-1", "severity": "high",
-            }),
-            _make_finding(FindingKind.OSSINDEX, "ossindex", {
-                "id": "sonatype-1", "severity": "medium", "cvss_score": 5.0,
-            }),
-            _make_finding(FindingKind.DEPSDEV, "depsdev", {
-                "advisory_count": 1, "published_at": "2024-01-01",
-            }),
+            ),
+            _make_finding(
+                FindingKind.VULNERABILITY,
+                "osv",
+                {
+                    "id": "GHSA-1",
+                    "severity": "high",
+                },
+            ),
+            _make_finding(
+                FindingKind.OSSINDEX,
+                "ossindex",
+                {
+                    "id": "sonatype-1",
+                    "severity": "medium",
+                    "cvss_score": 5.0,
+                },
+            ),
+            _make_finding(
+                FindingKind.DEPSDEV,
+                "depsdev",
+                {
+                    "advisory_count": 1,
+                    "published_at": "2024-01-01",
+                },
+            ),
         ]
         calc = TrustScoreCalculator()
         result = calc.compute("pkg:npm/test@1.0", findings)
@@ -61,12 +81,22 @@ class TestTrustScoreCalculator:
 
     def test_only_osv_vulns(self) -> None:
         findings = [
-            _make_finding(FindingKind.VULNERABILITY, "osv", {
-                "id": "CVE-1", "severity": "critical",
-            }),
-            _make_finding(FindingKind.VULNERABILITY, "osv", {
-                "id": "CVE-2", "severity": "high",
-            }),
+            _make_finding(
+                FindingKind.VULNERABILITY,
+                "osv",
+                {
+                    "id": "CVE-1",
+                    "severity": "critical",
+                },
+            ),
+            _make_finding(
+                FindingKind.VULNERABILITY,
+                "osv",
+                {
+                    "id": "CVE-2",
+                    "severity": "high",
+                },
+            ),
         ]
         calc = TrustScoreCalculator()
         result = calc.compute("pkg:npm/risky@1.0", findings)
@@ -77,9 +107,13 @@ class TestTrustScoreCalculator:
 
     def test_no_vulns_perfect_vuln_score(self) -> None:
         findings = [
-            _make_finding(FindingKind.SCORECARD, "scorecard", {
-                "checks": {"Code-Review": 10, "Maintained": 10},
-            }),
+            _make_finding(
+                FindingKind.SCORECARD,
+                "scorecard",
+                {
+                    "checks": {"Code-Review": 10, "Maintained": 10},
+                },
+            ),
         ]
         calc = TrustScoreCalculator()
         result = calc.compute("pkg:npm/safe@1.0", findings)
@@ -112,10 +146,14 @@ class TestTrustScoreCalculator:
 
     def test_depsdev_fallback_for_scorecard_checks(self) -> None:
         findings = [
-            _make_finding(FindingKind.DEPSDEV, "depsdev", {
-                "scorecard_checks": {"Code-Review": 7, "SAST": 8},
-                "advisory_count": 0,
-            }),
+            _make_finding(
+                FindingKind.DEPSDEV,
+                "depsdev",
+                {
+                    "scorecard_checks": {"Code-Review": 7, "SAST": 8},
+                    "advisory_count": 0,
+                },
+            ),
         ]
         calc = TrustScoreCalculator()
         result = calc.compute("pkg:npm/test@1.0", findings)
@@ -125,10 +163,14 @@ class TestTrustScoreCalculator:
 
     def test_depsdev_scorecard_fallback_when_v2_missing(self) -> None:
         findings = [
-            _make_finding(FindingKind.DEPSDEV, "depsdev", {
-                "scorecard_checks": {"Maintained": 9},
-                "advisory_count": 0,
-            }),
+            _make_finding(
+                FindingKind.DEPSDEV,
+                "depsdev",
+                {
+                    "scorecard_checks": {"Maintained": 9},
+                    "advisory_count": 0,
+                },
+            ),
         ]
         calc = TrustScoreCalculator()
         result = calc.compute("pkg:npm/test@1.0", findings)
@@ -137,9 +179,14 @@ class TestTrustScoreCalculator:
 
     def test_many_critical_vulns_floor_at_zero(self) -> None:
         findings = [
-            _make_finding(FindingKind.VULNERABILITY, "osv", {
-                "id": f"CVE-{i}", "severity": "critical",
-            })
+            _make_finding(
+                FindingKind.VULNERABILITY,
+                "osv",
+                {
+                    "id": f"CVE-{i}",
+                    "severity": "critical",
+                },
+            )
             for i in range(10)
         ]
         calc = TrustScoreCalculator()
@@ -149,10 +196,14 @@ class TestTrustScoreCalculator:
 
     def test_scorecard_raw_is_serialized(self) -> None:
         findings = [
-            _make_finding(FindingKind.SCORECARD, "scorecard", {
-                "overall_score": 5.0,
-                "checks": {"Maintained": 5},
-            }),
+            _make_finding(
+                FindingKind.SCORECARD,
+                "scorecard",
+                {
+                    "overall_score": 5.0,
+                    "checks": {"Maintained": 5},
+                },
+            ),
         ]
         calc = TrustScoreCalculator()
         result = calc.compute("pkg:npm/test@1.0", findings)

@@ -48,7 +48,6 @@ from sbom_graph_enrichment.ingest_tasks import (
     process_spdx,
 )
 
-
 # ---------------------------------------------------------------------------
 # Pure-helper unit tests
 # ---------------------------------------------------------------------------
@@ -68,7 +67,9 @@ class TestHelpers:
         assert len(_document_hash(doc1)) == 64  # SHA-256 hex
 
     def test_extract_cyclonedx_tool_info_from_v1_5_components(self) -> None:
-        sbom = {"metadata": {"tools": {"components": [{"name": "syft", "version": "0.99"}]}}}
+        sbom = {
+            "metadata": {"tools": {"components": [{"name": "syft", "version": "0.99"}]}}
+        }
         assert _extract_cyclonedx_tool_info(sbom) == ("syft", "0.99")
 
     def test_extract_cyclonedx_tool_info_from_v1_4_list(self) -> None:
@@ -80,7 +81,9 @@ class TestHelpers:
         assert _extract_cyclonedx_tool_info({"metadata": {}}) == (None, None)
 
     def test_extract_spdx_tool_info_picks_first_tool_creator(self) -> None:
-        sbom = {"creationInfo": {"creators": ["Organization: acme", "Tool: trivy-0.45.0"]}}
+        sbom = {
+            "creationInfo": {"creators": ["Organization: acme", "Tool: trivy-0.45.0"]}
+        }
         assert _extract_spdx_tool_info(sbom) == ("trivy", "0.45.0")
 
     def test_parse_spdx_tool_creator_handles_no_version(self) -> None:
@@ -108,7 +111,9 @@ def _cdx_sbom() -> dict:
         "bomFormat": "CycloneDX",
         "specVersion": "1.4",
         "serialNumber": "urn:uuid:11111111-1111-1111-1111-111111111111",
-        "metadata": {"component": {"name": "svc", "version": "1.0.0", "bom-ref": "app"}},
+        "metadata": {
+            "component": {"name": "svc", "version": "1.0.0", "bom-ref": "app"}
+        },
         "components": [],
         "dependencies": [],
     }
@@ -165,11 +170,21 @@ class TestProcessCyclonedx:
         kwargs = persistence.create_sbom_record.call_args.kwargs
         assert kwargs["sbom_format"] == "cyclonedx"
         assert kwargs["source"] == "api_upload"
-        assert kwargs["serial_number"] == "urn:uuid:11111111-1111-1111-1111-111111111111"
-        assert kwargs["document_hash"] == _document_hash(_cdx_sbom())
-        persistence.link_version_to_sbom_record.assert_called_once_with(
-            "pkg:maven/com.example/app@1.0.0", "rec-1"
+        assert (
+            kwargs["serial_number"] == "urn:uuid:11111111-1111-1111-1111-111111111111"
         )
+        assert kwargs["document_hash"] == _document_hash(_cdx_sbom())
+        # Requirement moved (review M1, 2026-12-31): the record is linked by
+        # the occurrence's whole identity, its purl included, never by the purl
+        # alone (which also linked another group's node with that purl).
+        persistence.link_version_to_sbom_record_by_name.assert_called_once_with(
+            "app",
+            "com.example",
+            "1.0.0",
+            "rec-1",
+            package_url="pkg:maven/com.example/app@1.0.0",
+        )
+        persistence.link_version_to_sbom_record.assert_not_called()
 
     def test_links_by_name_when_no_purl(self) -> None:
         persistence = MagicMock()
@@ -180,7 +195,11 @@ class TestProcessCyclonedx:
             proj.group = "com.example"
             ver = MagicMock(version="1.0.0")
             proc = MagicMock()
-            proc.process_cyclone_dx_json.return_value = ({"r": (proj, ver)}, {"r": set()}, {})
+            proc.process_cyclone_dx_json.return_value = (
+                {"r": (proj, ver)},
+                {"r": set()},
+                {},
+            )
             proc_cls.return_value = proc
 
             process_cyclonedx(
@@ -192,8 +211,10 @@ class TestProcessCyclonedx:
                 project_url=None,
             )
 
+        # Requirement moved (review M1, 2026-12-31): one call for every
+        # occurrence, which states that it has no purl (package_url=None).
         persistence.link_version_to_sbom_record_by_name.assert_called_once_with(
-            "app", "com.example", "1.0.0", "rec-2"
+            "app", "com.example", "1.0.0", "rec-2", package_url=None
         )
 
     def test_validation_error_propagates(self) -> None:
@@ -202,7 +223,9 @@ class TestProcessCyclonedx:
         persistence = MagicMock()
         with patch("sbom_graph_enrichment.ingest_tasks.CycloneDXProcessor") as proc_cls:
             proc = MagicMock()
-            proc.process_cyclone_dx_json.side_effect = CycloneDXValidationError("missing field")
+            proc.process_cyclone_dx_json.side_effect = CycloneDXValidationError(
+                "missing field"
+            )
             proc_cls.return_value = proc
 
             with pytest.raises(CycloneDXValidationError):

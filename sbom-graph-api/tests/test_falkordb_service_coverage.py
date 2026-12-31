@@ -65,10 +65,14 @@ class TestGetDependantsWithPartitionsAndPaths:
         edges = [
             {"source": "app:2.0", "target": "lib:1.0", "type": "DEPENDS_ON"},
         ]
+        # Requirement change 2026-12-30 (todo.md section 18, review follow-up):
+        # the dependants report must know whether the walk was cut short (a
+        # depth cut-off gives "unknown", not "patched"), so it now calls
+        # walk_transitive_dependants, which also returns `truncated`.
         with patch.object(
             db_service,
-            "get_transitive_dependants",
-            return_value=(nodes, edges),
+            "walk_transitive_dependants",
+            return_value=(nodes, edges, False),
         ):
             result = db_service.get_dependants_with_partitions_and_paths(
                 "lib",
@@ -91,10 +95,14 @@ class TestGetDependantsWithPartitionsAndPaths:
         nodes = [
             {"id": "lib:1.0", "project_name": "lib", "version": "1.0", "labels": []},
         ]
+        # Requirement change 2026-12-30 (todo.md section 18, review follow-up):
+        # the dependants report must know whether the walk was cut short (a
+        # depth cut-off gives "unknown", not "patched"), so it now calls
+        # walk_transitive_dependants, which also returns `truncated`.
         with patch.object(
             db_service,
-            "get_transitive_dependants",
-            return_value=(nodes, []),
+            "walk_transitive_dependants",
+            return_value=(nodes, [], False),
         ):
             result = db_service.get_dependants_with_partitions_and_paths(
                 "lib",
@@ -117,10 +125,14 @@ class TestGetDependantsWithPartitionsAndPaths:
             {"source": "app:1.0", "target": "mid:1.0", "type": "DEPENDS_ON"},
             {"source": "mid:1.0", "target": "lib:1.0", "type": "DEPENDS_ON"},
         ]
+        # Requirement change 2026-12-30 (todo.md section 18, review follow-up):
+        # the dependants report must know whether the walk was cut short (a
+        # depth cut-off gives "unknown", not "patched"), so it now calls
+        # walk_transitive_dependants, which also returns `truncated`.
         with patch.object(
             db_service,
-            "get_transitive_dependants",
-            return_value=(nodes, edges),
+            "walk_transitive_dependants",
+            return_value=(nodes, edges, False),
         ):
             result = db_service.get_dependants_with_partitions_and_paths(
                 "lib",
@@ -324,15 +336,12 @@ class TestGetPackageVulnerabilities:
         dep_rows = [
             ["pkg:maven/org/dep@1.0"],
         ]
+        # Requirement change 2026-12-30 (audit finding H6, threat model D4):
+        # transitive vulnerabilities must not be cut at FalkorDB's result-set
+        # cap, so the query returns one row per purl with its defects
+        # collected ([id, severity, description, aliases, source]).
         trans_rows = [
-            [
-                "pkg:maven/org/dep@1.0",
-                "CVE-2",
-                "MEDIUM",
-                "d2",
-                [],
-                "osv",
-            ],
+            ["pkg:maven/org/dep@1.0", [["CVE-2", "MEDIUM", "d2", [], "osv"]]],
         ]
 
         def query_side_effect(query: str, params: dict | None = None):
@@ -398,14 +407,23 @@ class TestComputePatchPlan:
                 "com.example",
             ],
         ]
+        # Requirement change 2026-12-30 (todo.md section 18; security review
+        # finding 7): contacts for all listed packages come from ONE batched
+        # query after the walk, so each row now starts with the purl and the
+        # query runs after the level queries.
         contact_rows = [
-            ["dev@example.com", "team-a", "#slack"],
+            ["pkg:maven/org/lib@1.0", "dev@example.com", "team-a", "#slack"],
         ]
         dep_rows = []  # No level 1 deps
+        # Requirement change 2026-12-30 (todo.md section 18; security review
+        # finding 5): the level-0 status applies VEX on each project's latest
+        # release, which costs one batched latest_defect_statuses query at the
+        # end. No rows here = no flags = "unknown".
+        latest_status_rows = []
         with patch.object(
             db_service,
             "execute_query",
-            side_effect=[defect_rows, level0_rows, contact_rows, dep_rows],
+            side_effect=[defect_rows, level0_rows, dep_rows, contact_rows, latest_status_rows],
         ):
             result = db_service.compute_patch_plan("CVE-2024-123")
         assert result["defect"] is not None
@@ -790,7 +808,13 @@ class TestGetTransitiveDependenciesUnfiltered:
         self,
         db_service: FalkorDBService,
     ) -> None:
-        """Timeout/ConnectionError in query does not raise; continues."""
+        """A failed batch query raises instead of being skipped.
+
+        Requirement change 2026-12-30 (threat model D4; independent review
+        finding M2 of the result-cap fixes): a skipped batch left a silent
+        hole in the walk, reported as complete. A failed page now fails the
+        request (the generic 500 with the request ID).
+        """
         root = {"properties": {"project_name": "p", "name": "1.0"}, "labels": []}
         with patch.object(db_service, "find_version", return_value=root):
             with patch.object(
@@ -798,13 +822,11 @@ class TestGetTransitiveDependenciesUnfiltered:
                 "execute_query",
                 side_effect=TimeoutError("timeout"),
             ):
-                nodes, edges = db_service._get_transitive_dependencies_unfiltered(  # noqa: SLF001
-                    "p",
-                    "1.0",
-                )
-        assert len(nodes) == 1
-        assert nodes[0]["id"] == "p:1.0"
-        assert edges == []
+                with pytest.raises(TimeoutError):
+                    db_service._get_transitive_dependencies_unfiltered(  # noqa: SLF001
+                        "p",
+                        "1.0",
+                    )
 
 
 class TestGetVulnerabilityDependants:
@@ -907,8 +929,11 @@ class TestGetVexStatusesForVersions:
         db_service: FalkorDBService,
     ) -> None:
         """Returns purl -> vex_status for highest-severity vuln with VEX."""
+        # Requirement change 2026-12-30 (audit finding M9, threat model D4):
+        # one row per purl with its [severity, status, timestamp] candidates
+        # collected, so a batch of 500 purls cannot reach the result-set cap.
         rows = [
-            ["pkg:maven/org/lib@1.0", "HIGH", "not_affected", "2024-06-01T00:00:00Z"],
+            ["pkg:maven/org/lib@1.0", [["HIGH", "not_affected", "2024-06-01T00:00:00Z"]]],
         ]
         with patch.object(db_service, "execute_query", return_value=rows):
             result = db_service.get_vex_statuses_for_versions(
@@ -1096,8 +1121,10 @@ class TestGetPackagesBySourceRepo:
         db_service: FalkorDBService,
     ) -> None:
         """Returns packages sourced from given repo."""
+        # Requirement change 2026-12-30 (version_scope option, keyset paging):
+        # rows also carry is_latest, is_latest_minor and the node id.
         rows = [
-            ["proj", "com.example", "1.0", "purl", "CycloneDX"],
+            ["proj", "com.example", "1.0", "purl", "CycloneDX", True, True, 7],
         ]
         with patch.object(db_service, "execute_query", return_value=rows):
             result = db_service.get_packages_by_source_repo(
@@ -1116,22 +1143,35 @@ class TestGetVulnerabilitiesBySourceRepo:
         db_service: FalkorDBService,
     ) -> None:
         """Returns vulnerabilities in packages from repo."""
+        # Requirement change 2026-12-30 (audit finding H7, threat model D4):
+        # one row per repository version with its defects collected
+        # ([id, severity, description, vex]), keyset-paged by the version's
+        # id: project, version, group, four flags, consumers, defects, id.
         rows = [
             [
-                "CVE-2024-001",
-                "HIGH",
-                "Description",
                 "proj",
                 "1.0",
+                None,
+                None,
+                None,
+                None,
+                None,
+                {},
+                [["CVE-2024-001", "HIGH", "Description", []]],
+                1,
             ],
         ]
-        with patch.object(db_service, "execute_query", return_value=rows):
+        # Requirement change 2026-12-30 (todo.md section 18, version scope):
+        # the method runs a second query for the latest-release status, so the
+        # mock answers the listing and then an empty status lookup.
+        with patch.object(db_service, "execute_query", side_effect=[rows, []]):
             result = db_service.get_vulnerabilities_by_source_repo(
                 "https://github.com/org/repo",
             )
         assert len(result) == 1
         assert result[0]["defect_id"] == "CVE-2024-001"
         assert result[0]["affected_project"] == "proj"
+        assert result[0]["latest_status"] == "unknown"
 
 
 class TestFindMultiVersionDependencySources:

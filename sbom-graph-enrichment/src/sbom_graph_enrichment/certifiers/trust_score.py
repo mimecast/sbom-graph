@@ -37,18 +37,32 @@ _DEFAULT_WEIGHTS: dict[str, float] = {
     "supply_chain_hygiene": 0.15,
 }
 
-_SECURITY_CHECKS = frozenset({
-    "Branch-Protection", "Code-Review", "Token-Permissions",
-    "Dangerous-Workflow", "SAST", "Fuzzing", "CI-Tests",
-})
+_SECURITY_CHECKS = frozenset(
+    {
+        "Branch-Protection",
+        "Code-Review",
+        "Token-Permissions",
+        "Dangerous-Workflow",
+        "SAST",
+        "Fuzzing",
+        "CI-Tests",
+    }
+)
 
-_MAINTENANCE_CHECKS = frozenset({
-    "Maintained", "Contributors",
-})
+_MAINTENANCE_CHECKS = frozenset(
+    {
+        "Maintained",
+        "Contributors",
+    }
+)
 
-_HYGIENE_CHECKS = frozenset({
-    "Pinned-Dependencies", "Signed-Releases", "Packaging",
-})
+_HYGIENE_CHECKS = frozenset(
+    {
+        "Pinned-Dependencies",
+        "Signed-Releases",
+        "Packaging",
+    }
+)
 
 
 def _env_weights() -> dict[str, float]:

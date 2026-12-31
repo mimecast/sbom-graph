@@ -474,33 +474,55 @@ class TestFalkorDBService:
 
     @patch("sbom_graph_api.services.falkordb_service.FalkorDB")
     def test_get_source_repo_impact(self, mock_falkordb_class, service):
-        """Test get_source_repo_impact returns packages, dependants, and graph."""
+        """Test get_source_repo_impact returns packages, dependants, and graph.
+
+        Requirement change 2026-12-30 (audit finding H5, threat model D4):
+        the impact is one bounded, keyset-paged reverse BFS from the
+        repository's versions instead of variable-length path queries whose
+        rows FalkorDB cut at its result-set cap. The mock now answers the
+        repository-versions page and one dependants hop per level; the
+        counts below follow from that graph (foo <- consumer, myapp <- x, y
+        (via consumer), z (via myapp)).
+        """
         mock_db = MagicMock()
         mock_graph = MagicMock()
 
-        # packages, dependants, apps, edges
-        packages_result = MagicMock()
-        packages_result.result_set = [
-            ["foo", "1.0.0", "pkg:maven/org/foo@1.0", 2, 3],
-        ]
-        dep_result = MagicMock()
-        dep_result.result_set = [
-            ["consumer", "1.0.0", "Version"],
-        ]
-        app_result = MagicMock()
-        app_result.result_set = [
-            ["myapp", "2.0.0"],
-        ]
-        edge_result = MagicMock()
-        edge_result.result_set = [
-            ["consumer", "1.0.0", "foo", "1.0.0"],
-        ]
+        def node(nid, name, labels, extra):
+            return [
+                nid,
+                name,
+                "org",
+                "1.0.0",
+                f"pkg:maven/org/{name}@1.0.0",
+                labels,
+                None,
+                None,
+                None,
+                None,
+                extra,
+            ]
+
+        def result(rows):
+            r = MagicMock()
+            r.result_set = rows
+            return r
 
         mock_graph.ro_query.side_effect = [
-            packages_result,
-            dep_result,
-            app_result,
-            edge_result,
+            result([node(1, "foo", ["Version"], None)]),
+            result(
+                [
+                    node(2, "consumer", ["Version"], [1]),
+                    node(3, "myapp", ["Version", "Application"], [1]),
+                ]
+            ),
+            result(
+                [
+                    node(4, "x", ["Version"], [2]),
+                    node(5, "y", ["Version"], [2]),
+                    node(6, "z", ["Version"], [3]),
+                ]
+            ),
+            result([]),
         ]
         mock_db.select_graph.return_value = mock_graph
         mock_falkordb_class.return_value = mock_db
@@ -517,13 +539,24 @@ class TestFalkorDBService:
         assert result["packages"][0]["direct_dependants"] == 2
         assert result["packages"][0]["transitive_dependants"] == 3
         assert "dependants" in result
-        assert len(result["dependants"]) == 1
-        assert result["affected_applications"] == [{"project_name": "myapp", "version": "2.0.0"}]
+        assert len(result["dependants"]) == 5
+        # Requirement change 2026-12-30 (todo.md section 18, version scope):
+        # affected applications also carry project_group, the version flags
+        # and latest_status, so compare the original fields only.
+        app = result["affected_applications"][0]
+        assert len(result["affected_applications"]) == 1
+        assert {k: app[k] for k in ("project_name", "version")} == {
+            "project_name": "myapp",
+            "version": "1.0.0",
+        }
         assert result["stats"]["packages_from_repo"] == 1
-        assert result["stats"]["total_downstream_consumers"] == 1
+        assert result["stats"]["total_downstream_consumers"] == 5
         assert result["stats"]["affected_applications"] == 1
+        assert result["stats"]["truncated"] is False
         assert "graph_nodes" in result
-        assert "graph_edges" in result
+        assert {"source": "consumer:1.0.0", "target": "foo:1.0.0", "type": "DEPENDS_ON"} in (
+            result["graph_edges"]
+        )
 
 
 class TestServiceSingleton:

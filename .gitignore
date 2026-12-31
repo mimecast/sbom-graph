@@ -175,9 +175,15 @@ xunit-reports/
 
 # Files generated during scanning
 getIqOrganization*
-uv.lock
+# uv.lock is committed (one per sub-project): images and CI install exactly
+# the locked set (threat model SF1).
 Pipfile.lock
 Pipfile
 
 # Local DB dump
 FalkorDB/
+
+# CI scratch (scripts/ci/check-project.sh; .venv-* covers CHECK_VENV_DIR overrides)
+.venv-ci/
+.venv-*/
+.ci/

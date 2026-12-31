@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any
 from urllib.parse import quote
 
 import httpx
@@ -205,9 +206,7 @@ class SBOMGraphClient:
                 # the worker's own try/except.  Surface the sanitised
                 # message; never propagate internal exception details.
                 message = (
-                    result.get("error")
-                    if isinstance(result, dict)
-                    else None
+                    result.get("error") if isinstance(result, dict) else None
                 ) or f"Ingest job ended in state {status.get('state')!r}"
                 raise APIError(message, status_code=500)
 
@@ -272,16 +271,42 @@ class SBOMGraphClient:
         data = response.json()
         return data.get("data", data.get("dependencies", []))
 
-    def get_dependants(self, purl: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _scope_params(
+        version_scope: str | None, internal_only: bool | None
+    ) -> dict[str, str]:
+        """Query parameters for the version scope (omitted: server default).
+
+        The server defaults are ``version_scope=latest`` and
+        ``internal_only=true`` (todo.md section 18).
+        """
+        params: dict[str, str] = {}
+        if version_scope:
+            params["version_scope"] = version_scope
+        if internal_only is not None:
+            params["internal_only"] = "true" if internal_only else "false"
+        return params
+
+    def get_dependants(
+        self,
+        purl: str,
+        version_scope: str | None = None,
+        internal_only: bool | None = None,
+    ) -> list[dict[str, Any]]:
         """Get dependants (reverse dependencies) for a package.
 
         Uses the dependants report endpoint with PURL resolution.
 
         Args:
             purl: Package URL.
+            version_scope: ``latest``, ``latest_minor`` or ``all``; ``None``
+                uses the server default (``latest``).
+            internal_only: ``False`` to include external projects; ``None``
+                uses the server default (``True``).
 
         Returns:
-            List of dependant dicts with partition, project, version.
+            List of dependant dicts with partition, project, version and
+            ``latest_status``.
 
         Raises:
             APIError: On HTTP error.
@@ -290,33 +315,83 @@ class SBOMGraphClient:
         client = self._get_client()
         response = client.get(
             f"/reports/dependants/purl/{encoded}",
-            params={"format": "json"},
+            params={
+                "format": "json",
+                **self._scope_params(version_scope, internal_only),
+            },
             follow_redirects=True,
         )
         self._raise_for_status(response)
         data = response.json()
         return data.get("dependants", [])
 
-    def get_patch_plan(self, defect_id: str) -> list[dict[str, Any]]:
+    def get_patch_plan(
+        self,
+        defect_id: str,
+        version_scope: str | None = None,
+        internal_only: bool | None = None,
+    ) -> list[dict[str, Any]]:
         """Get patch plan for a vulnerability (incident response).
 
         Args:
             defect_id: Vulnerability ID (e.g. CVE-2024-1234).
+            version_scope: ``latest``, ``latest_minor`` or ``all``; ``None``
+                uses the server default (``latest``).
+            internal_only: ``False`` to include external projects; ``None``
+                uses the server default (``True``).
 
         Returns:
-            List of patch plan items with priority, package, action.
+            List of patch plan items with priority, package, action and
+            ``latest_status``.
 
         Raises:
             APIError: On HTTP error.
         """
         client = self._get_client()
         response = client.get(
-            f"/reports/incident-response/{defect_id}",
-            params={"format": "json"},
+            f"/reports/incident-response/{quote(defect_id, safe='')}",
+            params={
+                "format": "json",
+                **self._scope_params(version_scope, internal_only),
+            },
         )
         self._raise_for_status(response)
         data = response.json()
         return data.get("patch_plan", [])
+
+    def get_cve_impact(
+        self,
+        defect_id: str,
+        version_scope: str | None = None,
+        internal_only: bool | None = None,
+    ) -> dict[str, Any]:
+        """Get a CVE's direct dependants and affected applications.
+
+        Calls ``/api/v1/vulnerability/<defect_id>/impact`` (design §9, R4).
+
+        Args:
+            defect_id: Vulnerability ID (e.g. CVE-2024-1234).
+            version_scope: ``latest``, ``latest_minor`` or ``all``; ``None``
+                uses the server default (``latest``).
+            internal_only: ``False`` to include external projects; ``None``
+                uses the server default (``True``).
+
+        Returns:
+            The impact dict: ``direct_dependants``, ``affected_applications``
+            (each with an example ``path``), ``affected_versions`` and
+            ``stats``.
+
+        Raises:
+            APIError: On HTTP error.
+        """
+        client = self._get_client()
+        response = client.get(
+            f"/api/v1/vulnerability/{quote(defect_id, safe='')}/impact",
+            params=self._scope_params(version_scope, internal_only),
+        )
+        self._raise_for_status(response)
+        data = response.json()
+        return data.get("data", data)
 
     def annotate_policy(
         self,

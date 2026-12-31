@@ -24,6 +24,7 @@ def _consume(response):
 # Excel streaming — TA-003, TA-013
 # --------------------------------------------------------------------------
 
+
 class TestStreamWorkbook:
     def test_excel_streams_rows_and_is_readable(self, app):
         """TA-003: write_only workbook produced from a row generator is a valid xlsx."""
@@ -56,11 +57,11 @@ class TestStreamWorkbook:
             created["mode"] = oct(os.stat(path).st_mode & 0o777)
             return fd, path
 
-        with app.test_request_context(), \
-                pytest.MonkeyPatch().context() as mp:
+        with app.test_request_context(), pytest.MonkeyPatch().context() as mp:
             mp.setattr(streaming.tempfile, "mkstemp", spy_mkstemp)
             resp = streaming.stream_workbook_response(
-                ["A"], ([str(i)] for i in range(10)), "x.xlsx", "S")
+                ["A"], ([str(i)] for i in range(10)), "x.xlsx", "S"
+            )
             _consume(resp)
 
         assert created.get("mode") == "0o600", "temp file must be created mode 0600"
@@ -97,6 +98,7 @@ class TestStreamWorkbook:
 # JSON streaming — TA-004, TA-008, TA-014
 # --------------------------------------------------------------------------
 
+
 class TestStreamJson:
     def test_json_streams_full_envelope(self, app):
         """TA-004: streamed JSON is a valid document with meta + data array."""
@@ -105,8 +107,7 @@ class TestStreamJson:
         meta = {"report_type": "projects", "generated_at": "2026-06-26T00:00:00Z"}
         rows = ({"project_name": f"p{i}", "version": "1"} for i in range(1000))
         with app.test_request_context():
-            resp = stream_json_response(meta, rows, "projects.json",
-                                        stats={"Total": 1000})
+            resp = stream_json_response(meta, rows, "projects.json", stats={"Total": 1000})
             body = _consume(resp).decode()
 
         doc = json.loads(body)
@@ -144,8 +145,9 @@ class TestStreamJson:
             raise RuntimeError("source failed")
 
         with app.test_request_context():
-            resp = stream_json_response({"report_type": "t"}, boom(), "t.json",
-                                        stats={"Total": 999})
+            resp = stream_json_response(
+                {"report_type": "t"}, boom(), "t.json", stats={"Total": 999}
+            )
             try:
                 body = _consume(resp).decode()
             except RuntimeError:
@@ -159,11 +161,13 @@ class TestStreamJson:
 # Multi-sheet Excel streaming — Phase 1.5 Step 3
 # --------------------------------------------------------------------------
 
+
 class TestStreamMultiSheetWorkbook:
     """Tests for stream_multi_sheet_workbook_response and SheetSpec."""
 
     def _make_spec(self, title, headers, rows, col_widths=None):
         from sbom_graph_api.exports.streaming import SheetSpec
+
         return SheetSpec(title=title, headers=headers, rows=rows, col_widths=col_widths)
 
     def test_valid_xlsx_with_single_sheet(self, app):
@@ -223,7 +227,9 @@ class TestStreamMultiSheetWorkbook:
         assert header_cell.font.bold is True, "header must be bold"
         # openpyxl stores alpha-prefixed hex when round-tripping write-only cells
         assert header_cell.font.color.rgb in ("FFFFFFFF", "00FFFFFF"), "header font must be white"
-        assert header_cell.fill.fgColor.rgb in ("FF366092", "00366092"), "header fill must be #366092"
+        assert header_cell.fill.fgColor.rgb in ("FF366092", "00366092"), (
+            "header fill must be #366092"
+        )
 
     def test_col_widths_applied(self, app):
         """Column dimensions are set when col_widths provided."""
@@ -320,3 +326,56 @@ class TestStreamMultiSheetWorkbook:
 
         wb = load_workbook(BytesIO(body))
         assert wb["Big"].max_row == 10_001  # header + 10 000
+
+
+class TestFormulaInjection:
+    """CWE-1236: SBOM-derived strings must never become spreadsheet formulas.
+
+    openpyxl stores any string that starts with "=" as a formula. Package,
+    project and application names come from SBOMs, so the exports force
+    those cells to text (found while adding the consuming-applications
+    column, 2026-12-30; AGENTS.md rule 13).
+    """
+
+    PAYLOAD = '=HYPERLINK("https://evil.example","click")'
+
+    def _cells(self, data):
+        from openpyxl import load_workbook
+
+        wb = load_workbook(BytesIO(data))
+        return [c for ws in wb.worksheets for row in ws.iter_rows() for c in row]
+
+    def test_single_sheet(self, app):
+        from sbom_graph_api.exports.streaming import stream_workbook_response
+
+        with app.test_request_context():
+            resp = stream_workbook_response(["Name"], iter([[self.PAYLOAD], [3]]), "x.xlsx")
+            cells = self._cells(_consume(resp))
+        payload = next(c for c in cells if c.value == self.PAYLOAD)
+        assert payload.data_type == "s"
+        assert any(c.value == 3 and c.data_type == "n" for c in cells)
+
+    def test_multi_sheet(self, app):
+        from sbom_graph_api.exports.streaming import SheetSpec, stream_multi_sheet_workbook_response
+
+        with app.test_request_context():
+            resp = stream_multi_sheet_workbook_response(
+                [SheetSpec(title="A", headers=[self.PAYLOAD], rows=iter([[self.PAYLOAD]]))],
+                "x.xlsx",
+            )
+            cells = self._cells(_consume(resp))
+        assert [c.data_type for c in cells if c.value == self.PAYLOAD] == ["s", "s"]
+
+    def test_source_impact_workbook(self):
+        from sbom_graph_api.exports.excel import create_source_impact_excel
+
+        data = create_source_impact_excel(
+            {
+                "packages": [{"project_name": self.PAYLOAD, "version": "1"}],
+                "dependants": [],
+                "affected_applications": [{"project_name": self.PAYLOAD, "version": "1"}],
+                "stats": {},
+            },
+            "https://github.com/a/b",
+        ).getvalue()
+        assert {c.data_type for c in self._cells(data) if c.value == self.PAYLOAD} == {"s"}

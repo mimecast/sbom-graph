@@ -1,7 +1,7 @@
 """Tests for authentication routes."""
 
 import re
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
 import pytest
@@ -17,7 +17,12 @@ from sbom_graph_api.config import (
 )
 from sbom_graph_api.services.falkordb_service import reset_service
 from sbom_graph_api.services.token_storage import reset_token_storage
-from sbom_graph_api.services.user_storage import reset_user_storage
+from sbom_graph_api.services.user_storage import get_user_storage, reset_user_storage
+from tests._auth_app import sign_in
+
+# Sign-out is POST-only with a same-origin check (threat model AP3, S7 design
+# §11 issue 12); the test client's host is localhost.
+SAME_ORIGIN = {"Origin": "http://localhost"}
 
 
 def _make_app_config(auth_enabled=True, ldap_enabled=False):
@@ -235,15 +240,19 @@ class TestLoginPage:
 class TestLogout:
     """Tests for logout functionality."""
 
+    # Requirement change (finding AP3; S7 design §11 issue 12): /auth/logout
+    # is POST-only with a same-origin check, so these tests POST with an
+    # Origin header instead of GET.
+
     def test_logout_redirects_to_login(self, auth_client):
         _login_first_user(auth_client)
-        response = auth_client.get("/auth/logout", follow_redirects=False)
+        response = auth_client.post("/auth/logout", headers=SAME_ORIGIN, follow_redirects=False)
         assert response.status_code in (302, 303)
         assert "/auth/login" in response.headers.get("Location", "")
 
     def test_logout_clears_session(self, auth_client):
         _login_session(auth_client)
-        auth_client.get("/auth/logout")
+        auth_client.post("/auth/logout", headers=SAME_ORIGIN)
         response = auth_client.get("/auth/tokens", follow_redirects=False)
         assert response.status_code in (302, 401)
 
@@ -314,22 +323,29 @@ class TestAdminRequired:
         assert response.status_code in (302, 303)
         assert "/auth/login" in response.headers.get("Location", "")
 
+    # Admin status is read from the user store at request time (threat model
+    # E3), not from the session flag, so a non-admin must be a real non-admin
+    # account; flipping is_admin in an admin's session no longer demotes them.
+    # Requirement change (threat model S7, design §8 test 8): renaming the
+    # username in another user's session no longer signs in as "viewer"; the
+    # session must name viewer's own login session, so sign_in records one.
+    # The admin's access-JWT cookie from the bootstrap login is dropped first:
+    # a request whose JWT names another login ignores the session cookie
+    # (S7 design §11 issue 2, mixed identity).
     def test_authenticated_non_admin_gets_403_html(self, auth_client):
         _login_first_user(auth_client, "admin", "pass")
-        with auth_client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-            sess["is_admin"] = False
+        get_user_storage().create_user("viewer", password="Viewer-pass-123!")
+        auth_client.delete_cookie("access_token_cookie")
+        sign_in(auth_client, "viewer")
         response = auth_client.get("/auth/admin/users")
         assert response.status_code == 403
         assert b"Access Denied" in response.data or b"administrator" in response.data
 
     def test_authenticated_non_admin_json_gets_403(self, auth_client):
         _login_first_user(auth_client)
-        with auth_client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-            sess["is_admin"] = False
+        get_user_storage().create_user("viewer", password="Viewer-pass-123!")
+        auth_client.delete_cookie("access_token_cookie")
+        sign_in(auth_client, "viewer")  # S7: see the comment above
         response = auth_client.get(
             "/auth/admin/users",
             headers={"Accept": "application/json"},
@@ -523,6 +539,10 @@ class TestChangePasswordRequired:
         with auth_client.session_transaction() as sess:
             sess["pending_password_change"] = True
             sess["pending_username"] = "admin"
+            # Requirement changed 2026-12-30 (S7 design review, issue 6): a
+            # pending change must record when it started and expires after
+            # ten minutes, so a hand-built pending state needs pending_since.
+            sess["pending_since"] = datetime.now(UTC).isoformat()
         with patch("sbom_graph_api.routes.auth.get_user_storage") as m:
             from sbom_graph_api.services.user_storage import LocalUser
 
@@ -531,6 +551,9 @@ class TestChangePasswordRequired:
                 password_hash="x",
                 must_change_password=False,
                 is_admin=True,
+                # Requirement changed 2026-12-30 (S7 review, issue 6): only an
+                # active user may complete the change and be signed in.
+                is_active=True,
             )
             mock_user.display_name = "admin"
             mock_user.email = None
@@ -555,6 +578,10 @@ class TestChangePasswordRequired:
         with auth_client.session_transaction() as sess:
             sess["pending_password_change"] = True
             sess["pending_username"] = "admin"
+            # Requirement changed 2026-12-30 (S7 design review, issue 6): a
+            # pending change must record when it started and expires after
+            # ten minutes, so a hand-built pending state needs pending_since.
+            sess["pending_since"] = datetime.now(UTC).isoformat()
         resp = auth_client.post(
             "/auth/change-password-required",
             data={
@@ -572,6 +599,10 @@ class TestChangePasswordRequired:
         with auth_client.session_transaction() as sess:
             sess["pending_password_change"] = True
             sess["pending_username"] = "admin"
+            # Requirement changed 2026-12-30 (S7 design review, issue 6): a
+            # pending change must record when it started and expires after
+            # ten minutes, so a hand-built pending state needs pending_since.
+            sess["pending_since"] = datetime.now(UTC).isoformat()
         response = auth_client.post(
             "/auth/change-password-required",
             data={
@@ -589,6 +620,10 @@ class TestChangePasswordRequired:
         with auth_client.session_transaction() as sess:
             sess["pending_password_change"] = True
             sess["pending_username"] = "admin"
+            # Requirement changed 2026-12-30 (S7 design review, issue 6): a
+            # pending change must record when it started and expires after
+            # ten minutes, so a hand-built pending state needs pending_since.
+            sess["pending_since"] = datetime.now(UTC).isoformat()
         response = auth_client.post(
             "/auth/change-password-required",
             data={

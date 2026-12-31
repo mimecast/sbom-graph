@@ -7,13 +7,23 @@ for the AppSec Data Views service.
 import logging
 import os
 from datetime import timedelta
+from typing import Any
 
 from flask import Flask, Response, jsonify, redirect, render_template, request, session, url_for
 from flask_jwt_extended import JWTManager
 from flask_wtf.csrf import CSRFError, CSRFProtect
+from sbom_graph_model import Persistence
+from sbom_graph_model.identity_text import normalise_identity
+from werkzeug.exceptions import InternalServerError
 from werkzeug.middleware.proxy_fix import ProxyFix
 
-from sbom_graph_api.config import get_config
+from sbom_graph_api.config import FalkorDBConfig, get_config
+from sbom_graph_api.logging_setup import (
+    REQUEST_ID_HEADER,
+    assign_request_id,
+    configure_logging,
+    current_request_id,
+)
 from sbom_graph_api.routes import (
     admin,
     api_v1,
@@ -23,6 +33,10 @@ from sbom_graph_api.routes import (
     schemas,
     visualizations,
 )
+from sbom_graph_api.services.ldap_service import validate_ldap_config
+from sbom_graph_api.services.token_storage import get_token_storage
+from sbom_graph_api.services.user_storage import get_user_storage
+from sbom_graph_api.utils.validation import path_segment
 
 logger = logging.getLogger(__name__)
 
@@ -37,16 +51,105 @@ _INSECURE_DEFAULT_SECRETS = frozenset(
 )
 
 
+def _require_one_credential_database() -> None:
+    """Refuse to start unless the user store and the token store share one SQLite file.
+
+    A password change, reset, disable or delete revokes the user's login
+    sessions and API tokens in the same transaction as the change, which
+    only works when the ``login_sessions`` and ``tokens`` tables are in the
+    user store's file (threat model S7, third review N7).  Paths are
+    compared after resolving symlinks and ``.`` segments.
+
+    Raises:
+        RuntimeError: If the two stores use different files.
+    """
+    users = os.path.realpath(get_user_storage().config.path)
+    tokens = os.path.realpath(get_token_storage().config.path)
+    if users != tokens:
+        raise RuntimeError(
+            "The user store and the token store must use the same database file "
+            "(TOKEN_DB_PATH); session and API-token revocation depends on it."
+        )
+
+
+def _ensure_graph_indexes(falk: FalkorDBConfig) -> None:
+    """Create the graph indexes once at start-up; never stop the API starting.
+
+    Nothing else creates them in production (``Persistence.create_indexes``
+    is idempotent: an existing index counts as existing). Not fatal, because
+    indexes affect query speed, not correctness: a FalkorDB that is briefly
+    unavailable at start-up must not crash-loop the API, ``/ready`` already
+    reports the database state, and the next start tries again. The
+    connection uses the configured socket timeouts, so an unreachable
+    FalkorDB delays start-up by at most ``FALKORDB_SOCKET_CONNECT_TIMEOUT``.
+
+    Args:
+        falk: The FalkorDB configuration.
+    """
+    try:
+        persistence = Persistence(
+            host=falk.host,
+            port=falk.port,
+            graph_name=falk.graph_name,
+            password=falk.password or "",
+            username=falk.username,
+            ssl=falk.ssl,
+            ssl_ca_certs=falk.ssl_ca_certs,
+            ssl_certfile=falk.ssl_certfile,
+            ssl_keyfile=falk.ssl_keyfile,
+            socket_timeout=falk.socket_timeout,
+            socket_connect_timeout=falk.socket_connect_timeout,
+        )
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception("Could not connect to create the graph indexes at start-up")
+        return
+    try:
+        summary = persistence.create_indexes()
+        if summary.get("failed"):
+            logger.warning("%d graph indexes could not be created at start-up", summary["failed"])
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception("Could not create the graph indexes at start-up")
+    finally:
+        persistence.close()
+
+
+#: Path arguments that name a package (see :func:`normalise_identity_view_args`).
+IDENTITY_VIEW_ARGS: frozenset[str] = frozenset(
+    {"purl", "project_name", "project_group", "version", "version_name"}
+)
+
+
+def normalise_identity_view_args(_endpoint: str | None, values: dict[str, Any] | None) -> None:
+    """Normalise identity path arguments in place (a URL-value preprocessor).
+
+    Uses :func:`sbom_graph_model.identity_text.normalise_identity`, the rule
+    the model stores identity text with. A blank result becomes ``""`` so the
+    view's validator refuses it.
+    """
+    if not values:
+        return
+    for key in IDENTITY_VIEW_ARGS & values.keys():
+        value = values[key]
+        if isinstance(value, str):
+            values[key] = normalise_identity(value) or ""
+
+
 def create_app() -> Flask:
     """Create and configure the Flask application.
 
     Returns:
         Configured Flask application instance
     """
+    # First, so everything below logs through the redacting handler.
+    configure_logging()
+
     # Configure template folder relative to this module
     template_dir = os.path.join(os.path.dirname(__file__), "templates")
     static_dir = os.path.join(os.path.dirname(__file__), "static")
     app = Flask(__name__, template_folder=template_dir, static_folder=static_dir)
+    # One URL path segment: unlike Jinja's urlencode, "/" is encoded too, so
+    # a name such as "@scope/pkg" stays one segment (review finding LOW 5).
+    app.jinja_env.filters["path_segment"] = path_segment
 
     # Behind a reverse proxy / K8s ingress, trust X-Forwarded-* so request.remote_addr
     # reflects the real client IP (rate limiters key on it). TRUSTED_PROXY_HOPS=0
@@ -72,6 +175,13 @@ def create_app() -> Flask:
                     f"Set a strong, unique value via environment variable before deploying."
                 )
 
+    _require_one_credential_database()
+
+    # LDAP_ACTIVE_FILTER and a DN-less LDAP_USER_DN_TEMPLATE are refused here,
+    # not on the first request after login (S7 round 4, H1 and L2).
+    if config.ldap.enabled:
+        validate_ldap_config(config.ldap)
+
     # LDAP without TLS sends bind credentials in cleartext (CWE-319).
     if config.ldap.enabled and not config.ldap.use_ssl:
         if not config.debug:
@@ -83,6 +193,9 @@ def create_app() -> Flask:
             "LDAP is enabled without SSL (LDAP_USE_SSL=false). "
             "Credentials will be sent in cleartext. Set LDAP_USE_SSL=true for production."
         )
+
+    # After the configuration checks, so a misconfigured API fails first.
+    _ensure_graph_indexes(config.falkordb)
 
     # Flask configuration
     app.config["SECRET_KEY"] = config.secret_key
@@ -103,7 +216,9 @@ def create_app() -> Flask:
     app.config["SESSION_COOKIE_SECURE"] = config.tls.enabled
     app.config["SESSION_COOKIE_HTTPONLY"] = True
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=8)  # Session timeout
+    # Sliding (refreshed on each request).  The absolute limit is the login
+    # session row's expires_at, SESSION_MAX_HOURS (threat model S7).
+    app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(hours=8)
 
     # CSRF protection (Flask-WTF auto-exempts requests with Content-Type: application/json)
     app.config["WTF_CSRF_TIME_LIMIT"] = 3600
@@ -117,6 +232,17 @@ def create_app() -> Flask:
     def expired_token_callback(_jwt_header, _jwt_payload):
         if _is_api_request():
             return jsonify({"error": "Token has expired", "code": "token_expired"}), 401
+        return redirect(url_for("auth.login"))
+
+    # Revocation, deletion and stored expiry of API tokens (finding S1).
+    @jwt.token_in_blocklist_loader
+    def token_in_blocklist_callback(_jwt_header, jwt_payload):
+        return auth.jwt_payload_is_revoked(jwt_payload)
+
+    @jwt.revoked_token_loader
+    def revoked_token_callback(_jwt_header, _jwt_payload):
+        if _is_api_request():
+            return jsonify({"error": "Token has been revoked", "code": "token_revoked"}), 401
         return redirect(url_for("auth.login"))
 
     @jwt.invalid_token_loader
@@ -146,17 +272,57 @@ def create_app() -> Flask:
     # CSRF exemptions — these endpoints authenticate exclusively via JWT
     # Bearer tokens (not cookies), so CSRF does not apply.  See CWE-352.
     csrf.exempt(app.view_functions["auth.refresh"])
+    # Sign-out is guarded by a same-origin check instead of a CSRF token, so a
+    # page left open past WTF_CSRF_TIME_LIMIT can still sign out (S7 §11
+    # issue 12, finding AP3).  See routes.auth.logout.
+    csrf.exempt(app.view_functions["auth.logout"])
     csrf.exempt(app.view_functions["ingest.upload_cyclonedx"])
     csrf.exempt(app.view_functions["ingest.upload_spdx"])
     csrf.exempt(app.view_functions["ingest.upload_sbom"])
     csrf.exempt(app.view_functions["ingest.upload_vex"])
     csrf.exempt(api_v1.bp)
 
+    # The request ID must exist before any other before-request hook runs, so
+    # refusals from CSRF and from the central authorisation hook
+    # (routes.auth.enforce_request_authorisation) carry it in the response and
+    # in their audit records (AGENTS.md rule 10; T7/IA1 review S1).
+    app.before_request_funcs.setdefault(None, []).insert(0, assign_request_id)
+    # Second: a revoked or expired login session is cleared before any other
+    # hook, view, decorator or template reads the session (threat model S7,
+    # design §11 issue 2).
+    app.before_request_funcs[None].insert(1, auth.validate_login_session)
+
+    # Identity path arguments (purl, project name, version, group) are
+    # normalised with the model's rule before any view sees them: FalkorDB's
+    # index trims ASCII whitespace when it stores a value but not when it
+    # looks one up, so a padded argument found nothing and 'a' also matched
+    # ' a' (decision F3, 2026-12-31). One hook covers every route, including
+    # those that validate a purl and then pass the raw value on.
+    app.url_value_preprocessor(normalise_identity_view_args)
+
+    if (
+        config.auth_enabled
+        and config.ldap.enabled
+        and not (config.ldap.bind_dn and config.ldap.bind_password)
+    ):
+        logger.warning(
+            "LDAP without a service bind (LDAP_BIND_DN): users removed from the "
+            "directory keep access until their session ends, at most %d hours; "
+            "API tokens minted from a session expire with it "
+            "(threat model S7 residual)",
+            auth.LDAP_NO_BIND_SESSION_HOURS,
+        )
+
+    @app.after_request
+    def _set_request_id_header(response: Response) -> Response:
+        request_id = current_request_id()
+        if request_id:
+            response.headers[REQUEST_ID_HEADER] = request_id
+        return response
+
     @app.after_request
     def _set_security_headers(response: Response) -> Response:
-        response.headers.setdefault(
-            "X-Content-Type-Options", "nosniff"
-        )
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault(
             "Referrer-Policy",
@@ -210,8 +376,8 @@ def create_app() -> Flask:
                 "box-shadow:0 2px 8px rgba(0,0,0,0.25);"
                 "transition:background 0.2s,transform 0.2s;"
                 '"'
-                ' onmouseenter="this.style.background=\'#3498db\';this.style.transform=\'scale(1.1)\'"'
-                ' onmouseleave="this.style.background=\'#2c3e50\';this.style.transform=\'scale(1)\'"'
+                " onmouseenter=\"this.style.background='#3498db';this.style.transform='scale(1.1)'\""
+                " onmouseleave=\"this.style.background='#2c3e50';this.style.transform='scale(1)'\""
                 ">"
                 "&#8962;"
                 "</a>"
@@ -273,6 +439,22 @@ def create_app() -> Flask:
             "Please go back and try again.",
         ), 400
 
+    @app.errorhandler(InternalServerError)
+    def handle_internal_error(e: InternalServerError):  # pylint: disable=unused-argument
+        """Return a static message plus the request ID; never exception detail.
+
+        Flask has already logged the traceback (with the same request ID) by
+        the time this runs, so the ID is all a user needs to report.
+        """
+        request_id = current_request_id() or "-"
+        if _is_api_request():
+            return jsonify({"error": "Internal server error", "request_id": request_id}), 500
+        return render_template(
+            "error.html",
+            error="Something went wrong",
+            message=f"The server hit an unexpected error. Reference: {request_id}",
+        ), 500
+
     return app
 
 
@@ -285,9 +467,25 @@ def _is_api_request() -> bool:
     )
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
 def main() -> None:
-    """Main entry point for development server."""
+    """Run the Flask development server; production uses gunicorn instead.
+
+    Binds to ``FLASK_HOST`` (default ``127.0.0.1``). When ``FLASK_DEBUG=true``
+    enables the Werkzeug debugger, which can execute arbitrary code for anyone
+    who reaches it, a non-loopback host is refused.
+
+    Raises:
+        SystemExit: If the debugger is enabled with a non-loopback host.
+    """
     config = get_config()
+    if config.debug and config.host not in _LOOPBACK_HOSTS:
+        raise SystemExit(
+            "Refusing to start the Werkzeug debugger on a non-loopback host; "
+            "unset FLASK_DEBUG or FLASK_HOST."
+        )
     app = create_app()
 
     # Configure SSL if enabled

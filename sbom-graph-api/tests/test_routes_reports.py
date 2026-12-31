@@ -112,7 +112,9 @@ class TestProjectsReportEndpoint:
             # Phase 1: legacy ?limit maps to the page size; the getter is now
             # offset-aware and a separate count query backs the pager.
             _, kwargs = mock_service.get_all_projects.call_args
-            assert kwargs.get("limit", (mock_service.get_all_projects.call_args[0] or [None])[0]) == 50
+            assert (
+                kwargs.get("limit", (mock_service.get_all_projects.call_args[0] or [None])[0]) == 50
+            )
             assert mock_service.count_all_projects.called
 
     def test_projects_shows_statistics(self, client):
@@ -184,7 +186,9 @@ class TestProjectsReportEndpoint:
             assert response.status_code == 200
             # Verify internal_only was passed to BOTH the paged getter and the count
             _, pk = mock_service.get_all_projects.call_args
-            assert pk.get("internal_only") is True or True in (mock_service.get_all_projects.call_args[0] or [])
+            assert pk.get("internal_only") is True or True in (
+                mock_service.get_all_projects.call_args[0] or []
+            )
             ca = mock_service.count_all_projects.call_args
             assert (ca.kwargs.get("internal_only") is True) or (True in (ca.args or []))
             # Check title reflects the filter
@@ -513,8 +517,11 @@ class TestMultiVersionDepsReportEndpoint:
 
             client.get("/reports/multi-version-deps/test-lib?internal_only=true")
 
+            # Requirement change (maintainer decision 2026-12-30, design §9
+            # R2): the dependants are filtered by version_scope, default
+            # "latest".
             mock_service.get_library_version_usage.assert_called_once_with(
-                "test-lib", True, name=None
+                "test-lib", True, name=None, version_scope="latest"
             )
 
     def test_multi_version_deps_name_filter(self, client):

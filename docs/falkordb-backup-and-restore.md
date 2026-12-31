@@ -104,12 +104,17 @@ The chart enables TLS with client-cert verification by default
 
 ```text
 --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key
--h 127.0.0.1 -p 6379 -a "$FALKORDB_PASSWORD"
+-h 127.0.0.1 -p 6379 --user admin
 ```
 
-`FALKORDB_PASSWORD` is already in the FalkorDB container's environment; the
-TLS material is mounted at `/tls/`. Both are referenced as-is in every command
-below.
+The FalkorDB container's `REDISCLI_AUTH` already holds the `admin` user's
+password, and redis-cli reads it from there, so no password appears on any
+command line (threat model I4). The TLS material is mounted at `/tls/`. Both
+are used as-is in every command below. The `admin` ACL user exists only with
+per-component FalkorDB users (the default with the bundled FalkorDB, see
+[`design/e4-s2-falkordb-acl-users.md`](design/e4-s2-falkordb-acl-users.md));
+with `falkordb.acl.enabled=false`, `REDISCLI_AUTH` holds the shared password:
+use `--user default` instead of `--user admin`.
 
 ---
 
@@ -147,7 +152,7 @@ FDB_POD=$(kubectl -n "$NS" get pod \
 kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
   RCLI="redis-cli --tls \
     --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a $FALKORDB_PASSWORD"
+    -h 127.0.0.1 -p 6379 --user admin"
   before=$(date +%s)
   $RCLI BGSAVE
   while :; do
@@ -185,7 +190,7 @@ FDB_POD=$(kubectl -n "$NS" get pod \
 kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
   RCLI="redis-cli --tls \
     --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a $FALKORDB_PASSWORD"
+    -h 127.0.0.1 -p 6379 --user admin"
 
   echo "=== Redis persistence state ==="
   $RCLI INFO persistence | grep -E \
@@ -237,7 +242,7 @@ because it bypasses Redis's own reporting.
 kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
   RCLI="redis-cli --tls \
     --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a $FALKORDB_PASSWORD"
+    -h 127.0.0.1 -p 6379 --user admin"
 
   while :; do
     in_progress=$($RCLI INFO persistence | awk -F: "/rdb_bgsave_in_progress:/ {gsub(/\r/,\"\"); print \$2}")
@@ -311,7 +316,7 @@ FDB_POD=$(kubectl -n "$NS" get pod \
 kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
   RCLI="redis-cli --tls \
     --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a $FALKORDB_PASSWORD"
+    -h 127.0.0.1 -p 6379 --user admin"
 
   echo "==== $(date -u +%H:%M:%S) ===="
   $RCLI INFO persistence | grep -E "rdb_bgsave_in_progress|rdb_current_bgsave_time_sec|rdb_last_bgsave_status|rdb_last_save_time"
@@ -367,11 +372,11 @@ Try in order. Each step is non-destructive of the last good `dump.rdb`.
 ```bash
 kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
   redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a "$FALKORDB_PASSWORD" BGSAVE CANCEL
+    -h 127.0.0.1 -p 6379 --user admin BGSAVE CANCEL
 
   sleep 3
   redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a "$FALKORDB_PASSWORD" INFO persistence \
+    -h 127.0.0.1 -p 6379 --user admin INFO persistence \
     | grep -E "rdb_bgsave_in_progress|rdb_last_bgsave_status"
 '
 ```
@@ -395,7 +400,7 @@ kubectl -n "$NS" exec "$FDB_POD" -- sh -c "
   fi
   sleep 2
   redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a \"\$FALKORDB_PASSWORD\" INFO persistence \
+    -h 127.0.0.1 -p 6379 --user admin INFO persistence \
     | grep -E 'rdb_bgsave_in_progress|rdb_last_bgsave_status'
 "
 ```
@@ -441,7 +446,7 @@ need to confirm the exact names in your cluster.)
 kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
   RCLI="redis-cli --tls \
     --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a $FALKORDB_PASSWORD"
+    -h 127.0.0.1 -p 6379 --user admin"
 
   echo "=== state after intervention ==="
   $RCLI INFO persistence | grep -E "rdb_bgsave_in_progress|rdb_last_bgsave_status|rdb_last_save_time"
@@ -530,9 +535,9 @@ time. Two ways:
   ```bash
   kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
     redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-      -h 127.0.0.1 -p 6379 -a "$FALKORDB_PASSWORD" GRAPH.CONFIG SET THREAD_COUNT 1
+      -h 127.0.0.1 -p 6379 --user admin GRAPH.CONFIG SET THREAD_COUNT 1
     redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-      -h 127.0.0.1 -p 6379 -a "$FALKORDB_PASSWORD" GRAPH.CONFIG SET OMP_THREAD_COUNT 1
+      -h 127.0.0.1 -p 6379 --user admin GRAPH.CONFIG SET OMP_THREAD_COUNT 1
   '
   ```
 
@@ -559,9 +564,9 @@ time. Two ways:
   ```bash
   kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
     redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-      -h 127.0.0.1 -p 6379 -a "$FALKORDB_PASSWORD" GRAPH.CONFIG GET THREAD_COUNT
+      -h 127.0.0.1 -p 6379 --user admin GRAPH.CONFIG GET THREAD_COUNT
     redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-      -h 127.0.0.1 -p 6379 -a "$FALKORDB_PASSWORD" GRAPH.CONFIG GET OMP_THREAD_COUNT
+      -h 127.0.0.1 -p 6379 --user admin GRAPH.CONFIG GET OMP_THREAD_COUNT
   '
   # Expect:  THREAD_COUNT       1
   #          OMP_THREAD_COUNT   1
@@ -629,7 +634,7 @@ kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
   set -e
   RCLI="redis-cli --tls \
     --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a $FALKORDB_PASSWORD"
+    -h 127.0.0.1 -p 6379 --user admin"
 
   before=$(date +%s)
   $RCLI BGSAVE
@@ -813,7 +818,7 @@ FDB_POD=$(kubectl -n "$NS" get pod \
 kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
   RCLI="redis-cli --tls \
     --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a $FALKORDB_PASSWORD"
+    -h 127.0.0.1 -p 6379 --user admin"
 
   echo "=== Memory ==="
   $RCLI INFO memory | grep -E "used_memory_human|used_memory_rss_human|maxmemory_human"
@@ -1085,6 +1090,8 @@ Source of truth for the schedule and persistence behaviour:
 | `falkordb.server.maxmemory` | same | `"3gb"` |
 | `falkordb.server.module.threadCount` | same | `"1"` (fork-deadlock mitigation; see §5.5) |
 | `falkordb.server.module.ompThreadCount` | same | `"1"` (fork-deadlock mitigation; see §5.5) |
+| `falkordb.server.module.resultsetSize`, `timeoutDefault`, `timeoutMax`, `maxQueuedQueries`, `queryMemCapacity` | same | `"10000"`, `"30000"`, `"120000"`, `"50"`, `"0"` (per-query limits; see [`design/falkordb-query-limits.md`](design/falkordb-query-limits.md)) |
+| `falkordb.server.clientOutputBufferLimitNormal` | same | `"256mb 0 0"` |
 | `falkordb.persistence.size` | same | `5Gi` |
 | `falkordb.tls.requireClientAuth` | same | `true` |
 | `enrichment.celeryBrokerDb` | same | `"1"` |

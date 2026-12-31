@@ -10,9 +10,15 @@ import pytest
 from sbom_graph_enrichment.certifiers.base import FindingKind
 from sbom_graph_enrichment.certifiers.ossindex import (
     OSSIndexCertifier,
-    enrich_batch,
     _score_to_severity,
+    enrich_batch,
 )
+
+# Requirement change 2026-12-30 (certifier review, item 1): requests are made
+# only for packages the internal-package guard allows, and the guard fails
+# closed without a graph; these tests are about external packages. See
+# conftest.external_packages_only and tests/test_internal_never_sent.py.
+pytestmark = pytest.mark.usefixtures("external_packages_only")
 
 
 def _mock_response(

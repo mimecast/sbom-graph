@@ -134,6 +134,25 @@ def client(app):
 
 
 @pytest.fixture(autouse=True)
+def _external_packages_by_default():
+    """Every package is external to trust-check unless a test says otherwise.
+
+    Requirement change 2026-12-30 (maintainer decision): trust-check first
+    asks the internal-package guard (``services/internal_packages.py``),
+    which reads the graph. Tests that are about scoring external packages get
+    a guard that is ready and refuses nothing; ``tests/test_trust_check_internal.py``
+    patches its own.
+    """
+    from unittest.mock import MagicMock, patch
+
+    guard = MagicMock()
+    guard.ready.return_value = True
+    guard.refuses.return_value = False
+    with patch("sbom_graph_api.routes.api_v1.get_internal_guard", return_value=guard):
+        yield guard
+
+
+@pytest.fixture(autouse=True)
 def _reset_report_rate_limiter():
     """Reset the per-identity report rate limiter between tests for isolation."""
     try:

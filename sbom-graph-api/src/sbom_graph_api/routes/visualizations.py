@@ -1,6 +1,11 @@
 """Flask routes for graph data visualizations."""
 
-from flask import Blueprint, Response, request
+import functools
+import importlib.resources
+import re
+from pathlib import Path
+
+from flask import Blueprint, Response, abort, request, send_file
 from markupsafe import escape
 
 from sbom_graph_api.routes.auth import auth_required
@@ -15,6 +20,7 @@ from sbom_graph_api.utils.validation import (
     validate_project_name,
     validate_version_name,
 )
+from sbom_graph_api.utils.version_scope import ScopeArgs, parse_scope_args
 from sbom_graph_api.visualizations.bipartite import create_bipartite_visualization
 from sbom_graph_api.visualizations.dependants_graph import (
     create_dependants_graph_visualization,
@@ -27,9 +33,50 @@ from sbom_graph_api.visualizations.multi_layout import (
 
 bp = Blueprint("visualizations", __name__, url_prefix="/visualizations")
 
+_VIS_DIR_RE = re.compile(r"^vis-(\d+)\.(\d+)\.(\d+)$")
+
+
+@functools.cache
+def vis_network_asset_path() -> Path | None:
+    """The newest ``vis-network.min.js`` bundled with pyvis, or ``None``.
+
+    pyvis (already a dependency) ships vis-network under ``pyvis/lib/vis-X.Y.Z``.
+    Serving that copy from this origin lets the hand-written vis pages load it
+    under the CSP's ``script-src 'self'`` with no third-party CDN and no new
+    dependency (threat model L9). The directory name is matched exactly, so no
+    request input reaches the path.
+    """
+    try:
+        lib = Path(str(importlib.resources.files("pyvis") / "lib"))
+    except ModuleNotFoundError:
+        return None
+    if not lib.is_dir():
+        return None
+    versions = []
+    for child in lib.iterdir():
+        match = _VIS_DIR_RE.match(child.name)
+        if match and (child / "vis-network.min.js").is_file():
+            versions.append((tuple(int(g) for g in match.groups()), child))
+    if not versions:
+        return None
+    return max(versions)[1] / "vis-network.min.js"
+
+
+@bp.route("/assets/vis-network.min.js")
+@auth_required
+def vis_network_asset() -> Response:
+    """Serve the vis-network library bundled with pyvis, from this origin."""
+    path = vis_network_asset_path()
+    if path is None:
+        abort(404)
+    response = send_file(path, mimetype="text/javascript", max_age=86400)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
 
 def _stream_html(html: str) -> Response:
     """Stream an HTML string in chunks to avoid holding large copies in memory."""
+
     def _chunks(text: str, size: int = 65536):
         for i in range(0, len(text), size):
             yield text[i : i + size]
@@ -100,7 +147,12 @@ def _bipartite_impl(
     project_name: str,
     project_group: str | None = None,
 ) -> Response | tuple[str, int]:
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    # The dependants shown are the latest release of each by default (design
+    # §9, R2); every version of the target project is still drawn.
+    scope = parse_scope_args(request.args, default_internal_only=False)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
     height = validate_css_dimension(request.args.get("height", "100vh"), "100vh")
     width = validate_css_dimension(request.args.get("width", "100vw"), "100vw")
 
@@ -108,6 +160,7 @@ def _bipartite_impl(
     html = create_bipartite_visualization(
         project_name=project_name,
         internal_only=internal_only,
+        version_scope=scope.version_scope,
         height=height,
         width=width,
         service=service,
@@ -127,6 +180,8 @@ def bipartite_dependants(project_name: str) -> Response | tuple[str, int]:
 
     Query Parameters:
         internal_only: Set to 'true' to show only internal-labeled nodes
+        version_scope: 'latest' (default), 'latest_minor' or 'all'; which
+            dependant versions are drawn
         project_group: Optional group for disambiguation
         height: Visualization height (default: 100vh)
         width: Visualization width (default: 100vw)

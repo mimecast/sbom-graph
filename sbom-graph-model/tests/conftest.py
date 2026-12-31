@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from sbom_graph_model.cyclonedx.processor import CycloneDXProcessor
 from sbom_graph_model.model import (
     Defect,
     DefectType,
@@ -16,7 +17,6 @@ from sbom_graph_model.model import (
     VersionDefect,
 )
 from sbom_graph_model.persistence import Persistence
-from sbom_graph_model.cyclonedx.processor import CycloneDXProcessor
 
 RESOURCES_DIR = pathlib.Path(__file__).parent / "resources"
 

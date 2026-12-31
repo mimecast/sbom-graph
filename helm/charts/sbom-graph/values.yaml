@@ -1,6 +1,6 @@
 global:
   # INTERNAL_PREFIXES for API, release listener, and enrichment (field:prefix comma list).
-    internalPrefixes: "group:com.acme,name:acme-"
+  internalPrefixes: "group:com.acme,name:acme-"
 falkordb:
   # Deploy the bundled FalkorDB workload (Deployment/Service/PVC). Set false to
   # run API/enrichment/listener against an EXTERNAL FalkorDB — then set
@@ -9,12 +9,50 @@ falkordb:
   enabled: true
   image:
     repository: falkordb/falkordb-server
-    tag: v4.18.11
+    # v4.24.1 (Redis 8.10.2) since 2026-12-30: it includes the Redis 8.6.6
+    # security fixes (ACL key-permission bypass in SORT/GEORADIUS/XREAD, TLS
+    # use-after-free, RDB-loading memory corruption) that v4.18.11 (Redis
+    # 8.6.3) lacked. The 6.x line is a separate engine (Rust, on Valkey) and a
+    # planned migration, not a drop-in upgrade.
+    tag: v4.24.1
     pullPolicy: IfNotPresent
   # When true, API / enrichment / init-data run an init container that waits for FalkorDB.
   # Set false only for local debugging if FalkorDB is intentionally unavailable.
   waitForReady: true
+  # Shared default-user password.  Used only when per-component ACL users
+  # are off (external FalkorDB, or acl.enabled: false); empty = generated
+  # once and kept across upgrades.
   password: ""
+  # Per-component Redis ACL users (docs/design/e4-s2-falkordb-acl-users.md).
+  # With the bundled FalkorDB, each component logs in as its own user:
+  #   sbom-api, sbom-enrichment, sbom-ingest  graph read/write + their broker keys
+  #   sbom-beat, sbom-listener                broker only: enqueue on one queue
+  #   sbom-init                               graph only (init-data job)
+  #   probe                                   PING only (FalkorDB probes)
+  #   admin                                   everything; operators only, via
+  #                                           kubectl exec into the FalkorDB pod
+  #                                           (FALKORDB_ADMIN_PASSWORD there)
+  # and the Redis "default" user is off.  The release listener cannot run
+  # GRAPH.*, read the graph key, FLUSH*, CONFIG, KEYS or SCAN.  redis-server
+  # gets only SHA-256 hashes of the passwords.  On upgrade from a release
+  # without ACL users the chart generates every new password and FalkorDB
+  # restarts with the new users; the old shared password is no longer
+  # accepted (see GETTING_STARTED.md, "Upgrading to per-component FalkorDB
+  # users").  Has no effect with an external FalkorDB (enabled: false).
+  acl:
+    enabled: true
+  # Use an existing Secret instead of the chart's.  Recommended with GitOps
+  # (helm template | kubectl apply, Argo CD, Flux): there helm cannot read
+  # the previous Secret, so the chart would generate new passwords on every
+  # render and restart every FalkorDB client.  It must hold, with ACL users
+  # on: <c>-password and <c>-password-sha256 for c in api, worker, ingest,
+  # beat, listener, init, probe, admin; plus reloader-password and
+  # reloader-password-sha256 in cert-manager mode.  With ACL users off:
+  # password, plus password-sha256 with the bundled FalkorDB.  Each
+  # *-sha256 must be the lower-case hex SHA-256 of its password exactly
+  # (printf %s "$PW" | sha256sum), or that component gets WRONGPASS.
+  # FalkorDB refuses to start if a hash is missing or malformed.
+  existingSecret: ""
   persistence:
     enabled: true
     # 5Gi covers dump.rdb (observed ~500 MB) plus concurrent temp-<pid>.rdb during
@@ -66,6 +104,65 @@ falkordb:
     caCert: ""
     clientKey: ""
     clientCert: ""
+    # HTTPS certificate for the SBOM Graph API (user-provided mode only; the
+    # other modes issue one).  SANs must include <release>-sbom-graph-api,
+    # <release>-sbom-graph-api.<namespace>.svc and the .cluster.local name,
+    # and it must chain to caCert.  Required when ingress.enabled and
+    # ingress.backendTLS.verify are true; otherwise the API falls back to
+    # serving the FalkorDB server certificate.
+    apiKey: ""
+    apiCert: ""
+    # Chart-generated (self-signed) certificates only.  The CA, server and
+    # client certs are valid for validityDays.  Every helm install/upgrade
+    # reuses them while more than renewBeforeDays remain and otherwise
+    # regenerates them and rolls every pod that uses them.  Renewal happens
+    # only when Helm runs: schedule a `helm upgrade` (or pipeline deploy)
+    # inside the renewBeforeDays window — NOTES.txt prints the expiry date.
+    selfSigned:
+      validityDays: 365
+      renewBeforeDays: 30
+    # Issue the certificates with cert-manager instead of Helm.  Needs the
+    # cert-manager CRDs (cert-manager.io/v1) in the cluster and cannot be
+    # combined with key/cert above.  cert-manager renews them in place;
+    # FalkorDB applies renewals through its tls-reloader sidecar and clients
+    # read the files on each new connection, so renewal needs no Helm run and
+    # no restart.  See GETTING_STARTED.md "Option D".
+    certManager:
+      enabled: false
+      # Existing Issuer or ClusterIssuer that signs with a CA and fills ca.crt
+      # (CA, Vault, Venafi, ...).  ACME issuers cannot issue these.
+      # Leave name empty and the chart creates a namespaced self-signed root,
+      # a CA Certificate and a CA Issuer.  e.g.
+      #   issuerRef: {name: internal-ca, kind: ClusterIssuer}
+      issuerRef:
+        name: ""
+        kind: Issuer
+        group: cert-manager.io
+      # Server and client certificates.
+      duration: 2160h # 90 days
+      renewBefore: 360h # 15 days
+      privateKey:
+        algorithm: RSA # RSA | ECDSA
+        size: 2048 # RSA 2048/3072/4096; ECDSA 256/384
+      # Chart-created CA only (ignored with issuerRef.name).
+      ca:
+        duration: 87600h # 10 years
+        renewBefore: 720h # 30 days
+      # The FalkorDB tls-reloader sidecar.  It authenticates over the pod-local
+      # Unix socket as its own Redis ACL user "tls-reloader", which may run
+      # CONFIG SET and nothing else.  Its password is generated into the
+      # FalkorDB Secret (key reloader-password, reused on upgrade); FalkorDB
+      # gets only the SHA-256, and the sidecar never holds the default
+      # user's password.
+      reloader:
+        intervalSeconds: 60
+        resources:
+          limits:
+            cpu: 50m
+            memory: 32Mi
+          requests:
+            cpu: 5m
+            memory: 16Mi
   resources:
     # Sizing rationale: steady-state RSS reaches ~1.9 GiB on a graph with
     # ~80k nodes / ~600k edges because GraphBLAS query workspaces and Redis
@@ -109,6 +206,35 @@ falkordb:
     module:
       threadCount: "1"
       ompThreadCount: "1"
+      # Per-query limits (threat model D4; measured on v4.24.1, see
+      # docs/design/falkordb-query-limits.md).  The image's FALKORDB_ARGS do
+      # not apply here because the chart replaces its entrypoint, so without
+      # these a Helm deployment had no row cap, no timeout and no queue limit.
+      # Checked at render time; the API and Celery pods get the same row cap
+      # as FALKORDB_RESULTSET_CAP.
+      #
+      # Rows per result.  A safety net, not a page size: the code pages at
+      # 5,000 rows and raises ResultCapReached when a result reaches this.
+      # Must be above 5000.  Same as the image, so docker run, tests and Helm
+      # agree.
+      resultsetSize: "10000"
+      # ms, for every query that sets no timeout (all API queries; writes
+      # too, and a timed-out write is rolled back).  Must be below the
+      # clients' 60 s socket timeout, or a client gives up while the server
+      # keeps running the query.  Slowest measured API read: 129 ms.
+      timeoutDefault: "30000"
+      # ms, the largest per-query timeout a client may ask for.  Must be at
+      # least 60000: Persistence.run_query passes timeout=60000, and a larger
+      # request than this is rejected, not clamped.
+      timeoutMax: "120000"
+      # Queries waiting for a FalkorDB thread before new ones are refused
+      # ("Max pending queries exceeded").  ~4x the default topology's
+      # concurrent graph clients; raise it with replicas.
+      maxQueuedQueries: "50"
+      # Bytes per query; "0" = off and not passed.  v4.24.1 does not enforce
+      # a value given at load time (measured), so this is left off and
+      # maxmemory is the memory guard.
+      queryMemCapacity: "0"
     # Soft cap below the cgroup memory limit.  When reached, Redis returns
     # "OOM command not allowed when used memory > 'maxmemory'" to clients
     # (clean, retriable) instead of being SIGKILL'd by the kernel.
@@ -135,9 +261,12 @@ falkordb:
     # API and enrichment pools to keep connections open.
     timeout: "0"
     tcpKeepalive: "60"
-    # Do not kill slow consumers; the enrichment worker can legitimately
-    # block on large query results.
-    clientOutputBufferLimitNormal: "0 0 0"
+    # "<hard> <soft> <soft-seconds>" for ordinary clients.  A hard 256 MB cap
+    # on one client's unsent reply and no soft limit, so one runaway reply
+    # cannot grow FalkorDB past its memory limit; a client over it is
+    # disconnected.  Planned replies are 5,000-row pages, ~21 MB at most
+    # (docs/design/falkordb-query-limits.md).  Was "0 0 0" (unlimited).
+    clientOutputBufferLimitNormal: "256mb 0 0"
     clientOutputBufferLimitReplica: "0 0 0"
     # Stay RDB-only.  AOF doubles write amplification and is unnecessary
     # because the graph can be rebuilt from source SBOMs if needed.
@@ -162,8 +291,11 @@ sbomGraphApi:
   enabled: true
   image:
     repository: localhost/sbom-graph-api
-    tag: 1.0.1
+    tag: 2.0.0
     pullPolicy: Never
+  # Must stay 1: the token store (API tokens and login sessions) is SQLite on
+  # this pod's volume, so another replica would not see a sign-out or a
+  # revocation. The chart refuses to render with more (threat model S7, RR2).
   replicas: 1
   # gthread concurrency: workers * threads is the max number of in-flight
   # requests a single pod can serve. See docs/sbom-graph-api-troubleshooting.md
@@ -172,6 +304,11 @@ sbomGraphApi:
   gunicornThreads: "4"
   # Optional label for internal nodes (FalkorDB filter; matches sbom-graph-api subchart)
   falkordbInternalLabel: "INTERNAL"
+  # The dependency-freshness report reads the rows the enrichment worker
+  # precomputes (enrichment.freshnessRows) while they are at most this many
+  # seconds old; older, or "0", it runs the live query, which is slower on a
+  # large graph but always current (docs/design/dependency-freshness-upstream.md §15).
+  freshnessPrecomputedMaxAge: "21600"
   # Auth: enabled by default with local users (LDAP disabled)
   authEnabled: true
   # Deprecated: set auth.ldap.enabled instead. If still set, it is used when auth.ldap.enabled is absent.
@@ -179,7 +316,13 @@ sbomGraphApi:
   auth:
     jwt:
       accessTokenExpiresHours: "1"
+      # Browser login no longer issues refresh tokens (threat model S7); kept
+      # for /auth/refresh callers.  A refresh never outlives its login session.
       refreshTokenExpiresDays: "30"
+    # Absolute lifetime of a browser sign-in, in hours (threat model S7).  The
+    # session cookie also expires after 8 idle hours.  LDAP without bindDn
+    # uses at most 8.
+    sessionMaxHours: "12"
     ldap:
       enabled: false
       server: ""
@@ -191,10 +334,36 @@ sbomGraphApi:
       groupSearchBase: ""
       adminGroups: ""
       userGroups: ""
+      # Comma-separated groups whose members may upload VEX (threat model T7).
+      # Empty: only admins may.  Resolved per request through bindDn (cached
+      # 60 s); without bindDn only browser sessions count, never API tokens.
+      # Grants no sign-in by itself when requireGroupMembership is true.
+      vexAuthorGroups: ""
       allowedGroups: ""
       requiredGroup: ""
       requireGroupMembership: false
       # Sign-in uses LDAP_USER_DN_TEMPLATE + the password from the login form (not a Helm value).
+      # Service account the API uses to look up a user's admin groups on each
+      # admin check (cached 60 s), so removing someone from adminGroups ends
+      # their admin rights on existing API tokens too.  Without it, only
+      # browser sessions can be admin (for at most the 8 h session), and API
+      # tokens never are.  The password comes from an existing Secret.
+      bindDn: ""
+      bindPasswordSecret:
+        name: ""
+        key: password
+      # With bindDn, every request also checks that the user still exists and
+      # is in the allowed groups (cached 60 s; threat model S7).  Without it,
+      # a user removed from the directory keeps access until their session
+      # ends (at most 8 h).
+      # Timeouts for every LDAP connection, so a hung directory cannot pin
+      # request threads.
+      connectTimeoutSeconds: "3"
+      receiveTimeoutSeconds: "3"
+      # During a directory outage, a user last seen active keeps access this
+      # long (default 300, capped at 900 by the API).  Maintainer decision,
+      # 2026-12-30 (docs/design/s7-session-revocation.md §11).
+      statusStaleSeconds: "300"
   serviceAccount:
     # Set create true (and optional irsaRoleArn) when using awsSecretsManagerCsi delivery.
     create: false
@@ -248,7 +417,7 @@ releaseListener:
   enabled: true
   image:
     repository: localhost/sonatype-lifecycle-release-listener
-    tag: 1.0.1
+    tag: 2.0.0
     pullPolicy: Never
   replicas: 1
   # HMAC shared secret for Lifecycle webhooks. Leave empty to auto-generate on first
@@ -281,7 +450,7 @@ enrichment:
   enabled: true
   image:
     repository: localhost/sbom-graph-enrichment
-    tag: 1.0.1
+    tag: 2.0.0
     pullPolicy: Never
   replicas: 1
   interval: "3600"
@@ -292,6 +461,37 @@ enrichment:
   centralityRefresh:
     enabled: true
     interval: "7200"
+  # Upstream latest-release lookup for /reports/dependency-freshness
+  # (docs/design/dependency-freshness-upstream.md). Beat runs
+  # refresh_upstream_latest every `interval` seconds, one run at a time under a
+  # Redis lock. It sends deps.dev (Google) the names, never the versions, of
+  # external packages that an internal project's latest release uses
+  # directly. `enabled: ""` follows the certifiers: on when "depsdev" is in
+  # `sources` (or `sources` is empty, meaning all); "true" turns it on and
+  # "false" off whatever `sources` says. With the defaults above it is off.
+  # Internal libraries are computed from the graph either way.
+  upstreamLatest:
+    enabled: ""
+    interval: "600" # seconds between runs
+    ttl: "86400" # re-check a package after this many seconds
+    batch: "200" # packages (deps.dev calls) per run
+    runSeconds: "240" # wall-time budget per run (capped at 250)
+    rate: "60" # deps.dev calls per minute, this task only
+    internalBatch: "500" # internal projects per run
+  # Precomputed rows of /reports/dependency-freshness (design §15). Beat runs
+  # refresh_freshness_rows every `interval` seconds, one run at a time under a
+  # Redis lock; it reads only the graph (no outbound calls) and writes a new
+  # generation of rows that the report switches to in one step. The report
+  # shows when its rows were computed.
+  freshnessRows:
+    enabled: "true"
+    # Seconds between runs; must be below sbomGraphApi.freshnessPrecomputedMaxAge
+    # (the chart refuses otherwise). Each run rewrites every row, which with
+    # falkordb.server.save's default makes an RDB save (fork, copy-on-write of
+    # up to the graph's size) about every run: design §15.7.
+    interval: "600"
+    runSeconds: "600" # wall-time budget per run (capped at 780)
+    batch: "100" # consumer project names per write batch
   trustScore:
     enabled: true
     interval: "7200"
@@ -335,6 +535,8 @@ enrichment:
     enabled: true
     replicas: 1
     concurrency: 2
+    # Must be "ingest" (the chart refuses anything else): the API, the release
+    # listener and sbom_graph_enrichment.ingest_app all hard-code it.
     queueName: "ingest"
     resources:
       limits:
@@ -344,14 +546,17 @@ enrichment:
         cpu: 200m
         memory: 4Gi
   networkPolicy:
-    # Enable to restrict enrichment pod egress to FalkorDB, DNS, and
-    # external HTTPS (port 443) only.  Requires a CNI that supports
-    # NetworkPolicy (e.g. Calico, Cilium).
+    # Enable to restrict egress: enrichment workers to FalkorDB, DNS and
+    # external HTTPS (port 443); beat and ingest workers to FalkorDB and DNS
+    # only. Requires a CNI that supports NetworkPolicy (e.g. Calico, Cilium).
     enabled: false
+# Demo data (the acme-corp graph), loaded by a post-install Job. Off by default:
+# turn it on for a demo. The loader only loads into an empty graph; set
+# reset: true to wipe a graph that already holds data and reload the demo.
 initData:
-  enabled: true
+  enabled: false
+  reset: false
 graphName: "acme-corp"
-
 ingress:
   enabled: false
   ingressClassName: traefik
@@ -363,3 +568,11 @@ ingress:
   webhookPathType: Exact
   annotations: {}
   tls: []
+  # Traefik -> API hop (FalkorDB TLS on means the API serves HTTPS).
+  backendTLS:
+    # Verify the API's certificate against the chart CA and the API Service
+    # name.  false restores the old insecureSkipVerify behaviour: anything
+    # that can impersonate the API pod receives users' credentials.
+    verify: true
+    # Traefik before the rootCAs field (deprecated rootCAsSecrets instead).
+    legacyRootCAsSecrets: false

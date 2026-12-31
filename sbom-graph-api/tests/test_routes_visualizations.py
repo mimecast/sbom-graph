@@ -125,6 +125,9 @@ class TestBipartiteEndpoint:
             mock_viz.assert_called_once_with(
                 project_name="my-project",
                 internal_only=False,
+                # Requirement change (design §9 R2, review finding MEDIUM 4):
+                # dependants default to their latest release.
+                version_scope="latest",
                 height="600px",
                 width="90%",
                 service=ANY,

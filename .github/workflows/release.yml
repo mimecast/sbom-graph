@@ -1,0 +1,483 @@
+# Release: build, sign and publish every release artefact from a tag on main.
+#
+# This is the only supported way to produce release artefacts (threat model
+# SF2). release.sh and build-images.sh remain for local development builds;
+# nothing they build is published.
+#
+# Triggers:
+#   - push of a tag v<version> (for example v1.2.0) that points at a commit
+#     on main: builds and publishes;
+#   - workflow_dispatch: a dry run. Every build step runs, nothing is pushed,
+#     signed, attested or published, and no approval is needed.
+#
+# What a tagged release publishes, each step behind the protected `release`
+# environment (a maintainer approves the run):
+#   - container images ghcr.io/<owner>/sbom-graph-api, sbom-graph-enrichment
+#     and sonatype-lifecycle-release-listener, linux/amd64 and linux/arm64,
+#     with BuildKit SBOM and provenance attestations (C2), a cosign keyless
+#     signature (C3) and a GitHub build-provenance attestation;
+#   - the Helm chart, oci://ghcr.io/<owner>/charts/sbom-graph, with every
+#     image pinned by digest (C1), signed and attested the same way;
+#   - sbom-graph-model and sbom-graph-cli on TestPyPI, then PyPI, through
+#     trusted publishing (OIDC; no API token is stored anywhere);
+#   - a GitHub Release with the wheels, sdists, SHA256SUMS, image SBOMs and
+#     the chart package.
+#
+# Conventions are ci.yml's: actions pinned by full commit SHA (the tag is in
+# the trailing comment; Dependabot keeps both current), `permissions: {}` at
+# the top and the least each job needs, `persist-credentials: false`, and no
+# `${{ }}` expansion inside shell scripts (values go through env).
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # Never cancel a release half-way through publishing.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UV_VERSION: "0.9.18"
+  PYTHON_VERSION: "3.14"
+  HELM_VERSION: v4.3.3
+  COSIGN_VERSION: v3.1.5
+  # BuildKit and QEMU images pinned by digest (tag in the trailing comment).
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+  BINFMT_IMAGE: tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+
+jobs:
+  verify:
+    name: Verify tag and versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+      owner: ${{ steps.version.outputs.owner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # full history, to prove the tag is on main
+      - name: Check the tag and the sub-project versions
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          # Same shape scripts/bump-version.sh enforces.
+          semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          read_version() {
+            python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["project"]["version"])' "$1/pyproject.toml"
+          }
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            if [[ "${REF_TYPE}" != "tag" || "${REF_NAME}" != v* ]]; then
+              echo "::error::release.yml publishes only from a v* tag"
+              exit 1
+            fi
+            version="${REF_NAME#v}"
+            publish=true
+            # The tagged commit must already be on main, where every change
+            # has passed review and the CI gates.
+            git fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main
+            if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
+              echo "::error::tag ${REF_NAME} (${GITHUB_SHA}) is not on main"
+              exit 1
+            fi
+          else
+            version="$(read_version sbom-graph-model)"
+            publish=false
+            echo "::notice::Dry run of ${version}: nothing will be pushed, signed or published"
+          fi
+          if [[ ! "${version}" =~ ${semver} ]]; then
+            echo "::error::'${version}' is not a SemVer version"
+            exit 1
+          fi
+          mismatch=0
+          for project in sbom-graph-model sbom-graph-api sbom-graph-enrichment \
+              sonatype-lifecycle-release-listener sbom-graph-cli; do
+            v="$(read_version "${project}")"
+            if [[ "${v}" != "${version}" ]]; then
+              echo "::error::${project}/pyproject.toml has version ${v}, expected ${version} (scripts/bump-version.sh sets them all)"
+              mismatch=1
+            fi
+          done
+          [[ "${mismatch}" -eq 0 ]]
+          {
+            echo "version=${version}"
+            echo "publish=${publish}"
+            echo "owner=${OWNER,,}" # registry paths must be lower case
+          } >>"${GITHUB_OUTPUT}"
+
+  gates:
+    name: Gates
+    needs: verify
+    # A job-level reusable-workflow call is resolved by GitHub from this
+    # commit, never from files a previous step wrote, so the "./" form is safe
+    # here; actionlint 1.7.10 (a required gate) does not yet accept "$/".
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] -- actionlint 1.7.10 rejects $/; resolved from this commit, not the runner filesystem
+    permissions:
+      contents: read
+      security-events: write # the SAST jobs upload results to code scanning
+      actions: read # CodeQL reads workflow run metadata
+
+  python-dist:
+    name: Build Python distributions
+    needs: [verify, gates]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      # hatchling is pinned with hashes (scripts/ci/build-constraints.txt).
+      - name: Build wheels and sdists
+        run: |
+          set -euo pipefail
+          for project in sbom-graph-model sbom-graph-api sbom-graph-enrichment \
+              sonatype-lifecycle-release-listener sbom-graph-cli; do
+            uv build --python "${PYTHON_VERSION}" \
+              --build-constraints scripts/ci/build-constraints.txt --require-hashes \
+              --out-dir "dist/${project}" "${project}"
+          done
+          (cd dist && find . -type f \( -name '*.whl' -o -name '*.tar.gz' \) -print0 \
+            | sort -z | xargs -0 sha256sum >SHA256SUMS)
+          cat dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: python-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  images:
+    name: Image (${{ matrix.image }})
+    needs: [verify, python-dist]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Only a publishing run needs a maintainer's approval; a dry run has no
+    # environment and pushes nothing.
+    environment: ${{ needs.verify.outputs.publish == 'true' && 'release' || '' }}
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # cosign keyless signing and attestations (Sigstore OIDC)
+      attestations: write # actions/attest-build-provenance
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - image: sbom-graph-api
+            wheels: "sbom-graph-api sbom-graph-model"
+          - image: sbom-graph-enrichment
+            wheels: "sbom-graph-enrichment sbom-graph-model"
+          - image: sonatype-lifecycle-release-listener
+            wheels: "sonatype-lifecycle-release-listener"
+    env:
+      IMAGE: ghcr.io/${{ needs.verify.outputs.owner }}/${{ matrix.image }}
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: ${{ runner.temp }}/dist
+      # The image installs exactly these wheels (the ones being published)
+      # plus the third-party set in the sub-project's uv.lock.
+      - name: Stage this release's wheels
+        env:
+          CONTEXT: ${{ matrix.image }}
+          WHEELS: ${{ matrix.wheels }}
+        run: |
+          set -euo pipefail
+          (cd "${RUNNER_TEMP}/dist" && sha256sum --check --strict SHA256SUMS)
+          mkdir -p "${CONTEXT}/dist"
+          for project in ${WHEELS}; do
+            cp "${RUNNER_TEMP}/dist/${project}"/*.whl "${CONTEXT}/dist/"
+          done
+          ls -l "${CONTEXT}/dist"
+          echo "TAG=${VERSION//+/-}" >>"${GITHUB_ENV}" # OCI tags cannot hold '+'
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          image: ${{ env.BINFMT_IMAGE }}
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
+      - name: Log in to GHCR
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build (and, for a tag, push)
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.image }}
+          file: ${{ matrix.image }}/Dockerfile
+          build-contexts: docker-scripts=scripts/docker
+          build-args: PYTHON_PACKAGE_VERSION=${{ needs.verify.outputs.version }}
+          platforms: linux/amd64,linux/arm64
+          push: ${{ needs.verify.outputs.publish == 'true' }}
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+          sbom: true
+          provenance: mode=max
+          no-cache: true
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      # Keyless: the certificate names this workflow, this repository and
+      # the tag, which is what an admission policy verifies (C3).
+      - name: Sign the image (cosign keyless)
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+      - name: Attest build provenance
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Record the digest and export the image SBOM
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        env:
+          NAME: ${{ matrix.image }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/image"
+          echo "${DIGEST}" >"${RUNNER_TEMP}/image/${NAME}.digest"
+          docker buildx imagetools inspect "${IMAGE}@${DIGEST}" --format '{{ json .SBOM }}' \
+            >"${RUNNER_TEMP}/image/${NAME}.sbom.spdx.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        with:
+          name: image-${{ matrix.image }}
+          path: ${{ runner.temp }}/image/
+          if-no-files-found: error
+          retention-days: 30
+
+  chart:
+    name: Helm chart
+    needs: [verify, images]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: ${{ needs.verify.outputs.publish == 'true' && 'release' || '' }}
+    permissions:
+      contents: read
+      packages: write # push the chart to ghcr.io
+      id-token: write # cosign keyless signing and attestations
+      attestations: write # actions/attest-build-provenance
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      PUBLISH: ${{ needs.verify.outputs.publish }}
+      OWNER: ${{ needs.verify.outputs.owner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/image
+      # Every image the chart deploys is referenced as tag@digest, so what a
+      # cluster pulls is what this run built and signed, even if a tag is
+      # later moved (C1). FalkorDB's tag is resolved to its digest now.
+      - name: Point the chart at this release's images
+        run: |
+          set -euo pipefail
+          values=helm/charts/sbom-graph/values.yaml
+          tag="${VERSION//+/-}"
+          set_image() {
+            local key="$1" name="$2" ref="${tag}"
+            if [[ "${PUBLISH}" == "true" ]]; then
+              ref="${tag}@$(cat "${RUNNER_TEMP}/image/${name}.digest")"
+            fi
+            NAME="ghcr.io/${OWNER}/${name}" REF="${ref}" \
+              yq -i ".${key}.image.repository = strenv(NAME) | .${key}.image.tag = strenv(REF) | .${key}.image.pullPolicy = \"IfNotPresent\"" "${values}"
+          }
+          set_image sbomGraphApi sbom-graph-api
+          set_image enrichment sbom-graph-enrichment
+          set_image releaseListener sonatype-lifecycle-release-listener
+          falkordb="$(yq '.falkordb.image.repository + ":" + .falkordb.image.tag' "${values}")"
+          digest="$(docker buildx imagetools inspect "${falkordb}" --format '{{ json .Manifest }}' | jq -r .digest)"
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          DIGEST="${digest}" yq -i '.falkordb.image.tag = .falkordb.image.tag + "@" + strenv(DIGEST)' "${values}"
+          yq '.sbomGraphApi.image, .enrichment.image, .releaseListener.image, .falkordb.image' "${values}"
+      - name: Lint and package
+        run: |
+          set -euo pipefail
+          chart=helm/charts/sbom-graph
+          helm lint "${chart}"
+          helm template sbom-graph "${chart}" >/dev/null
+          mkdir -p "${RUNNER_TEMP}/chart"
+          helm package "${chart}" --version "${VERSION}" --app-version "${VERSION}" \
+            --destination "${RUNNER_TEMP}/chart"
+          ls -l "${RUNNER_TEMP}/chart"
+      - name: Log in to GHCR
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the chart
+        id: push
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        run: |
+          set -euo pipefail
+          out="$(helm push "${RUNNER_TEMP}"/chart/sbom-graph-*.tgz "oci://ghcr.io/${OWNER}/charts" 2>&1)"
+          echo "${out}"
+          digest="$(sed -n 's/^Digest: *//p' <<<"${out}")"
+          [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=${digest}" >>"${GITHUB_OUTPUT}"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+      - name: Sign the chart (cosign keyless)
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "ghcr.io/${OWNER}/charts/sbom-graph@${DIGEST}"
+      - name: Attest build provenance
+        if: ${{ needs.verify.outputs.publish == 'true' }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ needs.verify.outputs.owner }}/charts/sbom-graph
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chart
+          path: ${{ runner.temp }}/chart/
+          if-no-files-found: error
+          retention-days: 30
+
+  testpypi:
+    name: Publish to TestPyPI
+    needs: [verify, python-dist, images, chart]
+    if: ${{ needs.verify.outputs.publish == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      id-token: write # PyPI trusted publishing
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: ${{ runner.temp }}/dist
+      # Only the libraries other people install are published; the API,
+      # enrichment and listener ship as images.
+      - name: Select the packages to publish
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/publish"
+          cp "${RUNNER_TEMP}"/dist/sbom-graph-model/* "${RUNNER_TEMP}"/dist/sbom-graph-cli/* \
+            "${RUNNER_TEMP}/publish/"
+          ls -l "${RUNNER_TEMP}/publish"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: ${{ runner.temp }}/publish/
+
+  pypi:
+    name: Publish to PyPI
+    needs: [verify, testpypi]
+    if: ${{ needs.verify.outputs.publish == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      id-token: write # PyPI trusted publishing
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: python-dist
+          path: ${{ runner.temp }}/dist
+      - name: Select the packages to publish
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/publish"
+          cp "${RUNNER_TEMP}"/dist/sbom-graph-model/* "${RUNNER_TEMP}"/dist/sbom-graph-cli/* \
+            "${RUNNER_TEMP}/publish/"
+          ls -l "${RUNNER_TEMP}/publish"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: ${{ runner.temp }}/publish/
+
+  github-release:
+    name: GitHub Release
+    needs: [verify, python-dist, images, chart, pypi]
+    if: ${{ needs.verify.outputs.publish == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write # create the release
+      id-token: write # attest the Python distributions
+      attestations: write # actions/attest-build-provenance
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/artefacts
+      - name: Collect the release files
+        run: |
+          set -euo pipefail
+          a="${RUNNER_TEMP}/artefacts"
+          out="${RUNNER_TEMP}/release"
+          mkdir -p "${out}"
+          (cd "${a}/python-dist" && sha256sum --check --strict SHA256SUMS)
+          find "${a}/python-dist" -type f \( -name '*.whl' -o -name '*.tar.gz' \) -exec cp {} "${out}/" \;
+          cp "${a}/python-dist/SHA256SUMS" "${out}/SHA256SUMS-python"
+          cp "${a}"/image-*/*.sbom.spdx.json "${a}"/image-*/*.digest "${out}/"
+          cp "${a}"/chart/*.tgz "${out}/"
+          ls -l "${out}"
+      - name: Attest build provenance (Python distributions and chart package)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/release/*.whl
+            ${{ runner.temp }}/release/*.tar.gz
+            ${{ runner.temp }}/release/*.tgz
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag \
+            --title "${TAG}" --generate-notes "${RUNNER_TEMP}"/release/*

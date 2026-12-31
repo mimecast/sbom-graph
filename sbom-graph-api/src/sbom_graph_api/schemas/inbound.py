@@ -69,30 +69,6 @@ VEX_UPLOAD_SCHEMA: dict[str, Any] = {
 }
 
 # ============================================================================
-# Enrichment Request Schema
-# ============================================================================
-ENRICHMENT_REQUEST_SCHEMA: dict[str, Any] = {
-    "$schema": SCHEMA_VERSION,
-    "$id": "/schemas/inbound/enrichment-request",
-    "title": "Enrichment Request",
-    "description": "Trigger vulnerability enrichment for all or specific packages",
-    "type": "object",
-    "properties": {
-        "purls": {
-            "type": "array",
-            "items": {
-                "type": "string",
-                "pattern": "^pkg:",
-                "maxLength": _MAX_PURL_LENGTH,
-            },
-            "maxItems": 1000,
-            "description": "Optional list of package URLs to enrich (omit to enrich all)",
-        },
-    },
-    "additionalProperties": False,
-}
-
-# ============================================================================
 # Policy Annotation Schema
 # ============================================================================
 POLICY_ANNOTATION_SCHEMA: dict[str, Any] = {
@@ -311,11 +287,6 @@ INBOUND_SCHEMA_INDEX: dict[str, dict[str, Any]] = {
         "schema": VEX_UPLOAD_SCHEMA,
         "endpoint": "/ingest/vex",
         "description": "OpenVEX document upload",
-    },
-    "enrichment-request": {
-        "schema": ENRICHMENT_REQUEST_SCHEMA,
-        "endpoint": "/api/v1/enrich/vulnerabilities",
-        "description": "Vulnerability enrichment trigger request",
     },
     "policy-annotation": {
         "schema": POLICY_ANNOTATION_SCHEMA,

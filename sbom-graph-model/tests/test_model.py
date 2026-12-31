@@ -25,10 +25,10 @@ from sbom_graph_model.model import (
     Version,
     VersionDefect,
     VersionPolicy,
+    VersionVex,
     VexRefersTo,
     VexStatement,
     VexStatus,
-    VersionVex,
 )
 
 
@@ -494,6 +494,7 @@ class TestTrustScore:
 
     def test_default_init(self):
         from sbom_graph_model.model import TrustScore
+
         ts = TrustScore()
         assert ts.purl is None
         assert ts.direct_score is None
@@ -513,6 +514,7 @@ class TestTrustScore:
 
     def test_set_all_attributes(self):
         from sbom_graph_model.model import TrustScore
+
         ts = TrustScore()
         ts.purl = "pkg:maven/com.example/lib@1.0"
         ts.direct_score = 7.5
@@ -537,6 +539,7 @@ class TestTrustScore:
 
     def test_sources_used_not_shared_across_instances(self):
         from sbom_graph_model.model import TrustScore
+
         ts1 = TrustScore()
         ts2 = TrustScore()
         ts1.sources_used.append("scorecard")
@@ -548,12 +551,14 @@ class TestHasTrustScore:
 
     def test_default_init(self):
         from sbom_graph_model.model import HasTrustScore
+
         hts = HasTrustScore()
         assert hts.version is None
         assert hts.trust_score is None
 
     def test_set_attributes(self, sample_version):
         from sbom_graph_model.model import HasTrustScore, TrustScore
+
         ts = TrustScore()
         ts.purl = "pkg:maven/com.example/lib@1.0"
         hts = HasTrustScore()
@@ -568,6 +573,7 @@ class TestSourceRepository:
 
     def test_default_init(self):
         from sbom_graph_model.model import SourceRepository
+
         sr = SourceRepository()
         assert sr.url is None
         assert sr.vcs_type is None
@@ -578,6 +584,7 @@ class TestSourceRepository:
 
     def test_set_all_attributes(self):
         from sbom_graph_model.model import SourceRepository
+
         sr = SourceRepository()
         sr.url = "https://github.com/org/repo"
         sr.vcs_type = "git"
@@ -599,12 +606,14 @@ class TestVersionSource:
 
     def test_default_init(self):
         from sbom_graph_model.model import VersionSource
+
         vs = VersionSource()
         assert vs.version is None
         assert vs.repository is None
 
     def test_set_all_attributes(self, sample_version):
-        from sbom_graph_model.model import VersionSource, SourceRepository
+        from sbom_graph_model.model import SourceRepository, VersionSource
+
         sr = SourceRepository()
         sr.url = "https://github.com/org/repo"
         vs = VersionSource()

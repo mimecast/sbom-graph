@@ -8,8 +8,10 @@ cd "$SCRIPT_DIR"
 NAMESPACE="${NAMESPACE:-sbom-graph}"
 RELEASE="${RELEASE:-sbom-graph}"
 VALUES_FILE=""
+PRODUCTION=false
 DRY_RUN=false
 CHART_DIR="helm/charts/sbom-graph"
+PRODUCTION_VALUES="$CHART_DIR/values-production.yaml"
 
 usage() {
     cat <<'EOF'
@@ -23,6 +25,10 @@ Options:
                     Also accepted via NAMESPACE env var.
   --release NAME    Helm release name (default: sbom-graph).
                     Also accepted via RELEASE env var.
+  --production      Apply the production profile
+                    (helm/charts/sbom-graph/values-production.yaml): FalkorDB
+                    certificates issued and renewed by cert-manager, which
+                    must be installed in the cluster.  --values overrides it.
   --values FILE     Additional Helm values file (e.g. secrets override).
   --dry-run         Run helm upgrade --dry-run to preview changes.
   -h, --help        Show this help.
@@ -30,6 +36,7 @@ Options:
 Examples:
   ./deploy.sh                                         # Default upgrade
   ./deploy.sh --namespace staging --values prod.yaml  # Staging with overrides
+  ./deploy.sh --production --namespace prod           # Production profile
   ./deploy.sh --dry-run                               # Preview only
 EOF
 }
@@ -39,6 +46,7 @@ while [[ $# -gt 0 ]]; do
         --namespace) NAMESPACE="$2"; shift 2 ;;
         --release)   RELEASE="$2";   shift 2 ;;
         --values)    VALUES_FILE="$2"; shift 2 ;;
+        --production) PRODUCTION=true; shift ;;
         --dry-run)   DRY_RUN=true; shift ;;
         -h|--help)   usage; exit 0 ;;
         *)           echo "Unknown option: $1"; usage; exit 1 ;;
@@ -65,6 +73,14 @@ if [[ ! -d "$CHART_DIR" ]]; then
     exit 1
 fi
 
+# The production profile issues FalkorDB certificates with cert-manager.  The
+# chart refuses to render without its CRDs; fail here first with the fix.
+if $PRODUCTION && ! kubectl get crd certificates.cert-manager.io >/dev/null 2>&1; then
+    echo "ERROR: --production needs cert-manager, but its CRDs are not installed." >&2
+    echo "       Install it (https://cert-manager.io/docs/installation/) and retry." >&2
+    exit 1
+fi
+
 # ---------------------------------------------------------------------------
 # Create namespace if it doesn't exist
 # ---------------------------------------------------------------------------
@@ -85,6 +101,17 @@ HELM_ARGS=(
     --wait
     --timeout 5m
 )
+
+# The profile goes first so a --values file can override any of its keys.
+# --reuse-values keeps it applied on later runs without --production.
+if $PRODUCTION; then
+    HELM_ARGS+=(-f "$PRODUCTION_VALUES")
+    echo "==> Using production profile: $PRODUCTION_VALUES"
+else
+    # Local quick start: load the acme-corp demo (the chart default is off).
+    # The loader only fills an empty graph, so re-running this never wipes data.
+    HELM_ARGS+=(--set initData.enabled=true)
+fi
 
 if [[ -n "$VALUES_FILE" ]]; then
     if [[ ! -f "$VALUES_FILE" ]]; then

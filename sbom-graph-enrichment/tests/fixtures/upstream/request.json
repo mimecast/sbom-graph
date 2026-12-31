@@ -1,0 +1,42 @@
+{
+ "_comment": "Hand-made fixture: written by hand from knowledge of the real release history, in the shape of a deps.dev v3 GetPackage response. It is NOT a network capture; the list is abridged and publish dates are approximate.",
+ "packageKey": {
+  "system": "NPM",
+  "name": "request"
+ },
+ "versions": [
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "request",
+    "version": "2.87.0"
+   },
+   "publishedAt": "2018-05-21T00:00:00Z",
+   "isDefault": false,
+   "isDeprecated": true,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "request",
+    "version": "2.88.0"
+   },
+   "publishedAt": "2018-08-10T00:00:00Z",
+   "isDefault": false,
+   "isDeprecated": true,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "request",
+    "version": "2.88.2"
+   },
+   "publishedAt": "2020-02-11T00:00:00Z",
+   "isDefault": true,
+   "isDeprecated": true,
+   "deprecatedReason": ""
+  }
+ ]
+}

@@ -103,7 +103,7 @@
             if (isChecked) {
                 currentUrl.searchParams.set('internal_only', 'true');
             } else {
-                currentUrl.searchParams.delete('internal_only');
+                currentUrl.searchParams.set('internal_only', 'false');
             }
 
             window.location.href = currentUrl.toString();

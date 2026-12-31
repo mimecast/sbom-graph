@@ -161,7 +161,12 @@ class TestValidateMaxDepth:
 
 
 class TestValidateLimit:
-    """Tests for validate_limit function."""
+    """Tests for validate_limit function.
+
+    Requirement change 2026-12-30 (threat model D4, result-set cap): limits
+    must stay below FalkorDB's 10,000-row cap, so MAX_LIMIT and the default
+    are now 5,000 (were 100,000 and 10,000).
+    """
 
     # Positive tests
 
@@ -172,7 +177,7 @@ class TestValidateLimit:
         assert validate_limit(1) == 1
 
     def test_maximum_value(self):
-        assert validate_limit(100000) == 100000
+        assert validate_limit(5000) == 5000
 
     def test_string_numeric(self):
         assert validate_limit("5000") == 5000
@@ -180,22 +185,22 @@ class TestValidateLimit:
     # Negative tests
 
     def test_none_returns_default(self):
-        assert validate_limit(None) == 10000
+        assert validate_limit(None) == 5000
 
     def test_none_with_custom_default(self):
         assert validate_limit(None, default=50) == 50
 
     def test_zero_returns_default(self):
-        assert validate_limit(0) == 10000
+        assert validate_limit(0) == 5000
 
     def test_negative_returns_default(self):
-        assert validate_limit(-1) == 10000
+        assert validate_limit(-1) == 5000
 
     def test_exceeds_max_returns_default(self):
-        assert validate_limit(100001) == 10000
+        assert validate_limit(5001) == 5000
 
     def test_non_numeric_returns_default(self):
-        assert validate_limit("abc") == 10000
+        assert validate_limit("abc") == 5000
 
 
 class TestValidateFormat:

@@ -144,7 +144,9 @@ class TestTrustScoresRestoredStats:
             "sbom_graph_api.routes.reports.trust_scores.get_falkordb_service",
             return_value=svc,
         ):
-            client.get("/reports/trust-scores?internal_only=true&min_score=3.0&sort_by=direct_score")
+            client.get(
+                "/reports/trust-scores?internal_only=true&min_score=3.0&sort_by=direct_score"
+            )
         svc.get_trust_scores_summary.assert_called_once_with(
             internal_only=True,
             min_score=3.0,
@@ -157,7 +159,14 @@ class TestTrustScoresRestoredStats:
         svc = _trust_service(
             rows=[],
             count=0,
-            summary={"total": 0, "avg_direct": None, "avg_effective": None, "low": 0, "medium": 0, "high": 0},
+            summary={
+                "total": 0,
+                "avg_direct": None,
+                "avg_effective": None,
+                "low": 0,
+                "medium": 0,
+                "high": 0,
+            },
         )
         with patch(
             "sbom_graph_api.routes.reports.trust_scores.get_falkordb_service",

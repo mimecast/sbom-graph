@@ -28,7 +28,7 @@
     <div class="container">
         <div class="nav-links">
             <a href="/">&larr; Back to API</a>
-            <a href="/auth/logout">Logout</a>
+            {% include "_logout_form.html" %}
         </div>
 
         <div class="header-actions">
@@ -44,6 +44,7 @@
             <thead>
                 <tr>
                     <th>Name</th>
+                    <th>Scopes</th>
                     <th>Created</th>
                     <th>Expires</th>
                     <th>Last Used</th>
@@ -58,6 +59,12 @@
                         <div class="token-name">{{ token.token_name }}</div>
                         {% if token.description %}
                         <div class="token-meta">{{ token.description }}</div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% for scope in token.scopes %}<code>{{ scope }}</code>{% if not loop.last %} {% endif %}{% endfor %}
+                        {% if token.legacy_scopes %}
+                        <div class="token-meta" title="Created before scopes existed">legacy token</div>
                         {% endif %}
                     </td>
                     <td>

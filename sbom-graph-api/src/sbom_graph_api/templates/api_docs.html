@@ -168,7 +168,7 @@
             {% if not ldap_enabled %}
             <a href="/auth/change-password">Change Password</a>
             {% endif %}
-            <a href="/auth/logout">Logout</a>
+            {% include "_logout_form.html" %}
         </div>
         {% endif %}
     </div>
@@ -187,12 +187,48 @@
         page-by-page so memory stays flat on large datasets.
     </div>
 
+    <h2 id="version-scope">Version scope</h2>
+    <div class="description">
+        Version-scoped reports list <strong>each project's latest release</strong> by default
+        (<code>version_scope=latest</code>, <code>internal_only=true</code>): the cheapest query, and the
+        answer to "is what we ship now affected?". The latest release is the highest SemVer version,
+        ignoring pre-releases unless a project has only pre-releases; projects with non-SemVer versions are
+        ordered by SBOM ingest time and marked <em>approximate</em>. Traversals (dependants, blast radius,
+        patch plan) still walk every version, because a latest application can depend on an old library
+        version; the scope decides which reached versions are listed, and <code>internal_only</code> only
+        filters the listing (walks cross external packages). The <strong>vulnerability lists</strong>
+        (<code>/reports/vulnerabilities</code>, <code>/api/v1/source/vulnerabilities</code>) apply the scope
+        to the <strong>applications that consume</strong> an affected version, directly or transitively: by
+        default a CVE is listed when the latest release of an internal application still ships an affected
+        version, even an old or external one, <strong>or</strong> when the latest release of an internal
+        project depends <em>directly</em> on an affected version. Each row names up to five consuming
+        applications (<code>consuming_apps</code>, <code>consuming_apps_min_count</code>,
+        <code>consumer_status</code>) and up to five direct dependants (<code>direct_dependants</code>,
+        <code>direct_dependants_min_count</code>, <code>direct_status</code>).
+        <strong>Latest</strong> is a property of a project (group and name) over all of its versions,
+        application or not: a higher version ingested under a project's name becomes its latest. Views of a
+        project or application (<code>/reports/projects</code>, <code>/reports/applications</code>,
+        <code>/reports/application-risk-dashboard</code>, <code>/reports/snapshots</code>,
+        <code>/reports/unreleased-in-prod</code>, and the dependants of <code>/reports/multi-version-deps</code>
+        and <code>/reports/bipartite</code>) list the latest version by default; there
+        <code>internal_only</code> keeps its default of <code>false</code>. The
+        <a href="#cve-impact">CVE impact</a> report lists, for one CVE, the latest direct dependants and the
+        latest affected applications with an example path each. With <code>version_scope=all</code>, <code>internal_only=true</code>
+        means "consumed by any internal application"; <code>internal_only=false&amp;version_scope=all</code>
+        applies no filter. Rows carry a status:
+        <strong>Vulnerable in latest release</strong> or <strong>Patched in latest release</strong> (only
+        older releases are affected; this says nothing about which release is deployed). Until the
+        version-flag backfill has run, unflagged versions are included and the page shows a warning
+        (<code>version_flags_complete: false</code>).
+    </div>
+
     <h2>Query Parameters Reference</h2>
     <table class="param-table">
         <tr><th>Parameter</th><th>Type</th><th>Default</th><th>Description</th></tr>
         <tr><td><code>format</code></td><td>string</td><td>html</td><td>Output format: <code>html</code>, <code>excel</code>, or <code>json</code></td></tr>
-        <tr><td><code>internal_only</code></td><td>boolean</td><td>false</td><td>Set to <code>true</code> to show only internal-labeled nodes</td></tr>
-        <tr><td><code>latest_only</code></td><td>boolean</td><td>false</td><td>For <code>/reports/applications</code>: show only the latest version per application</td></tr>
+        <tr><td><code>internal_only</code></td><td>boolean</td><td>false; <strong>true</strong> on version-scoped endpoints</td><td>Show only internal-labeled nodes. On the version-scoped endpoints (see <code>version_scope</code>) it defaults to <code>true</code>: pass <code>internal_only=false</code> to include external projects</td></tr>
+        <tr><td><code>version_scope</code></td><td>string</td><td>latest</td><td>On version-scoped endpoints: <code>latest</code> (each project's latest release), <code>latest_minor</code> (the latest release of each <code>major.minor</code> line) or <code>all</code>. Anything else is a 400. Version-scoped endpoints: <code>/reports/applications</code>, <code>/reports/vulnerabilities</code>, <code>/reports/vulnerability-dependants</code>, <code>/reports/incident-response</code> (and <code>/graph</code>), <code>/reports/dependants</code>, <code>/reports/source-impact</code> (and <code>/graph</code>), <code>/reports/cve-impact</code>, <code>/reports/projects</code>, <code>/reports/application-risk-dashboard</code>, <code>/reports/snapshots</code>, <code>/reports/unreleased-in-prod</code>, <code>/reports/multi-version-deps</code>, <code>/reports/bipartite</code> (these last six keep <code>internal_only=false</code> as their default), and <code>/api/v1</code> <code>vulnerability/{defect_id}/impact</code>, <code>package/{purl}/dependants</code>, <code>blast-radius</code>, <code>patch-plan/{defect_id}</code>, <code>source/vulnerabilities</code>, <code>analysis/remediation-priorities</code>. Responses record the scope in <code>version_scope</code>, <code>internal_only</code> and <code>version_flags_complete</code> (JSON) or the Summary sheet (Excel). See <a href="#version-scope">Version scope</a></td></tr>
+        <tr><td><code>latest_only</code></td><td>boolean</td><td>(alias)</td><td>For <code>/reports/applications</code>: kept as an alias, <code>true</code> = <code>version_scope=latest</code>, <code>false</code> = <code>version_scope=all</code>. An explicit <code>version_scope</code> wins</td></tr>
         <tr><td><code>longest_only</code></td><td>boolean</td><td>true</td><td>For <code>/reports/dependants</code>: show only the longest paths (for vulnerability prioritization)</td></tr>
         <tr><td><code>layout</code></td><td>string</td><td>spring</td><td>Visualization layout: <code>spring</code>, <code>radial</code>, <code>shell</code>, <code>bfs</code>, <code>circular</code></td></tr>
         <tr><td><code>sort_by</code></td><td>string</td><td>inDegree</td><td>For <code>/reports/centrality</code>: <code>inDegree</code>, <code>outDegree</code>, <code>project_name</code>, <code>version_name</code></td></tr>
@@ -208,13 +244,40 @@
         <tr><td><code>vex_filter</code></td><td>string</td><td>all</td><td>For <code>/reports/vulnerabilities</code>: <code>all</code>, <code>hide_not_affected</code>, or <code>under_investigation</code></td></tr>
         <tr><td><code>min_score</code></td><td>float</td><td>0</td><td>Minimum trust score filter (0-10)</td></tr>
         <tr><td><code>min_confidence</code></td><td>float</td><td>0.25</td><td>Minimum confidence threshold for trust score gate</td></tr>
+        <tr><td><code>min_path_score</code></td><td>float</td><td>4.0</td><td>For <code>/api/v1/package/{purl}/trust-check</code>: minimum score on the weakest dependency path (0 turns the check off)</td></tr>
+        <tr><td><code>allow_internal</code></td><td>boolean</td><td>false</td><td>For <code>/api/v1/package/{purl}/trust-check</code>: <code>true</code> lets an internal package pass. Internal packages are not scored by external services</td></tr>
         <tr><td><code>min_dependents</code></td><td>integer</td><td>3</td><td>For <code>/reports/risk-outliers</code>: minimum number of dependants</td></tr>
         <tr><td><code>recent_days</code></td><td>integer</td><td>30</td><td>For <code>/reports/coverage</code>: days within which SBOM is considered fresh</td></tr>
         <tr><td><code>repo_url</code></td><td>string</td><td>&mdash;</td><td>Source repository URL (required for source-related endpoints)</td></tr>
     </table>
 
+    <h2 id="request-ids">Request IDs and Errors</h2>
+    <table class="param-table">
+        <tr><th>Header</th><th>Direction</th><th>Description</th></tr>
+        <tr><td><code>X-Request-ID</code></td><td>request (optional)</td><td>Your own correlation ID: 8&ndash;64 characters from <code>A-Z a-z 0-9 . _ -</code>. Any other value is ignored and replaced with a generated ID.</td></tr>
+        <tr><td><code>X-Request-ID</code></td><td>response (every endpoint)</td><td>The ID this request was logged under: yours, if it was valid, or a generated one.</td></tr>
+    </table>
+    <p>
+        An unexpected server error returns status <code>500</code> with a fixed message and the request ID,
+        never exception detail. API clients (a JSON body, <code>Accept: application/json</code>, or an
+        <code>Authorization</code> header) get
+        <code>{"error": "Internal server error", "request_id": "&lt;id&gt;"}</code>; browsers get an error page
+        showing the same ID as a reference. Quote the ID when reporting a problem.
+    </p>
+
     <details class="section" open>
     <summary><h2 id="section-viz">Visualization Endpoints</h2></summary>
+
+    <details class="endpoint-detail">
+        <summary class="endpoint-summary">
+        <span class="method">GET</span>
+        <span class="path">/visualizations/assets/vis-network.min.js</span>
+        <span class="endpoint-summary-desc">vis-network library, served from this origin</span>
+        </summary>
+        <div class="endpoint-body">
+        <div class="description">The vis-network copy bundled with pyvis, served with <code>text/javascript</code>, <code>nosniff</code> and a one-day cache, so the vis pages load it under the CSP's <code>script-src 'self'</code> with no third-party CDN. Requires sign-in. 404 when pyvis ships no copy.</div>
+        </div>
+    </details>
 
     <details class="endpoint-detail">
         <summary class="endpoint-summary">
@@ -383,13 +446,13 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Table view of all applications (root nodes) with versions and metadata (paginated)</div>
-        <div class="params">Params: <code>format</code>, <code>page</code>, <code>page_size</code>, <code>all</code>, <code>internal_only</code>, <code>latest_only</code></div>
+        <div class="params">Params: <code>format</code>, <code>page</code>, <code>page_size</code>, <code>all</code>, <code>internal_only</code> (default true), <code>version_scope</code> (default latest), <code>latest_only</code> (alias)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>Page:</label><input type="number" id="app_page" placeholder="1" min="1">
                 <label>Page Size:</label><input type="number" id="app_page_size" placeholder="100" min="1" max="1000">
-                <label class="checkbox-label"><input type="checkbox" id="app_internal">Internal Only</label>
-                <label class="checkbox-label"><input type="checkbox" id="app_latest">Latest Only</label>
+                <label>Versions:</label><select id="app_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="app_internal" checked>Internal Only</label>
                 <label class="checkbox-label"><input type="checkbox" id="app_all">All (stream full set)</label>
             </div>
             <button onclick="goToApplications()">View Report</button>
@@ -574,7 +637,7 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Report of all dependants with partition levels and dependency paths (longest paths for vulnerability prioritization)</div>
-        <div class="params">Params: <code>format</code>, <code>max_depth</code>, <code>internal_only</code>, <code>longest_only</code> (default: true)</div>
+        <div class="params">Params: <code>format</code>, <code>max_depth</code>, <code>internal_only</code> (default true), <code>version_scope</code> (default latest), <code>longest_only</code> (default: true)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>Project:</label><input type="text" id="dep_project" placeholder="e.g., my-library">
@@ -582,7 +645,8 @@
             </div>
             <div class="form-row">
                 <label>Max Depth:</label><input type="number" id="dep_depth" placeholder="50" min="1" max="100">
-                <label class="checkbox-label"><input type="checkbox" id="dep_internal">Internal Only</label>
+                <label>Versions:</label><select id="dep_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="dep_internal" checked>Internal Only</label>
                 <label class="checkbox-label"><input type="checkbox" id="dep_longest" checked>Longest Paths Only</label>
             </div>
             <button onclick="goToDependantsReport()">View Report</button>
@@ -602,8 +666,8 @@
         <span class="endpoint-summary-desc">Report of all vulnerabilities ordered by severity with affected versions. Links to depe...</span>
         </summary>
         <div class="endpoint-body">
-        <div class="description">Report of all vulnerabilities ordered by severity with affected versions. Links to dependant visualizations and impact reports.</div>
-        <div class="params">Params: <code>format</code>, <code>page</code>, <code>page_size</code>, <code>all</code>, <code>internal_only</code>, <code>vex_filter</code></div>
+        <div class="description">Report of all vulnerabilities ordered by severity with affected versions. Links to dependant visualizations and impact reports. By default a vulnerability is listed when the latest release of an internal application consumes an affected version (see <a href="#version-scope">Version scope</a>). It is also listed when the latest release of an internal project depends directly on an affected version. Each row has "Latest Applications" and "Latest Direct Dependants" columns and a link to the CVE impact report; JSON rows carry <code>consumer_status</code>, <code>consuming_apps</code>, <code>consuming_apps_min_count</code>, <code>consumers_approximate</code>, <code>direct_status</code>, <code>direct_dependants</code>, <code>direct_dependants_min_count</code> and <code>direct_counts_missing</code>.</div>
+        <div class="params">Params: <code>format</code>, <code>page</code>, <code>page_size</code>, <code>all</code>, <code>internal_only</code> (default true), <code>version_scope</code> (default latest), <code>vex_filter</code></div>
         <div class="try-form">
             <div class="form-row">
                 <label>VEX Filter:</label>
@@ -612,7 +676,8 @@
                     <option value="hide_not_affected">Hide Not Affected</option>
                     <option value="under_investigation">Under Investigation Only</option>
                 </select>
-                <label class="checkbox-label"><input type="checkbox" id="vuln_internal">Internal Only</label>
+                <label>Versions:</label><select id="vuln_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="vuln_internal" checked>Internal Only</label>
             </div>
             <div class="form-row">
                 <label>Page:</label><input type="number" id="vuln_page" placeholder="1" min="1">
@@ -624,6 +689,18 @@
         </div>
     </details>
 
+    <details class="endpoint-detail" id="cve-impact">
+        <summary class="endpoint-summary">
+        <span class="method">GET</span>
+        <span class="path">/reports/cve-impact/{defect_id}</span>
+        <span class="endpoint-summary-desc">CVE impact: latest direct dependants and latest affected applications, with example paths</span>
+        </summary>
+        <div class="endpoint-body">
+        <div class="description">For one vulnerability, two sections. <strong>Direct dependants</strong>: project versions that depend over one edge on an affected version. <strong>Affected applications</strong>: applications that reach an affected version over any path, each with one shortest example path (application first). <code>version_scope</code> filters only the reported endpoint (the dependant, the application): paths may pass through older versions. Affected versions whose VEX says <code>not_affected</code> or <code>fixed</code> are listed with <code>exposed: false</code> and are not walked. The walk is bounded by <code>max_depth</code> and 20,000 nodes; a cut-off sets <code>stats.truncated</code> and makes statuses <code>unknown</code>, never <code>patched_in_latest</code>. 400 for an invalid id, 404 for an unknown one. Schema: <code>/schemas/cve-impact</code>.</div>
+        <div class="params">Params: <code>format</code> (html, excel, json), <code>max_depth</code> (default 25, max 100), <code>internal_only</code> (default true), <code>version_scope</code> (default latest)</div>
+        </div>
+    </details>
+
     <details class="endpoint-detail">
         <summary class="endpoint-summary">
         <span class="method">GET</span>
@@ -632,14 +709,15 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Report of all dependants affected by a specific vulnerability, ordered by partition (distance from vulnerable library)</div>
-        <div class="params">Params: <code>format</code>, <code>max_depth</code>, <code>internal_only</code></div>
+        <div class="params">Params: <code>format</code>, <code>max_depth</code>, <code>internal_only</code> (default true), <code>version_scope</code> (default latest)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>CVE ID:</label><input type="text" id="vulndep_id" placeholder="e.g., CVE-2021-44228">
             </div>
             <div class="form-row">
                 <label>Max Depth:</label><input type="number" id="vulndep_depth" placeholder="50" min="1" max="100">
-                <label class="checkbox-label"><input type="checkbox" id="vulndep_internal">Internal Only</label>
+                <label>Versions:</label><select id="vulndep_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="vulndep_internal" checked>Internal Only</label>
             </div>
             <button onclick="goToVulnDependants()">View Report</button>
         </div>
@@ -654,14 +732,15 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Incident response page: blast radius graph and patch plan table for a vulnerability</div>
-        <div class="params">Params: <code>format</code>, <code>max_depth</code>, <code>internal_only</code></div>
+        <div class="params">Params: <code>format</code>, <code>max_depth</code>, <code>internal_only</code> (default true), <code>version_scope</code> (default latest)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>CVE ID:</label><input type="text" id="incident_defect_id" placeholder="e.g., CVE-2021-44228">
             </div>
             <div class="form-row">
                 <label>Max Depth:</label><input type="number" id="incident_depth" placeholder="50" min="1" max="100">
-                <label class="checkbox-label"><input type="checkbox" id="incident_internal">Internal Only</label>
+                <label>Versions:</label><select id="incident_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="incident_internal" checked>Internal Only</label>
             </div>
             <button onclick="goToIncidentResponse()">View Incident Response</button>
         </div>
@@ -685,6 +764,55 @@
                 <label class="checkbox-label"><input type="checkbox" id="vfresh_all">All (stream full set)</label>
             </div>
             <button onclick="goToVulnFreshness()">View Report</button>
+        </div>
+        </div>
+    </details>
+
+    <details class="endpoint-detail" id="dependency-freshness">
+        <summary class="endpoint-summary">
+        <span class="method">GET</span>
+        <span class="path"><a href="/reports/dependency-freshness">/reports/dependency-freshness</a></span>
+        <span class="endpoint-summary-desc">Is the latest release of each internal project on the upstream latest of each direct dependency?</span>
+        </summary>
+        <div class="endpoint-body">
+        <div class="description">Default (<code>scope=latest</code>, or <code>latest_minor</code>): one row per (latest release of an internal project, applications and internal libraries alike, direct dependency version over one <code>DEPENDENCY_VERSION</code> edge), deduplicated on group, name and version. Columns: consumer, library, version used, the latest version deps.dev reports (for internal libraries, the latest ingested release), status, gap (<code>major</code>/<code>minor</code>/<code>patch</code>/<code>prerelease</code>), releases behind, days behind (computed at request time), flags (<code>variant</code>, version deprecated, <code>multiple_versions</code>, <code>direct_approximate</code> when the consumer's SBOM had no dependency graph), source and check time. Status, in order of precedence: <code>unknown</code> (not checked, not found, no default, unsupported, invalid, not listed upstream, versions that do not compare, or data older than 3 × <code>UPSTREAM_LATEST_TTL</code>; the reason is shown), <code>deprecated</code> (the package), <code>on_latest</code> (only on equality), <code>ahead</code>, <code>behind</code>. Rows are ordered furthest behind first. No upstream version is shown for a version that is not listed upstream, and nothing from upstream is linked. A paged summary per library (<code>summary_page</code>) counts each consumer once, at its lowest version. JSON: <code>report_type: dependency-freshness-v2</code>, schema <code>/schemas/dependency-freshness-v2</code>, with <code>summary</code> and <code>totals</code>; exports stream every row in node-id order (not furthest behind) and say so. <code>scope=all</code> is the earlier fleet view, one row per library (group and name, so same-named libraries in different groups stay apart) with consumers on latest / latest-1 / stale over dependency edges, schema <code>/schemas/dependency-freshness</code>; <code>internal_only</code> applies there only (both ends internal, default false). An invalid value is a 400 with a fixed message. Limitations: "direct" is approximate for SBOMs without a dependency graph; <code>consumer_type=application</code> relies on the SBOM root's type; internal libraries count only ingested releases; renames and Go major-version modules are not followed. Latest scopes read rows the enrichment worker precomputes (<code>refresh_freshness_rows</code>, every 600 s by default), so graph changes appear after its next run; staleness and days behind are computed per request. The page shows when the rows were computed, and JSON has <code>precomputed</code> (<code>source</code>, <code>computed_at</code>, <code>generation</code>, <code>live_reason</code>); without usable precomputed rows (none yet, missing from the graph, older than <code>FRESHNESS_PRECOMPUTED_MAX_AGE</code>, or turned off) the live query runs and the page says so. An export whose precomputed rows are replaced while it streams (a rebuild after a very slow download) fails instead of ending early: JSON ends with the export error object, Excel returns 500; retry it.</div>
+        <div class="params">Params: <code>scope</code> (latest, latest_minor, all), <code>consumer_type</code> (any, application), <code>library</code> (name glob with <code>*</code>), <code>status</code> (on_latest, behind, ahead, deprecated, unknown), <code>gap</code> (major, minor, patch), <code>internal_only</code> (scope=all), <code>format</code>, <code>page</code>, <code>page_size</code>, <code>summary_page</code>, <code>all</code></div>
+        <div class="try-form">
+            <div class="form-row">
+                <label>Scope:</label>
+                <select id="dfresh_scope">
+                    <option value="latest">latest</option>
+                    <option value="latest_minor">latest_minor</option>
+                    <option value="all">all</option>
+                </select>
+                <label>Consumers:</label>
+                <select id="dfresh_consumer_type">
+                    <option value="any">any</option>
+                    <option value="application">application</option>
+                </select>
+                <label>Library:</label><input type="text" id="dfresh_library" placeholder="log4j*" maxlength="200">
+            </div>
+            <div class="form-row">
+                <label>Status:</label>
+                <select id="dfresh_status">
+                    <option value="">any</option>
+                    <option value="behind">behind</option>
+                    <option value="on_latest">on_latest</option>
+                    <option value="ahead">ahead</option>
+                    <option value="deprecated">deprecated</option>
+                    <option value="unknown">unknown</option>
+                </select>
+                <label>Gap:</label>
+                <select id="dfresh_gap">
+                    <option value="">any</option>
+                    <option value="major">major</option>
+                    <option value="minor">minor</option>
+                    <option value="patch">patch</option>
+                </select>
+                <label>Page Size:</label><input type="number" id="dfresh_page_size" placeholder="100" min="1" max="1000">
+                <label class="checkbox-label"><input type="checkbox" id="dfresh_internal">Internal Only (scope=all)</label>
+            </div>
+            <button onclick="goToDependencyFreshness()">View Report</button>
         </div>
         </div>
     </details>
@@ -842,13 +970,18 @@
         <summary class="endpoint-summary">
         <span class="method">GET</span>
         <span class="path"><a href="/reports/centrality">/reports/centrality</a></span>
-        <span class="endpoint-summary-desc">Centrality metrics (inDegree/outDegree) for internal libraries. inDegree = projects dep...</span>
+        <span class="endpoint-summary-desc">Dependency centrality for internal projects: latest release by default, or the whole library (mode=library)...</span>
         </summary>
         <div class="endpoint-body">
-        <div class="description">Centrality metrics (inDegree/outDegree) for internal libraries. inDegree = projects depending on this, outDegree = dependencies. Includes drill-down links to visualizations.</div>
-        <div class="params">Params: <code>format</code>, <code>sort_by</code>, <code>sort_order</code>, <code>limit</code></div>
+        <div class="description">Dependency centrality for internal projects. <code>inDegree</code> = distinct projects that depend on it, <code>outDegree</code> = distinct libraries it depends on, <code>dependant_versions</code> = versions of other projects that depend on it. Only dependency edges count (not SBOM, licence, trust-score, defect or source-repository links), and a release depending on another release of the same project is ignored. <code>mode=latest</code> (default): one row per project for its latest released version. <code>mode=library</code>: one row per library (group and name), counting across all its versions, so its importance is not split between releases; <code>version_name</code> is then its latest release and <code>versions</code> its version count. Stats cover every row of the mode, not just the page. An unknown <code>mode</code> returns 400. Includes drill-down links to visualizations.</div>
+        <div class="params">Params: <code>format</code>, <code>mode</code> (latest or library), <code>sort_by</code>, <code>sort_order</code>, <code>limit</code> (1–5000)</div>
         <div class="try-form">
             <div class="form-row">
+                <label>Mode:</label>
+                <select id="cent_mode">
+                    <option value="latest" selected>Latest release</option>
+                    <option value="library">Whole library (all versions)</option>
+                </select>
                 <label>Sort By:</label>
                 <select id="cent_sortby">
                     <option value="inDegree" selected>inDegree (Most Dependants)</option>
@@ -863,7 +996,7 @@
                 </select>
             </div>
             <div class="form-row">
-                <label>Limit:</label><input type="number" id="cent_limit" placeholder="1000" min="1" max="100000">
+                <label>Limit:</label><input type="number" id="cent_limit" placeholder="1000" min="1" max="5000">
             </div>
             <button onclick="goToCentrality()">View Report</button>
         </div>
@@ -877,15 +1010,16 @@
         <span class="endpoint-summary-desc">Source impact report: packages from a repo and downstream consumers</span>
         </summary>
         <div class="endpoint-body">
-        <div class="description">Source impact report: packages from a repo and downstream consumers</div>
-        <div class="params">Params: <code>repo_url</code> (required), <code>format</code>, <code>internal_only</code>, <code>max_depth</code> (default 50)</div>
+        <div class="description">Source impact report: packages from a repo and downstream consumers. One reverse walk from the repository's versions, bounded by <code>max_depth</code>, 20,000 nodes and 200,000 edges; a cut-off sets <code>stats.truncated</code> and makes statuses <code>unknown</code>, never <code>patched_in_latest</code>.</div>
+        <div class="params">Params: <code>repo_url</code> (required), <code>format</code>, <code>internal_only</code> (default true), <code>version_scope</code> (default latest), <code>max_depth</code> (default 50)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>Repo URL:</label><input type="text" id="srcimpact_url" placeholder="e.g., https://github.com/google/guava" style="width:350px;">
             </div>
             <div class="form-row">
                 <label>Max Depth:</label><input type="number" id="srcimpact_depth" placeholder="50" min="1" max="100">
-                <label class="checkbox-label"><input type="checkbox" id="srcimpact_internal">Internal Only</label>
+                <label>Versions:</label><select id="srcimpact_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="srcimpact_internal" checked>Internal Only</label>
             </div>
             <button onclick="goToSourceImpact()">View Report</button>
         </div>
@@ -1116,6 +1250,8 @@
 
     <div class="section-note">
         These endpoints accept <code>POST</code> requests with JSON bodies. Use <code>Authorization: Bearer &lt;token&gt;</code> for authentication.
+        An API token needs the <code>ingest</code> scope for the SBOM endpoints and the <code>vex</code> scope for
+        <code>/ingest/vex</code>; polling <code>/ingest/jobs/&lt;job_id&gt;</code> needs <code>read</code>.
         <strong>Async by default:</strong> all four <code>POST /ingest/*</code> endpoints return
         <code>202 Accepted</code> with a <code>job_id</code> and <code>status_url</code>; the heavy parse-and-persist work
         runs on the dedicated <code>enrichment-ingest-worker</code> Celery pool. Poll
@@ -1180,6 +1316,9 @@
         <div class="description">Upload an OpenVEX document. Parses VEX statements and links them to existing vulnerabilities.</div>
         <div class="body-desc">Body: OpenVEX JSON document.
             <br>Query: <code>?sync=true</code> (optional).  Async response: <code>{status, record_id, job_id, status_url}</code> (no <code>format</code> key).
+            <br><strong>Who may call it:</strong> admins and VEX authors only (local users: granted on the user admin page;
+            LDAP: <code>LDAP_VEX_AUTHOR_GROUPS</code>). Otherwise <code>403 {"error": "VEX author role required"}</code>.
+            API tokens also need the <code>vex</code> scope. Every accepted upload is audited with the uploader's name.
         </div>
         </div>
     </details>
@@ -1193,7 +1332,8 @@
         <div class="endpoint-body">
         <div class="description">Status of an asynchronous ingest job. Poll until <code>terminal: true</code>.
             <code>state</code> values: <code>PENDING</code>, <code>RECEIVED</code>, <code>STARTED</code>,
-            <code>SUCCESS</code>, <code>FAILURE</code>, <code>REVOKED</code>.
+            <code>SUCCESS</code>, <code>FAILURE</code>, <code>REVOKED</code>. The ingest worker does not
+            record <code>STARTED</code>, so a running job reports <code>PENDING</code> until it finishes.
         </div>
         <div class="body-desc">Path: <code>job_id</code> must be a UUID (returned from a prior <code>POST /ingest/*</code>).
             <br>Response (terminal SUCCESS): <code>{job_id, state: "SUCCESS", terminal: true, result: {status, record_id, format, projects_count, dependencies_count, defects_count}}</code>.
@@ -1210,6 +1350,37 @@
     <div class="section-note">
         JSON-only endpoints under <code>/api/v1/</code> designed for CI/CD pipelines and programmatic consumption.
         All endpoints require JWT authentication via <code>Authorization: Bearer &lt;token&gt;</code>.
+        <br><strong>Token scopes:</strong> each API token carries scopes chosen at creation (default <code>read</code>):
+        <code>read</code> (GET requests and <code>POST /api/v1/patch-plan/evaluate</code>),
+        <code>ingest</code> (SBOM upload),
+        <code>annotate</code> (policy annotations, contacts),
+        <code>vex</code> (VEX writes; VEX authors and admins only) and
+        <code>admin</code> (admin endpoints and admin rights; admins only).
+        A request outside the token's scopes gets <code>403 {"error": "API token lacks the required scope", "required_scope": "..."}</code>;
+        <code>vex</code> and <code>admin</code> stop working if the owner loses the role.
+        Tokens cannot call <code>/auth/*</code> except <code>GET /auth/tokens</code> and <code>GET /auth/status</code>.
+        <strong>Breaking change:</strong> tokens created before scopes existed get <code>read</code> and <code>ingest</code> only;
+        create a new token to annotate, write VEX or use admin endpoints. Browser sessions are not scoped.
+        <br><strong>Browser sessions (threat model S7):</strong> every sign-in is a server-side login session that
+        ends on sign-out, when an admin disables or deletes the account or resets its password, when the user
+        changes their password (every session ends; the browser that changed it gets a new one), and after
+        <code>SESSION_MAX_HOURS</code> (default 12). A session access JWT used after that gets
+        <code>401 {"code": "token_revoked"}</code>, as revoked API tokens do. An API token created from a browser
+        session is revoked when that session is signed out or revoked (any of the above except expiry); it outlives
+        the session's expiry, up to its own, except with LDAP and no directory service account
+        (<code>LDAP_BIND_DN</code>), where its expiry is capped at the session's. With a service account an LDAP
+        session or API token is refused (<code>401</code>) once the user's directory entry is gone, disabled, fails
+        <code>LDAP_ACTIVE_FILTER</code>, or is a different entry from the one that signed in.
+        <strong>Breaking change:</strong> with LDAP, API tokens created before this release are refused
+        (<code>401</code>) with or without a service account; re-create them. An admin password reset, a disable or a delete ends every API token of
+        the account, however it was created, and so does a password change unless the user ticks
+        "Keep my API tokens"; re-enabling an account does not bring its tokens back.
+        <code>POST /auth/logout</code> (POST only; <code>GET</code> answers <code>405</code>) ends every session
+        named by the presented cookies or bearer token, including one the server has already stopped accepting;
+        it needs no CSRF token but must come from this site (<code>Sec-Fetch-Site: same-origin</code>, or an
+        <code>Origin</code> equal to this host's origin or to <code>PUBLIC_ORIGIN</code>), otherwise <code>403</code>.
+        <code>POST /auth/refresh</code> keeps the refresh token's session; browser sign-in no longer issues refresh tokens.
+        <strong>Breaking change:</strong> sessions from before this release are not recognised; everyone signs in again.
     </div>
 
     <details class="endpoint-detail">
@@ -1236,7 +1407,7 @@
         <span class="endpoint-summary-desc">Dependency tree for a package (direct + transitive)</span>
         </summary>
         <div class="endpoint-body">
-        <div class="description">Dependency tree for a package (direct + transitive)</div>
+        <div class="description">Dependency tree for a package (direct + transitive). <code>data.truncated</code> is true when the walk stopped at <code>max_depth</code> or its 50,000-node cap, so the list may be incomplete.</div>
         <div class="params">Params: <code>max_depth</code> (default 10, max 50), <code>offset</code>, <code>limit</code></div>
         <div class="try-form">
             <div class="form-row">
@@ -1260,7 +1431,7 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Reverse dependency tree (packages that depend on this one)</div>
-        <div class="params">Params: <code>max_depth</code> (default 10, max 50), <code>offset</code>, <code>limit</code></div>
+        <div class="params">Params: <code>max_depth</code> (default 10, max 50), <code>offset</code>, <code>limit</code>, <code>internal_only</code> (default true), <code>version_scope</code> (default latest). <code>dependants</code> is a list of PURLs; <code>dependant_details</code> adds <code>latest_status</code> and <code>latest_version</code> per dependant</div>
         <div class="try-form">
             <div class="form-row">
                 <label>PURL:</label><input type="text" id="api_depnts_purl" placeholder="e.g., pkg:maven/com.google.guava/guava@31.1-jre" style="width:350px;">
@@ -1269,6 +1440,8 @@
             <div class="form-row">
                 <label>Offset:</label><input type="number" id="api_depnts_offset" placeholder="0" min="0">
                 <label>Limit:</label><input type="number" id="api_depnts_limit" placeholder="100" min="1">
+                <label>Versions:</label><select id="api_depnts_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="api_depnts_internal" checked>Internal Only</label>
             </div>
             <button onclick="goToApiDependants()">Query</button>
         </div>
@@ -1300,7 +1473,7 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Vulnerabilities for a package, optionally including transitive dependency vulnerabilities</div>
-        <div class="params">Params: <code>include_dependencies</code> (boolean, default false)</div>
+        <div class="params">Params: <code>include_dependencies</code> (boolean, default false; adds <code>transitive_vulnerabilities</code>, one entry per dependency purl and vulnerability, <code>transitive_count</code>, and <code>transitive_truncated</code>, true when the walk stopped at its depth or 50,000-node cap). Annotation only: the response adds <code>latest_version</code>, <code>is_latest</code> and a per-vulnerability <code>latest_status</code> for the package's project</div>
         <div class="try-form">
             <div class="form-row">
                 <label>PURL:</label><input type="text" id="api_vuln_purl" placeholder="e.g., pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1" style="width:350px;">
@@ -1316,24 +1489,13 @@
     <details class="endpoint-detail">
         <summary class="endpoint-summary">
         <span class="method-post">POST</span>
-        <span class="path">/api/v1/enrich/vulnerabilities</span>
-        <span class="endpoint-summary-desc">Trigger on-demand vulnerability enrichment for all or specified packages. Dispatches as...</span>
-        </summary>
-        <div class="endpoint-body">
-        <div class="description">Trigger on-demand vulnerability enrichment for all or specified packages. Dispatches async enrichment tasks.</div>
-        <div class="body-desc">Body (optional): <code>{"purls": ["pkg:maven/..."]}</code> &mdash; omit to enrich all packages</div>
-        </div>
-    </details>
-
-    <details class="endpoint-detail">
-        <summary class="endpoint-summary">
-        <span class="method-post">POST</span>
         <span class="path">/api/v1/policy/annotate</span>
         <span class="endpoint-summary-desc">Create a policy annotation (certifyBad / certifyGood / hold) on a package</span>
         </summary>
         <div class="endpoint-body">
         <div class="description">Create a policy annotation (certifyBad / certifyGood / hold) on a package</div>
         <div class="body-desc">Body: <code>{"purl": "pkg:...", "type": "bad"|"good"|"hold", "justification": "...", "expires_at": "..."}</code></div>
+        <div class="body-desc"><code>expires_at</code> is optional: a future ISO 8601 date-time with a time zone (for example <code>2027-06-30T00:00:00Z</code>), stored as UTC. Anything else returns 400 <code>{"error": "expires_at must be a future ISO 8601 date-time with a time zone", "request_id": "…"}</code>. Once it passes, the annotation stops affecting <code>/api/v1/package/&lt;purl&gt;/policy</code>, violations and report badges; the policy check still lists it with <code>"expired": true</code>.</div>
         </div>
     </details>
 
@@ -1341,10 +1503,22 @@
         <summary class="endpoint-summary">
         <span class="method-delete">DELETE</span>
         <span class="path">/api/v1/policy/annotate/{annotation_id}</span>
-        <span class="endpoint-summary-desc">Revoke a policy annotation by its ID</span>
+        <span class="endpoint-summary-desc">Delete a policy annotation by its ID (creator or admin only)</span>
         </summary>
         <div class="endpoint-body">
-        <div class="description">Revoke a policy annotation by its ID</div>
+        <div class="description">Delete a policy annotation by its ID. Only its creator or an admin may delete it (others get 403). The annotation is kept as a tombstone with who deleted it and when, and stops affecting the policy gate.</div>
+        </div>
+    </details>
+
+    <details class="endpoint-detail">
+        <summary class="endpoint-summary">
+        <span class="method">GET</span>
+        <span class="path">/api/v1/vulnerability/{defect_id}/impact</span>
+        <span class="endpoint-summary-desc">CVE impact as JSON: direct dependants and affected applications</span>
+        </summary>
+        <div class="endpoint-body">
+        <div class="description">JSON form of <a href="#cve-impact"><code>/reports/cve-impact/{defect_id}</code></a>: <code>affected_versions</code>, <code>direct_dependants</code> (with <code>via</code>), <code>affected_applications</code> (with <code>path</code> and <code>depth</code>), <code>stats</code>, and the scope metadata. Needs the <code>read</code> scope for API tokens.</div>
+        <div class="params">Params: <code>max_depth</code> (default 25, max 100), <code>internal_only</code> (default true), <code>version_scope</code> (default latest)</div>
         </div>
     </details>
 
@@ -1356,14 +1530,15 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Frontier-level patch plan for a vulnerability. Shows which packages to patch and in what order.</div>
-        <div class="params">Params: <code>max_depth</code> (default 10), <code>internal_only</code></div>
+        <div class="params">Params: <code>max_depth</code> (default 10), <code>internal_only</code> (default true), <code>version_scope</code> (default latest)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>CVE ID:</label><input type="text" id="api_patch_id" placeholder="e.g., CVE-2021-44228">
             </div>
             <div class="form-row">
                 <label>Max Depth:</label><input type="number" id="api_patch_depth" placeholder="10" min="1" max="50">
-                <label class="checkbox-label"><input type="checkbox" id="api_patch_internal">Internal Only</label>
+                <label>Versions:</label><select id="api_patch_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="api_patch_internal" checked>Internal Only</label>
             </div>
             <button onclick="goToPatchPlan()">Query</button>
         </div>
@@ -1378,14 +1553,15 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Blast radius analysis for a compromised package. Shows all affected dependants by distance.</div>
-        <div class="params">Params: <code>max_depth</code> (default 10), <code>internal_only</code></div>
+        <div class="params">Params: <code>max_depth</code> (default 10), <code>internal_only</code> (default true), <code>version_scope</code> (default latest)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>PURL:</label><input type="text" id="api_blast_purl" placeholder="e.g., pkg:maven/org.apache.logging.log4j/log4j-core@2.14.1" style="width:350px;">
             </div>
             <div class="form-row">
                 <label>Max Depth:</label><input type="number" id="api_blast_depth" placeholder="10" min="1" max="50">
-                <label class="checkbox-label"><input type="checkbox" id="api_blast_internal">Internal Only</label>
+                <label>Versions:</label><select id="api_blast_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="api_blast_internal" checked>Internal Only</label>
             </div>
             <button onclick="goToBlastRadius()">Query</button>
         </div>
@@ -1528,7 +1704,9 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Auto-generate VEX not_affected stubs for packages with vulns but no VEX</div>
-        <div class="body-desc">Body: <code>{"purl": "pkg:...", "justification": "..."}</code></div>
+        <div class="body-desc">Body: <code>{"purl": "pkg:...", "justification": "..."}</code>
+            <br>Admins and VEX authors only (<code>403 {"error": "VEX author role required"}</code> otherwise); API tokens need the <code>vex</code> scope. Audited.
+        </div>
         </div>
     </details>
 
@@ -1551,14 +1729,20 @@
         <summary class="endpoint-summary">
         <span class="method">GET</span>
         <span class="path">/api/v1/source/packages</span>
-        <span class="endpoint-summary-desc">All packages sourced from a given repository URL</span>
+        <span class="endpoint-summary-desc">Package versions built from a repository; all versions, or only each project's latest release</span>
         </summary>
         <div class="endpoint-body">
-        <div class="description">All packages sourced from a given repository URL</div>
-        <div class="params">Params: <code>repo_url</code> (required)</div>
+        <div class="description">Package versions built from a given repository URL. <code>version_scope=all</code> (default) lists every version; <code>latest</code> lists only each project's latest release and <code>latest_minor</code> the latest of each <code>major.minor</code> line. "Latest" is per project (group and name) over all its versions, wherever they were built, so a project whose latest release came from another repository has no row under <code>latest</code>. <code>latest_only=true|false</code> is an alias for <code>latest</code>/<code>all</code>. Each package carries <code>is_latest</code> and <code>is_latest_minor</code> (null until the version flags are computed); the response echoes <code>version_scope</code>. An invalid scope returns 400.</div>
+        <div class="params">Params: <code>repo_url</code> (required), <code>version_scope</code> (all, latest, latest_minor), <code>latest_only</code></div>
         <div class="try-form">
             <div class="form-row">
                 <label>Repo URL:</label><input type="text" id="api_src_url" placeholder="e.g., https://github.com/google/guava" style="width:350px;">
+                <label>Versions:</label>
+                <select id="api_src_scope">
+                    <option value="all" selected>All versions</option>
+                    <option value="latest">Latest release per project</option>
+                    <option value="latest_minor">Latest per minor line</option>
+                </select>
             </div>
             <button onclick="goToSourcePackages()">Query</button>
         </div>
@@ -1572,11 +1756,13 @@
         <span class="endpoint-summary-desc">All vulnerabilities in packages sourced from a repository</span>
         </summary>
         <div class="endpoint-body">
-        <div class="description">All vulnerabilities in packages sourced from a repository</div>
-        <div class="params">Params: <code>repo_url</code> (required)</div>
+        <div class="description">All vulnerabilities in packages sourced from a repository. By default a package version is listed when the latest release of an internal application consumes it. Rows carry <code>consumer_status</code>, <code>consuming_apps</code> and <code>latest_status</code> (the project's own latest release).</div>
+        <div class="params">Params: <code>repo_url</code> (required), <code>internal_only</code> (default true), <code>version_scope</code> (default latest)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>Repo URL:</label><input type="text" id="api_srcvuln_url" placeholder="e.g., https://github.com/google/guava" style="width:350px;">
+                <label>Versions:</label><select id="api_srcvuln_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="api_srcvuln_internal" checked>Internal Only</label>
             </div>
             <button onclick="goToSourceVulns()">Query</button>
         </div>
@@ -1667,10 +1853,12 @@
         </summary>
         <div class="endpoint-body">
         <div class="description">Packages ranked by remediation leverage: the number of applications that would improve if each package were upgraded</div>
-        <div class="params">Params: <code>limit</code> (default 20, max 100)</div>
+        <div class="params">Params: <code>limit</code> (default 20, max 100), <code>internal_only</code> (default true), <code>version_scope</code> (default latest)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>Limit:</label><input type="number" id="api_rempri_limit" placeholder="20" min="1" max="100">
+                <label>Versions:</label><select id="api_rempri_scope" title="Which versions of each project to list"><option value="latest" selected>Latest release</option><option value="latest_minor">Latest per minor line</option><option value="all">All versions</option></select>
+                <label class="checkbox-label"><input type="checkbox" id="api_rempri_internal" checked>Internal Only</label>
             </div>
             <button onclick="goToRemediationPriorities()">Query</button>
         </div>
@@ -1684,8 +1872,8 @@
         <span class="endpoint-summary-desc">CI/CD gate: check if a package meets minimum trust score thresholds. Returns pass/fail...</span>
         </summary>
         <div class="endpoint-body">
-        <div class="description">CI/CD gate: check if a package meets minimum trust score thresholds. Returns pass/fail with score details.</div>
-        <div class="params">Params: <code>min_score</code> (default 5.0), <code>min_confidence</code> (default 0.25)</div>
+        <div class="description">CI/CD gate: check if a package meets minimum trust score thresholds. Returns pass/fail with score details. The effective score averages the dependencies, so one very weak dependency among healthy ones is diluted; <code>min_path_score</code> fails the gate when any dependency path falls below it, whatever the average. The response includes <code>min_path_score</code>. Internal packages are never sent to an external enrichment service, so nothing scores them: the response says <code>"internal": true</code> with a reason, any stored score is ignored, and the package fails unless <code>allow_internal=true</code>. If the internal-package rules cannot be read, the package fails whatever <code>allow_internal</code> says (<code>"internal": null</code>).</div>
+        <div class="params">Params: <code>min_score</code> (default 5.0), <code>min_confidence</code> (default 0.25), <code>min_path_score</code> (default 4.0; 0 turns it off), <code>allow_internal</code> (default false)</div>
         <div class="try-form">
             <div class="form-row">
                 <label>PURL:</label><input type="text" id="api_tcheck_purl" placeholder="e.g., pkg:maven/com.google.guava/guava@31.1-jre" style="width:350px;">
@@ -1693,6 +1881,8 @@
             <div class="form-row">
                 <label>Min Score:</label><input type="number" id="api_tcheck_score" placeholder="5.0" min="0" max="10" step="0.1">
                 <label>Min Confidence:</label><input type="number" id="api_tcheck_conf" placeholder="0.25" min="0" max="1" step="0.05">
+                <label>Min Path Score:</label><input type="number" id="api_tcheck_path" placeholder="4.0" min="0" max="10" step="0.1">
+                <label><input type="checkbox" id="api_tcheck_internal"> Allow internal packages</label>
             </div>
             <button onclick="goToTrustCheck()">Query</button>
         </div>
@@ -1742,13 +1932,14 @@
                 <option value="license-dashboard">license-dashboard</option>
                 <option value="license-conflicts">license-conflicts</option>
                 <option value="vulnerability-freshness">vulnerability-freshness</option>
+                <option value="dependency-freshness">dependency-freshness</option>
+                <option value="dependency-freshness-v2">dependency-freshness-v2</option>
                 <option value="policy-violations">policy-violations</option>
                 <option value="vex-coverage">vex-coverage</option>
                 <option value="source-repos">source-repos</option>
                 <option disabled>── Inbound Request Schemas ──</option>
                 <option value="sbom-upload">sbom-upload</option>
                 <option value="vex-upload">vex-upload</option>
-                <option value="enrichment-request">enrichment-request</option>
                 <option value="policy-annotation">policy-annotation</option>
                 <option value="contact-create">contact-create</option>
             </select>
@@ -1854,6 +2045,7 @@
 
         function goToCentrality() {
             const params = {
+                mode: document.getElementById('cent_mode').value || null,
                 sort_by: document.getElementById('cent_sortby').value || null,
                 sort_order: document.getElementById('cent_order').value || null,
                 limit: document.getElementById('cent_limit').value || null
@@ -1892,8 +2084,8 @@
                 page: document.getElementById('app_page').value || null,
                 page_size: document.getElementById('app_page_size').value || null,
                 all: document.getElementById('app_all').checked ? 'true' : null,
-                internal_only: document.getElementById('app_internal').checked ? 'true' : null,
-                latest_only: document.getElementById('app_latest').checked ? 'true' : null
+                internal_only: document.getElementById('app_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('app_scope').value
             };
             window.location.href = buildUrl('/reports/applications', params);
         }
@@ -1961,7 +2153,8 @@
             const longestOnly = document.getElementById('dep_longest').checked;
             const params = {
                 max_depth: document.getElementById('dep_depth').value || null,
-                internal_only: document.getElementById('dep_internal').checked ? 'true' : null,
+                internal_only: document.getElementById('dep_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('dep_scope').value,
                 longest_only: longestOnly ? null : 'false'  // Only set if false (true is default)
             };
             window.location.href = buildUrl('/reports/dependants/' + encodeURIComponent(project) + '/' + encodeURIComponent(version), params);
@@ -1972,7 +2165,8 @@
                 page: document.getElementById('vuln_page').value || null,
                 page_size: document.getElementById('vuln_page_size').value || null,
                 all: document.getElementById('vuln_all').checked ? 'true' : null,
-                internal_only: document.getElementById('vuln_internal').checked ? 'true' : null,
+                internal_only: document.getElementById('vuln_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('vuln_scope').value,
                 vex_filter: document.getElementById('vuln_vex_filter').value || null
             };
             window.location.href = buildUrl('/reports/vulnerabilities', params);
@@ -1983,7 +2177,8 @@
             if (!defectId) { alert('Please enter a CVE ID'); return; }
             const params = {
                 max_depth: document.getElementById('vulndep_depth').value || null,
-                internal_only: document.getElementById('vulndep_internal').checked ? 'true' : null
+                internal_only: document.getElementById('vulndep_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('vulndep_scope').value
             };
             window.location.href = buildUrl('/reports/vulnerability-dependants/' + encodeURIComponent(defectId), params);
         }
@@ -1993,7 +2188,8 @@
             if (!defectId) { alert('Please enter a CVE ID'); return; }
             const params = {
                 max_depth: document.getElementById('incident_depth').value || null,
-                internal_only: document.getElementById('incident_internal').checked ? 'true' : null
+                internal_only: document.getElementById('incident_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('incident_scope').value
             };
             window.location.href = buildUrl('/reports/incident-response/' + encodeURIComponent(defectId), params);
         }
@@ -2032,6 +2228,21 @@
                 internal_only: document.getElementById('vfresh_internal').checked ? 'true' : null
             };
             window.location.href = buildUrl('/reports/vulnerability-freshness', params);
+        }
+
+        function goToDependencyFreshness() {
+            const scope = document.getElementById('dfresh_scope').value;
+            const latest = scope !== 'all';
+            const params = {
+                scope: scope,
+                consumer_type: latest ? document.getElementById('dfresh_consumer_type').value : null,
+                library: latest ? (document.getElementById('dfresh_library').value || null) : null,
+                status: latest ? (document.getElementById('dfresh_status').value || null) : null,
+                gap: latest ? (document.getElementById('dfresh_gap').value || null) : null,
+                page_size: document.getElementById('dfresh_page_size').value || null,
+                internal_only: !latest && document.getElementById('dfresh_internal').checked ? 'true' : null
+            };
+            window.location.href = buildUrl('/reports/dependency-freshness', params);
         }
 
         function goToPolicyViolations() {
@@ -2089,7 +2300,8 @@
             if (!defectId) { alert('Please enter a CVE ID'); return; }
             const params = {
                 max_depth: document.getElementById('api_patch_depth').value || null,
-                internal_only: document.getElementById('api_patch_internal').checked ? 'true' : null
+                internal_only: document.getElementById('api_patch_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('api_patch_scope').value
             };
             window.location.href = buildUrl('/api/v1/patch-plan/' + encodeURIComponent(defectId), params);
         }
@@ -2099,7 +2311,8 @@
             if (!purl) { alert('Please enter a PURL'); return; }
             const params = {
                 max_depth: document.getElementById('api_blast_depth').value || null,
-                internal_only: document.getElementById('api_blast_internal').checked ? 'true' : null
+                internal_only: document.getElementById('api_blast_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('api_blast_scope').value
             };
             window.location.href = buildUrl('/api/v1/blast-radius/' + encodeURIComponent(purl), params);
         }
@@ -2119,13 +2332,20 @@
         function goToSourcePackages() {
             const url = document.getElementById('api_src_url').value;
             if (!url) { alert('Please enter a repository URL'); return; }
-            window.location.href = buildUrl('/api/v1/source/packages', { repo_url: url });
+            window.location.href = buildUrl('/api/v1/source/packages', {
+                repo_url: url,
+                version_scope: document.getElementById('api_src_scope').value || null
+            });
         }
 
         function goToSourceVulns() {
             const url = document.getElementById('api_srcvuln_url').value;
             if (!url) { alert('Please enter a repository URL'); return; }
-            window.location.href = buildUrl('/api/v1/source/vulnerabilities', { repo_url: url });
+            window.location.href = buildUrl('/api/v1/source/vulnerabilities', {
+                repo_url: url,
+                internal_only: document.getElementById('api_srcvuln_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('api_srcvuln_scope').value
+            });
         }
 
         function goToTrustScore() {
@@ -2148,7 +2368,11 @@
         }
 
         function goToRemediationPriorities() {
-            const params = { limit: document.getElementById('api_rempri_limit').value || null };
+            const params = {
+                limit: document.getElementById('api_rempri_limit').value || null,
+                internal_only: document.getElementById('api_rempri_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('api_rempri_scope').value
+            };
             window.location.href = buildUrl('/api/v1/analysis/remediation-priorities', params);
         }
 
@@ -2157,7 +2381,9 @@
             if (!purl) { alert('Please enter a PURL'); return; }
             const params = {
                 min_score: document.getElementById('api_tcheck_score').value || null,
-                min_confidence: document.getElementById('api_tcheck_conf').value || null
+                min_confidence: document.getElementById('api_tcheck_conf').value || null,
+                min_path_score: document.getElementById('api_tcheck_path').value || null,
+                allow_internal: document.getElementById('api_tcheck_internal').checked ? 'true' : null
             };
             window.location.href = buildUrl('/api/v1/package/' + encodeURIComponent(purl) + '/trust-check', params);
         }
@@ -2238,7 +2464,9 @@
             const params = {
                 max_depth: document.getElementById('api_depnts_depth').value || null,
                 offset: document.getElementById('api_depnts_offset').value || null,
-                limit: document.getElementById('api_depnts_limit').value || null
+                limit: document.getElementById('api_depnts_limit').value || null,
+                internal_only: document.getElementById('api_depnts_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('api_depnts_scope').value
             };
             window.location.href = buildUrl('/api/v1/package/' + encodeURIComponent(purl) + '/dependants', params);
         }
@@ -2272,7 +2500,8 @@
             const params = {
                 repo_url: url,
                 max_depth: document.getElementById('srcimpact_depth').value || null,
-                internal_only: document.getElementById('srcimpact_internal').checked ? 'true' : null
+                internal_only: document.getElementById('srcimpact_internal').checked ? 'true' : 'false',
+                version_scope: document.getElementById('srcimpact_scope').value
             };
             window.location.href = buildUrl('/reports/source-impact', params);
         }

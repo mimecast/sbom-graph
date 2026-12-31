@@ -24,6 +24,7 @@ import re
 import ssl
 import threading
 from typing import Any
+from urllib.parse import quote
 
 from celery import Celery
 
@@ -40,23 +41,43 @@ _DEFAULT_RESULT_DB = "2"
 # the URL just like the worker.
 _REDIS_HOST = os.environ.get("FALKORDB_HOST", "localhost") or "localhost"
 _REDIS_PORT = os.environ.get("FALKORDB_PORT", "6379") or "6379"
+# Each component has its own Redis ACL user (docs/design/e4-s2-falkordb-acl-users.md).
+# An empty username means Redis's ``default`` user, which keeps local
+# development against an auth-less or requirepass-only FalkorDB working.
+_REDIS_USERNAME = os.environ.get("FALKORDB_USERNAME", "") or ""
 _REDIS_PASSWORD = os.environ.get("FALKORDB_PASSWORD", "") or ""
-_BROKER_DB = os.environ.get("CELERY_BROKER_DB", _DEFAULT_BROKER_DB) or _DEFAULT_BROKER_DB
-_RESULT_DB = os.environ.get("CELERY_RESULT_DB", _DEFAULT_RESULT_DB) or _DEFAULT_RESULT_DB
+_BROKER_DB = (
+    os.environ.get("CELERY_BROKER_DB", _DEFAULT_BROKER_DB) or _DEFAULT_BROKER_DB
+)
+_RESULT_DB = (
+    os.environ.get("CELERY_RESULT_DB", _DEFAULT_RESULT_DB) or _DEFAULT_RESULT_DB
+)
 
 # Honour either the listener-side ``FALKORDB_SSL`` (already set in the
 # chart) or the worker-side ``CELERY_REDIS_SSL`` for symmetry.
 _REDIS_SSL = (
-    os.environ.get("FALKORDB_SSL", os.environ.get("CELERY_REDIS_SSL", "false"))
-    .lower()
+    os.environ.get("FALKORDB_SSL", os.environ.get("CELERY_REDIS_SSL", "false")).lower()
     == "true"
 )
+
+
+def _url_auth(username: str, password: str) -> str:
+    """Return the ``user:password@`` part of a Redis URL, percent-encoded.
+
+    Both parts are percent-encoded so a password from an operator-supplied
+    Secret that contains ``@``, ``/`` or ``:`` cannot change where the URL
+    points. With no password the URL carries no credentials at all; with a
+    password but no username, redis-py authenticates as ``default``.
+    """
+    if not password:
+        return ""
+    return f"{quote(username, safe='')}:{quote(password, safe='')}@"
 
 
 def _build_url(db: str) -> str:
     """Build a single ``rediss?://...`` URL for either broker or backend."""
     scheme = "rediss" if _REDIS_SSL else "redis"
-    auth = f":{_REDIS_PASSWORD}@" if _REDIS_PASSWORD else ""
+    auth = _url_auth(_REDIS_USERNAME, _REDIS_PASSWORD)
     return f"{scheme}://{auth}{_REDIS_HOST}:{_REDIS_PORT}/{db}"
 
 
@@ -87,7 +108,9 @@ def _build_ssl_opts() -> dict[str, object]:
 # Defence-in-depth: redact Redis URL credentials in any log output.
 # Mirrors the worker's/API's ``_RedactSecretsFilter`` (CWE-209/CWE-532).
 # ---------------------------------------------------------------------------
-_REDIS_URL_RE = re.compile(r"(rediss?://):.+@(?=[\w.-]+:\d)")
+# Matches ``redis://:pw@host:port`` and ``redis://user:pw@host:port``; the
+# username (group 2) is kept so logs still say which ACL user connected.
+_REDIS_URL_RE = re.compile(r"(rediss?://)([^:@/\s]*):.+@(?=[\w.-]+:\d)")
 
 
 class _RedactSecretsFilter(logging.Filter):
@@ -98,7 +121,7 @@ class _RedactSecretsFilter(logging.Filter):
             if isinstance(record.args, dict):
                 record.args = {
                     k: (
-                        _REDIS_URL_RE.sub(r"\1:*****@", str(v))
+                        _REDIS_URL_RE.sub(r"\1\2:*****@", str(v))
                         if isinstance(v, str)
                         else v
                     )
@@ -106,13 +129,13 @@ class _RedactSecretsFilter(logging.Filter):
                 }
             elif isinstance(record.args, tuple):
                 record.args = tuple(
-                    _REDIS_URL_RE.sub(r"\1:*****@", str(a))
+                    _REDIS_URL_RE.sub(r"\1\2:*****@", str(a))
                     if isinstance(a, str)
                     else a
                     for a in record.args
                 )
         if isinstance(record.msg, str):
-            record.msg = _REDIS_URL_RE.sub(r"\1:*****@", record.msg)
+            record.msg = _REDIS_URL_RE.sub(r"\1\2:*****@", record.msg)
         return True
 
 
@@ -181,7 +204,7 @@ def get_celery_client() -> Celery:
             the same as a broker-unreachable state -- without leaking the
             underlying exception (CWE-209).
     """
-    global _celery_app  # noqa: PLW0603  -- cached singleton
+    global _celery_app
 
     if _celery_app is None:
         with _lock:
@@ -200,6 +223,6 @@ def get_celery_client() -> Celery:
 
 def clear_celery_client() -> None:
     """Reset the cached client. Intended for unit-test cleanup only."""
-    global _celery_app  # noqa: PLW0603
+    global _celery_app
     with _lock:
         _celery_app = None

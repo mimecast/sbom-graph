@@ -440,3 +440,11 @@ tr.vex-highlight-under-investigation:hover {
     background-color: #e0e0e0;
     color: #333;
 }
+
+/* Version-scope filtering (docs/design/version-scope-filtering.md) */
+.badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.badge-vulnerable-latest { background: #ffebee; color: #c62828; }
+.badge-patched-latest { background: #e3f2fd; color: #1565c0; }
+.badge-unknown { background: #eeeeee; color: #555555; }
+.scope-warning { margin: 8px 0; padding: 8px 12px; background: #fff8e1; border-left: 4px solid #f9a825; font-size: 13px; }
+.scope-note { color: #555555; font-size: 13px; margin: 4px 0 8px; }

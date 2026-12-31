@@ -1,7 +1,6 @@
 """Trust score reports: all trust scores, trust score gaps."""
 
 from flask import Response, abort, render_template, request
-from markupsafe import Markup
 
 from sbom_graph_api.exports.streaming import stream_json_response, stream_workbook_response
 from sbom_graph_api.routes.auth import auth_required
@@ -12,6 +11,12 @@ from sbom_graph_api.routes.reports._common import (
     parse_pagination,
     render_paged_report,
     ts,
+)
+from sbom_graph_api.routes.reports._common import (
+    confidence_badge as _confidence_badge,
+)
+from sbom_graph_api.routes.reports._common import (
+    trust_score_cell as _trust_score_cell,
 )
 from sbom_graph_api.services.falkordb_service import get_falkordb_service
 from sbom_graph_api.utils.validation import (
@@ -24,23 +29,7 @@ from sbom_graph_api.utils.validation import (
     validate_search_term,
     validate_sort_param,
 )
-
-
-def _trust_score_cell(score: float | None) -> Markup | str:
-    """Return HTML for a colour-coded trust score cell."""
-    if score is None:
-        return ""
-    try:
-        s = float(score)
-    except (TypeError, ValueError):
-        return ""
-    if s < 4:
-        css = "trust-score-low"
-    elif s < 7:
-        css = "trust-score-medium"
-    else:
-        css = "trust-score-high"
-    return Markup(f'<span class="trust-score {css}">{s:.1f}</span>')
+from sbom_graph_api.utils.version_scope import ScopeArgs, parse_scope_args
 
 
 def _heatmap_cell(score: float | None) -> dict[str, str]:
@@ -59,16 +48,6 @@ def _heatmap_cell(score: float | None) -> dict[str, str]:
         css = "heat-high"
     return {"value": f"{s:.1f}", "css": css}
 
-
-def _confidence_badge(confidence: float | None) -> Markup | str:
-    """Return HTML for a confidence percentage badge."""
-    if confidence is None:
-        return ""
-    try:
-        pct = float(confidence) * 100
-    except (TypeError, ValueError):
-        return ""
-    return Markup(f'<span class="confidence-badge">{pct:.0f}%</span>')
 
 # Map source IDs to human-readable missing factor labels
 _SOURCE_LABELS: dict[str, str] = {
@@ -259,26 +238,42 @@ def trust_score_gaps_report() -> Response:
 
     if output_format == "excel":
         excel_headers = [
-            "PURL", "Package", "Version", "Confidence",
-            "Missing Factors", "Recommendation", "Direct Score", "Dependents Count",
+            "PURL",
+            "Package",
+            "Version",
+            "Confidence",
+            "Missing Factors",
+            "Recommendation",
+            "Direct Score",
+            "Dependents Count",
         ]
 
         def _gap_rows():
             for r in rows:
                 missing = _missing_factors(r.get("sources_used"))
                 yield [
-                    r["purl"], r.get("project_name", ""), r.get("version", ""),
-                    r["confidence"], "; ".join(missing), _recommendation(missing),
-                    r["direct_score"], r["dependents_count"],
+                    r["purl"],
+                    r.get("project_name", ""),
+                    r.get("version", ""),
+                    r["confidence"],
+                    "; ".join(missing),
+                    _recommendation(missing),
+                    r["direct_score"],
+                    r["dependents_count"],
                 ]
 
-        return stream_workbook_response(excel_headers, _gap_rows(), "trust_score_gaps.xlsx", "Trust Score Gaps")
+        return stream_workbook_response(
+            excel_headers, _gap_rows(), "trust_score_gaps.xlsx", "Trust Score Gaps"
+        )
 
     if output_format == "json":
         meta = {"report_type": "trust-score-gaps", "generated_at": ts(), "limit": limit}
         return stream_json_response(
-            meta, iter(rows), "trust_score_gaps.json",
-            data_key="gaps", stats={"count": len(rows)},
+            meta,
+            iter(rows),
+            "trust_score_gaps.json",
+            data_key="gaps",
+            stats={"count": len(rows)},
         )
 
     headers = [
@@ -327,12 +322,17 @@ def application_risk_dashboard() -> Response:
         format: 'json' to return raw data (default: html)
         internal_only: 'true' to restrict to internal applications
         limit: Maximum applications (default: 100, max: 500)
+        version_scope: 'latest' (default), 'latest_minor' or 'all'; applied
+            to the application version before the limit (design §9, R2)
 
     Returns:
         HTML dashboard or JSON with application risk data.
     """
     output_format = validate_format(request.args.get("format"))
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args, default_internal_only=False)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
     limit = validate_int_param(
         request.args.get("limit"),
         default=100,
@@ -344,24 +344,36 @@ def application_risk_dashboard() -> Response:
     rows = service.get_application_risk_dashboard(
         internal_only=internal_only,
         limit=limit,
+        version_scope=scope.version_scope,
     )
+    flags_complete = bool(service.version_flags_complete())
 
     if output_format == "json":
         meta = {
             "report_type": "application-risk-dashboard",
             "generated_at": ts(),
-            "internal_only": internal_only,
             "limit": limit,
+            **scope.meta(flags_complete),
         }
         return stream_json_response(
-            meta, iter(rows), "application_risk_dashboard.json",
-            data_key="applications", stats={"count": len(rows)},
+            meta,
+            iter(rows),
+            "application_risk_dashboard.json",
+            data_key="applications",
+            stats={"count": len(rows)},
         )
 
-    title = get_internal_title("Application Risk Dashboard", internal_only)
+    title = (
+        f"{get_internal_title('Application Risk Dashboard', internal_only)} ({scope.label.lower()})"
+    )
     base_url = "/reports/application-risk-dashboard"
     json_url_full = (
-        build_url_with_params(base_url, format="json", internal_only=internal_only)
+        build_url_with_params(
+            base_url,
+            format="json",
+            internal_only=internal_only,
+            version_scope=scope.version_scope,
+        )
         + f"&limit={limit}"
     )
 
@@ -379,7 +391,11 @@ def application_risk_dashboard() -> Response:
             if s < 4:
                 score_css, score_badge, score_color = "score-low", "trust-score-low", "#d32f2f"
             elif s < 7:
-                score_css, score_badge, score_color = "score-medium", "trust-score-medium", "#f57c00"
+                score_css, score_badge, score_color = (
+                    "score-medium",
+                    "trust-score-medium",
+                    "#f57c00",
+                )
             else:
                 score_css, score_badge, score_color = "score-high", "trust-score-high", "#388e3c"
             score_pct = min(100, (s / 10) * 100)
@@ -407,6 +423,8 @@ def application_risk_dashboard() -> Response:
         "application_risk_dashboard.html",
         title=title,
         internal_only=internal_only,
+        version_scope=scope.version_scope,
+        version_flags_complete=flags_complete,
         applications=applications,
         stats=stats,
         json_url=json_url_full,
@@ -480,8 +498,11 @@ def risk_outliers() -> Response:
             "limit": limit,
         }
         return stream_json_response(
-            meta, iter(rows), "risk_outliers.json",
-            data_key="outliers", stats={"count": len(rows)},
+            meta,
+            iter(rows),
+            "risk_outliers.json",
+            data_key="outliers",
+            stats={"count": len(rows)},
         )
 
     data = []
@@ -665,8 +686,11 @@ def trust_score_heatmap() -> Response:
             "limit": limit,
         }
         return stream_json_response(
-            meta, iter(rows), "trust_score_heatmap.json",
-            data_key="packages", stats={"count": len(rows)},
+            meta,
+            iter(rows),
+            "trust_score_heatmap.json",
+            data_key="packages",
+            stats={"count": len(rows)},
         )
 
     title = get_internal_title("Trust Score Heatmap", internal_only)

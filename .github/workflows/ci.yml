@@ -1,0 +1,243 @@
+# Continuous integration: tests, lint, SAST, SCA, secret and workflow scanning.
+#
+# Every gate here can be run locally with the same scripts (see AGENTS.md,
+# "Quality gates"). The rules for triaging results are AGENTS.md rules 13
+# and 14: fix every real finding whoever wrote the code; suppress a proven
+# false positive on its line with the tool's own marker and a reason; never
+# change a test just to make it pass.
+#
+# Supply chain: every action is pinned to a full commit SHA (the tag is in
+# the trailing comment, and Dependabot keeps both current). Scanner binaries
+# are downloaded by scripts/ci/fetch-tool.sh and rejected unless their
+# SHA-256 matches the pin below. No job gets more than read access to the
+# repository; the scanning jobs add only security-events: write, to upload
+# results to code scanning.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Mondays 05:17 UTC: rescan unchanged dependencies for newly published
+    # vulnerabilities.
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+  # release.yml re-runs every gate on the tagged commit before it builds.
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  # The "ci-" prefix keeps this group distinct from the calling workflow's
+  # when release.yml runs these jobs through workflow_call.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.9.18"
+  # Opengrep publishes cosign signatures but no checksums file; this is the
+  # digest of the reviewed opengrep_linux_x86 download for this release.
+  OPENGREP_VERSION: v2.2.0
+  OPENGREP_SHA256: c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74
+  # opengrep-rules: LGPL-2.1 with the Commons Clause (free to use in CI; not
+  # to be sold as a product). Pinned to a commit, updated deliberately.
+  OPENGREP_RULES_COMMIT: f1d2b562b414783763fd02a6ed2736eaed622efa
+  OSV_SCANNER_VERSION: v2.8.1
+  OSV_SCANNER_SHA256: 57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  ZIZMOR_VERSION: "1.34.0"
+  HELM_VERSION: v4.3.3
+
+jobs:
+  test:
+    name: test (${{ matrix.project }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        project:
+          - sbom-graph-model
+          - sbom-graph-api
+          - sbom-graph-enrichment
+          - sbom-graph-cli
+          - sonatype-lifecycle-release-listener
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      - name: Lint, format, Bandit and tests
+        run: scripts/ci/check-project.sh "${PROJECT}"
+        env:
+          PROJECT: ${{ matrix.project }}
+      # SCA runs even when a gate above failed: it scans the committed
+      # uv.lock, which check-project.sh has already confirmed is current.
+      - name: Fetch OSV-Scanner
+        if: ${{ !cancelled() }}
+        run: >-
+          scripts/ci/fetch-tool.sh
+          "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          "${OSV_SCANNER_SHA256}" "${RUNNER_TEMP}/bin/osv-scanner"
+          && chmod +x "${RUNNER_TEMP}/bin/osv-scanner"
+      # uv.lock is the complete resolved set (runtime and dev dependencies,
+      # and sbom-graph-model's for the projects that use it), the same set
+      # the images install; --no-resolve, so nothing else is resolved. Exits non-zero
+      # on any known vulnerability and on any failure to query osv.dev, so an
+      # outage cannot pass silently. Record a reviewed exception in
+      # osv-scanner.toml ([[IgnoredVulns]] with reason and ignoreUntil).
+      - name: SCA (OSV-Scanner)
+        if: ${{ !cancelled() }}
+        run: >-
+          "${RUNNER_TEMP}/bin/osv-scanner" scan source --no-resolve
+          --lockfile "uv.lock:${PROJECT}/uv.lock"
+        env:
+          PROJECT: ${{ matrix.project }}
+
+  opengrep:
+    name: SAST (Opengrep)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write # upload SARIF results to code scanning
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch Opengrep
+        run: >-
+          scripts/ci/fetch-tool.sh
+          "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_linux_x86"
+          "${OPENGREP_SHA256}" "${RUNNER_TEMP}/bin/opengrep"
+          && chmod +x "${RUNNER_TEMP}/bin/opengrep"
+      - name: Fetch opengrep-rules at the pinned commit
+        run: |
+          rules="${RUNNER_TEMP}/opengrep-rules"
+          git init --quiet "${rules}"
+          git -C "${rules}" fetch --quiet --depth 1 \
+            https://github.com/opengrep/opengrep-rules.git "${OPENGREP_RULES_COMMIT}"
+          git -C "${rules}" checkout --quiet FETCH_HEAD
+      - name: Opengrep
+        run: >-
+          scripts/ci/sast-opengrep.sh "${RUNNER_TEMP}/bin/opengrep"
+          "${RUNNER_TEMP}/opengrep-rules" "${RUNNER_TEMP}/sarif/opengrep.sarif"
+      # Uploading needs a token that can write security events, which pull
+      # requests from forks do not get; the gate above still runs for them.
+      - name: Upload results (core rules)
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/sarif/opengrep-core.sarif
+          category: opengrep-core
+      - name: Upload results (library rules)
+        if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: ${{ runner.temp }}/sarif/opengrep-libraries.sarif
+          category: opengrep-libraries
+
+  # CodeQL adds cross-file taint tracking that pattern rules cannot do. It is
+  # free for public repositories but is not open source; delete this job if
+  # that matters more than the coverage.
+  codeql:
+    name: SAST (CodeQL, ${{ matrix.language }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write # upload results to code scanning
+      actions: read # CodeQL reads workflow run metadata for the actions language
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, actions]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: /language:${{ matrix.language }}
+
+  secrets:
+    name: Secrets (gitleaks)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # scan the whole history, not just the tip
+      - name: Fetch gitleaks
+        run: |
+          scripts/ci/fetch-tool.sh \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+            "${GITLEAKS_SHA256}" "${RUNNER_TEMP}/gitleaks.tar.gz"
+          tar -xzf "${RUNNER_TEMP}/gitleaks.tar.gz" -C "${RUNNER_TEMP}" gitleaks
+      # --redact keeps any secret it finds out of the job log.
+      - name: gitleaks
+        run: '"${RUNNER_TEMP}/gitleaks" git --redact --no-banner --exit-code 1 .'
+
+  workflows:
+    name: Workflow security (zizmor)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: false
+      # The token lets zizmor's online audits check that each pinned SHA
+      # belongs to the action's repository and has no known advisory.
+      - name: zizmor
+        run: uv tool run "zizmor@${ZIZMOR_VERSION}" --persona=regular .github/
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  helm:
+    name: Helm chart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: Lint and render
+        run: |
+          chart=helm/charts/sbom-graph
+          helm lint "${chart}"
+          helm template sbom-graph "${chart}" >/dev/null
+          # Production values use cert-manager, which the chart refuses to
+          # render unless the API is declared present.
+          helm template sbom-graph "${chart}" -f "${chart}/values-production.yaml" \
+            --api-versions cert-manager.io/v1 >/dev/null
+          # Internet egress must exclude private, link-local (cloud metadata)
+          # and reserved ranges (threat model C9).
+          python3 scripts/ci/check-egress-policy.py "${chart}"
+          python3 scripts/ci/check-shared-env.py "${chart}"

@@ -293,3 +293,14 @@ class TestSingletonFunctions:
         service2 = get_token_storage()
         assert service1 is service2
         reset_token_storage()
+
+
+class TestListTokensPrivacy:
+    """Listing one user's tokens must not log anyone else's username (P2)."""
+
+    def test_list_does_not_log_other_usernames(self, token_service, caplog) -> None:
+        token_service.store_token("alice", "tok-a", "a")
+        token_service.store_token("bob", "tok-b", "b")
+        with caplog.at_level("DEBUG", logger="sbom_graph_api.services.token_storage"):
+            token_service.list_tokens("alice")
+        assert "bob" not in caplog.text

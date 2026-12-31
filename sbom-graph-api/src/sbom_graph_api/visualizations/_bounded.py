@@ -1,4 +1,5 @@
 """Shared bounding utilities for graph visualizations (Phase 1, Module 1)."""
+
 from __future__ import annotations
 
 import logging

@@ -29,6 +29,12 @@ user = None
 group = None
 tmp_upload_dir = None
 
+# Read-only root filesystem in the pod (an emptyDir is mounted at /tmp): keep
+# the control socket (new in gunicorn 27, default $HOME/.gunicorn) and the
+# worker heartbeat files there, as the API's config does.
+worker_tmp_dir = "/tmp"  # nosec B108 -- per-pod emptyDir, not a shared /tmp
+control_socket = "/tmp/gunicorn.ctl"  # nosec B108 -- per-pod emptyDir, not a shared /tmp
+
 # SSL (configure these if needed)
 # keyfile = None
 # certfile = None

@@ -5,6 +5,7 @@ node creation, edge creation, labeling, querying, centrality, and indexing.
 All database calls are mocked via the mock_graph fixture.
 """
 
+from typing import ClassVar
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -12,15 +13,17 @@ import pytest
 from sbom_graph_model.model import (
     Defect,
     Project,
+    ProjectType,
     Version,
     VersionDefect,
 )
 from sbom_graph_model.persistence import (
+    _SAFE_IDENTIFIER_RE,
     ALLOWED_PROJECT_TYPES,
     INTERNAL_PREFIX_FIELDS,
     Persistence,
-    _SAFE_IDENTIFIER_RE,
 )
+from sbom_graph_model.result_cap import PAGE_ROWS
 
 
 def _make_raw_result(
@@ -116,8 +119,40 @@ class TestGetPurlPrefix:
         assert Persistence._get_purl_prefix(purl) == "pkg:maven/com.example/test@"
 
     def test_purl_no_version_marker(self):
+        # Requirement changed 2026-12-30: the old answer,
+        # "pkg:maven/com.example/no-version@", never matched the versionless
+        # node itself (its package_url has no "@"), so no edge or defect was
+        # attached to it. The prefix of a versionless purl is the purl.
         purl = "pkg:maven/com.example/no-version"
-        assert Persistence._get_purl_prefix(purl) == "pkg:maven/com.example/no-version@"
+        assert Persistence._get_purl_prefix(purl) == "pkg:maven/com.example/no-version"
+
+    def test_unencoded_npm_scope_keeps_the_package(self):
+        """``pkg:npm/@babel/core@7.0.0`` used to give ``pkg:npm/@``.
+
+        That prefix matches every scoped npm package, so a group-less
+        ``core@7.0.0`` could be linked to ``@angular/core`` (2026-12-30).
+        """
+        assert (
+            Persistence._get_purl_prefix("pkg:npm/@babel/core@7.0.0")
+            == "pkg:npm/@babel/core@"
+        )
+
+    def test_encoded_npm_scope(self):
+        assert (
+            Persistence._get_purl_prefix("pkg:npm/%40babel/core@7.0.0")
+            == "pkg:npm/%40babel/core@"
+        )
+
+    def test_at_sign_in_a_qualifier_or_subpath(self):
+        purl = "pkg:maven/g/a@1.0?repository_url=https://u@host/r#sub@x"
+        assert Persistence._get_purl_prefix(purl) == "pkg:maven/g/a@"
+
+    def test_versionless_purl_with_qualifiers(self):
+        assert Persistence._get_purl_prefix("pkg:maven/g/a?type=jar") == "pkg:maven/g/a"
+
+    def test_go_module_path(self):
+        purl = "pkg:golang/github.com/foo/bar@v1.2.3"
+        assert Persistence._get_purl_prefix(purl) == "pkg:golang/github.com/foo/bar@"
 
 
 class TestAppendToMainFields:
@@ -134,7 +169,7 @@ class TestAppendToMainFields:
         assert "name" not in params
 
     def test_appends_comma_when_existing_fields(self):
-        main_fields, params = Persistence._append_to_main_fields(
+        main_fields, _params = Persistence._append_to_main_fields(
             "version", "1.0", {}, "name: $name"
         )
         assert main_fields.startswith("name: $name,")
@@ -158,7 +193,7 @@ class TestAppendToAdditionalFields:
 
     def test_appends_comma_for_subsequent_fields(self):
         existing = "SET\n\tn.severity = $severity"
-        additional, params = Persistence._append_to_additional_fields(
+        additional, _params = Persistence._append_to_additional_fields(
             "cvss", 7.5, {"severity": "high"}, existing
         )
         assert "n.cvss = $cvss" in additional
@@ -185,7 +220,7 @@ class TestCreateExtendedQuery:
 
     def test_empty_when_all_none_values(self):
         pairs = [("a", None), ("b", None)]
-        query, params = Persistence._create_extended_query(pairs, {})
+        query, _params = Persistence._create_extended_query(pairs, {})
         assert query == ""
 
     def test_skips_none_values_in_mixed_list(self):
@@ -221,12 +256,16 @@ class TestPersistenceInit:
                 ssl=True,
                 ssl_ca_certs="/path/to/ca.crt",
             )
+            # Requirement change 2026-12-30 (CWE-297): TLS to a DNS host now
+            # verifies the host name. The falkordb client defaults the flag to
+            # False, so Persistence passes ssl_check_hostname=True explicitly.
             mock_fdb.assert_called_once_with(
                 host="db.example.com",
                 port=6380,
                 password="secret",
                 ssl=True,
                 ssl_ca_certs="/path/to/ca.crt",
+                ssl_check_hostname=True,
             )
             mock_fdb_instance.select_graph.assert_called_once_with("prod")
 
@@ -572,9 +611,13 @@ class TestCreateDependency:
         mock_persistence.create_dependency(parent=sample_version, child=child)
         mock_graph.query.assert_not_called()
 
-    def test_parent_no_group_uses_purl_prefix(
+    def test_parent_no_group_matches_exact_purl(
         self, mock_persistence, mock_graph, sample_library_version
     ):
+        # Requirement moved (decision F1, 2026-12-31): an end is matched on its
+        # whole identity, a missing group or purl only by a node without one.
+        # Was: a parent without a group was found by a purl prefix
+        # ("parent_purl_prefix", STARTS WITH).
         parent = Version()
         parent.version = "1.0"
         p = Project()
@@ -586,11 +629,18 @@ class TestCreateDependency:
         mock_persistence.create_dependency(parent=parent, child=sample_library_version)
         mock_graph.query.assert_called_once()
         call_kwargs = mock_graph.query.call_args
-        assert "parent_purl_prefix" in call_kwargs.kwargs["params"]
+        params = call_kwargs.kwargs["params"]
+        assert params["parent_package_url"] == "pkg:npm/no-group-lib@1.0"
+        assert "pv.project_group IS NULL" in call_kwargs.kwargs["q"]
+        assert "STARTS WITH" not in call_kwargs.kwargs["q"]
 
-    def test_child_no_group_uses_purl_prefix(
+    def test_child_no_group_matches_exact_purl(
         self, mock_persistence, mock_graph, sample_version
     ):
+        # Requirement moved (decision F1, 2026-12-31): an end is matched on its
+        # whole identity, a missing group or purl only by a node without one.
+        # Was: a child without a group was found by a purl prefix
+        # ("child_purl_prefix", STARTS WITH).
         child = Version()
         child.version = "2.0"
         p = Project()
@@ -602,11 +652,18 @@ class TestCreateDependency:
         mock_persistence.create_dependency(parent=sample_version, child=child)
         mock_graph.query.assert_called_once()
         call_kwargs = mock_graph.query.call_args
-        assert "child_purl_prefix" in call_kwargs.kwargs["params"]
+        params = call_kwargs.kwargs["params"]
+        assert params["child_package_url"] == "pkg:npm/child-lib@2.0"
+        assert "cv.project_group IS NULL" in call_kwargs.kwargs["q"]
+        assert "STARTS WITH" not in call_kwargs.kwargs["q"]
 
-    def test_parent_no_group_no_purl_returns_early(
+    def test_parent_no_group_no_purl_is_linked_exactly(
         self, mock_persistence, mock_graph, sample_library_version
     ):
+        # Requirement moved (decision F1, 2026-12-31): an end is matched on its
+        # whole identity, a missing group or purl only by a node without one.
+        # Was: refused as ambiguous (no query). The exact match makes it not
+        # ambiguous, so it is linked to the node with neither.
         parent = Version()
         parent.version = "1.0"
         p = Project()
@@ -616,11 +673,16 @@ class TestCreateDependency:
         parent.project = p
 
         mock_persistence.create_dependency(parent=parent, child=sample_library_version)
-        mock_graph.query.assert_not_called()
+        mock_graph.query.assert_called_once()
+        q = mock_graph.query.call_args.kwargs["q"]
+        assert "WHERE pv.project_group IS NULL AND pv.package_url IS NULL" in q
 
-    def test_child_no_group_no_purl_returns_early(
+    def test_child_no_group_no_purl_is_linked_exactly(
         self, mock_persistence, mock_graph, sample_version
     ):
+        # Requirement moved (decision F1, 2026-12-31): an end is matched on its
+        # whole identity, a missing group or purl only by a node without one.
+        # Was: refused as ambiguous (no query).
         child = Version()
         child.version = "1.0"
         p = Project()
@@ -630,7 +692,9 @@ class TestCreateDependency:
         child.project = p
 
         mock_persistence.create_dependency(parent=sample_version, child=child)
-        mock_graph.query.assert_not_called()
+        mock_graph.query.assert_called_once()
+        q = mock_graph.query.call_args.kwargs["q"]
+        assert "WHERE cv.project_group IS NULL AND cv.package_url IS NULL" in q
 
 
 # ---------------------------------------------------------------------------
@@ -678,7 +742,10 @@ class TestCreateVersionDefect:
         mock_persistence.create_version_defect(vd)
         mock_graph.query.assert_not_called()
 
-    def test_no_group_uses_purl(self, mock_persistence, mock_graph):
+    def test_no_group_matches_exact_purl(self, mock_persistence, mock_graph):
+        # Requirement moved (decision F1, 2026-12-31): an end is matched on its
+        # whole identity, a missing group or purl only by a node without one.
+        # Was: found by a purl prefix ("purl_prefix", STARTS WITH).
         vd = VersionDefect()
         v = Version()
         v.version = "1.0"
@@ -695,9 +762,14 @@ class TestCreateVersionDefect:
         mock_persistence.create_version_defect(vd)
         mock_graph.query.assert_called_once()
         call_kwargs = mock_graph.query.call_args
-        assert "purl_prefix" in call_kwargs.kwargs["params"]
+        assert call_kwargs.kwargs["params"]["package_url"] == "pkg:npm/test@1.0"
+        assert "WHERE pv.project_group IS NULL" in call_kwargs.kwargs["q"]
+        assert "STARTS WITH" not in call_kwargs.kwargs["q"]
 
-    def test_no_group_no_purl_returns_early(self, mock_persistence, mock_graph):
+    def test_no_group_no_purl_is_linked_exactly(self, mock_persistence, mock_graph):
+        # Requirement moved (decision F1, 2026-12-31): an end is matched on its
+        # whole identity, a missing group or purl only by a node without one.
+        # Was: refused as ambiguous (no query).
         vd = VersionDefect()
         v = Version()
         v.version = "1.0"
@@ -712,7 +784,9 @@ class TestCreateVersionDefect:
         vd.defect = d
 
         mock_persistence.create_version_defect(vd)
-        mock_graph.query.assert_not_called()
+        mock_graph.query.assert_called_once()
+        q = mock_graph.query.call_args.kwargs["q"]
+        assert "WHERE pv.project_group IS NULL AND pv.package_url IS NULL" in q
 
 
 # ---------------------------------------------------------------------------
@@ -1174,32 +1248,66 @@ class TestCentralityScores:
 # ---------------------------------------------------------------------------
 
 
+# Requirement change 2026-12-30 (todo.md section 18, version-scope filtering):
+# create_indexes() also indexes Version.is_latest, Version.is_latest_minor and
+# GraphMeta.key, so the expected index count moved from 14 to 17.
+# Requirement change 2026-12-30 (docs/design/dependency-freshness-upstream.md
+# §4.1): create_indexes() also indexes Version.upstream_key, so 17 -> 18.
+# Requirement change 2026-12-30 (contained fix, indexes in production):
+# create_indexes() also indexes Version.package_url, the match key of most
+# queries, so 18 -> 19.
+EXPECTED_INDEX_COUNT = 19
+
+
 class TestCreateIndexes:
     """Tests for Persistence.create_indexes."""
 
-    def test_creates_fourteen_indexes(self, mock_persistence, mock_graph):
+    def test_creates_all_indexes(self, mock_persistence, mock_graph):
         mock_persistence.create_indexes()
-        assert mock_graph.query.call_count == 14
+        assert mock_graph.query.call_count == EXPECTED_INDEX_COUNT
 
     def test_handles_already_exists_gracefully(self, mock_persistence, mock_graph):
         mock_graph.query.side_effect = Exception("Index already exists")
         mock_persistence.create_indexes()
-        assert mock_graph.query.call_count == 14
+        assert mock_graph.query.call_count == EXPECTED_INDEX_COUNT
 
     def test_handles_equivalent_index_gracefully(self, mock_persistence, mock_graph):
         mock_graph.query.side_effect = Exception("An equivalent index already exists")
         mock_persistence.create_indexes()
-        assert mock_graph.query.call_count == 14
+        assert mock_graph.query.call_count == EXPECTED_INDEX_COUNT
 
-    def test_logs_debug_on_unexpected_error(self, mock_persistence, mock_graph, caplog):
+    # Requirement change 2026-12-30 (contained fix, indexes in production):
+    # create_indexes() now runs at every API and worker start, so an
+    # unexpected failure is no longer a debug line that reads like "already
+    # exists": it is logged at ERROR with its traceback (AGENTS.md rule 10),
+    # once, and counted. Was test_logs_debug_on_unexpected_error.
+    def test_logs_error_on_unexpected_error(self, mock_persistence, mock_graph, caplog):
         mock_graph.query.side_effect = Exception("Connection refused")
         import logging
 
         with caplog.at_level(logging.DEBUG):
-            mock_persistence.create_indexes()
-        assert any(
-            "already exists or could not be created" in msg for msg in caplog.messages
-        )
+            summary = mock_persistence.create_indexes()
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(errors) == 1 and (errors[0].exc_info or errors[0].exc_text)
+        assert summary == {"created": 0, "existing": 0, "failed": EXPECTED_INDEX_COUNT}
+
+    def test_already_indexed_is_not_an_error(
+        self, mock_persistence, mock_graph, caplog
+    ):
+        # FalkorDB v4.24.1's reply to a second CREATE INDEX.
+        mock_graph.query.side_effect = Exception("Attribute 'name' is already indexed")
+        import logging
+
+        with caplog.at_level(logging.DEBUG):
+            summary = mock_persistence.create_indexes()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert summary == {"created": 0, "existing": EXPECTED_INDEX_COUNT, "failed": 0}
+
+    def test_indexes_version_package_url(self, mock_persistence, mock_graph):
+        summary = mock_persistence.create_indexes()
+        queries = [c.kwargs["q"] for c in mock_graph.query.call_args_list]
+        assert "CREATE INDEX FOR (n:Version) ON (n.package_url)" in queries
+        assert summary == {"created": EXPECTED_INDEX_COUNT, "existing": 0, "failed": 0}
 
     def test_mixed_success_and_failure(self, mock_persistence, mock_graph):
         mock_graph.query.side_effect = [
@@ -1217,9 +1325,12 @@ class TestCreateIndexes:
             None,
             None,
             None,
+            None,
+            None,
+            None,
         ]
         mock_persistence.create_indexes()
-        assert mock_graph.query.call_count == 14
+        assert mock_graph.query.call_count == EXPECTED_INDEX_COUNT
 
 
 # ---------------------------------------------------------------------------
@@ -1359,12 +1470,13 @@ class TestGetDependencyGraphForPropagation:
     """Tests for Persistence.get_dependency_graph_for_propagation."""
 
     def test_returns_edges(self, mock_persistence, mock_graph):
+        # Requirement change 2026-12-30 (audit finding H1, threat model D4):
+        # the read must not be cut at FalkorDB's result-set cap, so it now
+        # returns one row per parent version with its children collected,
+        # keyset-paged by id. The returned pairs are unchanged.
         mock_graph.query.return_value = _make_raw_result(
-            ["parent_purl", "child_purl"],
-            [
-                ["pkg:maven/a/b@1.0", "pkg:maven/c/d@2.0"],
-                ["pkg:maven/a/b@1.0", "pkg:npm/e@3.0"],
-            ],
+            ["id", "parent_purl", "child_purls"],
+            [[1, "pkg:maven/a/b@1.0", ["pkg:maven/c/d@2.0", "pkg:npm/e@3.0"]]],
         )
         result = mock_persistence.get_dependency_graph_for_propagation()
         assert len(result) == 2
@@ -1911,6 +2023,13 @@ class TestPersistenceInitInternalPrefixes:
 # ---------------------------------------------------------------------------
 
 
+# Requirement change 2026-12-30 (lead L8, one Version node per identity): the
+# internal label is no longer part of the MERGE pattern (":INTERNAL" in the
+# query); it is SET on the merged node afterwards, as the configured label,
+# backtick-quoted (lead L7). These tests now look for that SET clause.
+_INTERNAL_SET = "SET n:`INTERNAL`"
+
+
 class TestCreateProjectVersionInternalLabel:
     """Tests for INTERNAL label in create_project_version."""
 
@@ -1921,7 +2040,7 @@ class TestCreateProjectVersionInternalLabel:
         )
         p.create_project_version(sample_version)
         first_query = str(mock_graph.query.call_args_list[0])
-        assert ":INTERNAL" in first_query
+        assert _INTERNAL_SET in first_query
 
     def test_no_internal_label_when_prefixes_dont_match(
         self, mock_graph, sample_version
@@ -1932,13 +2051,13 @@ class TestCreateProjectVersionInternalLabel:
         )
         p.create_project_version(sample_version)
         first_query = str(mock_graph.query.call_args_list[0])
-        assert ":INTERNAL" not in first_query
+        assert _INTERNAL_SET not in first_query
 
     def test_no_internal_label_when_no_prefixes(self, mock_graph, sample_version):
         p = _make_persistence(mock_graph, internal_prefixes=[])
         p.create_project_version(sample_version)
         first_query = str(mock_graph.query.call_args_list[0])
-        assert ":INTERNAL" not in first_query
+        assert _INTERNAL_SET not in first_query
 
     def test_internal_label_via_name_prefix(self, mock_graph, sample_version):
         p = _make_persistence(
@@ -1947,7 +2066,7 @@ class TestCreateProjectVersionInternalLabel:
         )
         p.create_project_version(sample_version)
         first_query = str(mock_graph.query.call_args_list[0])
-        assert ":INTERNAL" in first_query
+        assert _INTERNAL_SET in first_query
 
     def test_internal_label_via_purl_prefix(self, mock_graph, sample_version):
         p = _make_persistence(
@@ -1956,4 +2075,364 @@ class TestCreateProjectVersionInternalLabel:
         )
         p.create_project_version(sample_version)
         first_query = str(mock_graph.query.call_args_list[0])
-        assert ":INTERNAL" in first_query
+        assert _INTERNAL_SET in first_query
+
+
+class TestCreateProjectVersionIdentity:
+    """Lead L8: the MERGE is on identity properties; labels follow it.
+
+    Behaviour on a real FalkorDB is in ``tests/test_ingest_identity_falkordb.py``.
+    """
+
+    def _merge_query(self, mock_graph):
+        return mock_graph.query.call_args_list[0].kwargs["q"]
+
+    def test_merge_pattern_has_no_type_or_internal_label(
+        self, mock_graph, sample_version
+    ):
+        p = _make_persistence(mock_graph, internal_prefixes=[("group", "com.example")])
+        p.create_project_version(sample_version)
+        # Requirement moved (decision F1, 2026-12-31): the identity write is a
+        # guarded lookup and a conditional CREATE, not a MERGE, so the
+        # identity part is everything before the first SET (was: before
+        # "ON MATCH"). The requirement itself, no label in it, is unchanged.
+        merge = self._merge_query(mock_graph).split("SET")[0]
+        assert "n:Version {" in merge
+        assert "Application" not in merge and "INTERNAL" not in merge
+
+    def test_configured_internal_label_is_set(
+        self, mock_graph, sample_version, monkeypatch
+    ):
+        monkeypatch.setenv("FALKORDB_INTERNAL_LABEL", "ACME_INTERNAL")
+        p = _make_persistence(mock_graph, internal_prefixes=[("group", "com.example")])
+        p.create_project_version(sample_version)
+        q = self._merge_query(mock_graph)
+        assert "SET n:`ACME_INTERNAL`" in q
+        assert "SET n:`INTERNAL`" not in q
+
+    def test_unsafe_configured_label_is_refused(
+        self, mock_graph, sample_version, monkeypatch
+    ):
+        monkeypatch.setenv("FALKORDB_INTERNAL_LABEL", "X` SET n.p = 1 //")
+        p = _make_persistence(mock_graph, internal_prefixes=[("group", "com.example")])
+        with pytest.raises(ValueError):
+            p.create_project_version(sample_version)
+        mock_graph.query.assert_not_called()
+
+    def test_application_replaces_other_type_labels(
+        self, mock_persistence, mock_graph, sample_version
+    ):
+        mock_persistence.create_project_version(sample_version)
+        q = self._merge_query(mock_graph)
+        assert "n:`Library`" in q.split("SET n:`Application`")[0]
+        # Requirement moved (decision F1, 2026-12-31): the query now has a
+        # FOREACH for the conditional CREATE of the node; the requirement,
+        # no conditional relabel for an application, is unchanged.
+        assert "CASE WHEN n:`Application`" not in q
+        assert mock_graph.query.call_args_list[0].kwargs["params"]["type"] == 0
+
+    def test_library_never_demotes_application(
+        self, mock_persistence, mock_graph, sample_version
+    ):
+        sample_version.project.type = ProjectType.Library
+        mock_persistence.create_project_version(sample_version)
+        q = self._merge_query(mock_graph)
+        assert "CASE WHEN n:`Application` THEN [] ELSE [1] END" in q
+        assert "SET n:`Library`, n.type = $type" in q
+        # Requirement moved (decision F1, 2026-12-31): split at the relabel
+        # FOREACH, not the first FOREACH, which now creates the node.
+        assert "n.type = $type" not in q.split("FOREACH (_ IN CASE WHEN n:")[0]
+
+    def test_type_label_clause_rejects_unknown_type(self):
+        with pytest.raises(ValueError):
+            Persistence._type_label_clause("Bogus", set_type_property=False)
+
+    def test_type_label_clause_without_type_property(self):
+        clause = Persistence._type_label_clause("Library", set_type_property=False)
+        assert "$type" not in clause
+
+
+class TestCreateLicenseKeepsClassification:
+    """Lead L4: ingest (``unknown``) never downgrades a classified licence."""
+
+    def _query(self, mock_graph):
+        call = mock_graph.query.call_args
+        return call.kwargs["q"], call.kwargs["params"]
+
+    def test_unknown_is_set_on_create_only(self, mock_persistence, mock_graph):
+        mock_persistence.create_license(spdx_id="MIT")
+        q, params = self._query(mock_graph)
+        on_create, on_match = q.split("ON MATCH SET")
+        assert "n.risk_category = $risk_category" in on_create
+        assert "risk_category" not in on_match
+        assert params["risk_category"] == "unknown"
+
+    def test_classification_is_set_on_match(self, mock_persistence, mock_graph):
+        mock_persistence.create_license(spdx_id="MIT", risk_category="permissive")
+        q, _ = self._query(mock_graph)
+        assert "n.risk_category = $risk_category" in q.split("ON MATCH SET")[1]
+
+    def test_unrecognised_category_counts_as_unknown(
+        self, mock_persistence, mock_graph
+    ):
+        mock_persistence.create_license(spdx_id="MIT", risk_category="evil")
+        q, params = self._query(mock_graph)
+        assert "risk_category" not in q.split("ON MATCH SET")[1]
+        assert params["risk_category"] == "unknown"
+
+    def test_url_is_set_when_given(self, mock_persistence, mock_graph):
+        mock_persistence.create_license(spdx_id="MIT", url="https://example.org/mit")
+        q, params = self._query(mock_graph)
+        assert q.count("n.url = $url") == 2
+        assert params["url"] == "https://example.org/mit"
+
+
+class TestMergeDuplicateVersionsUnit:
+    """Unit checks of the duplicate merge; behaviour is in the FalkorDB tests."""
+
+    _IDENTITY_COLUMNS: ClassVar[list[str]] = [
+        "id",
+        "name",
+        "project_name",
+        "project_group",
+        "package_url",
+    ]
+
+    def test_dry_run_only_counts(self, mock_graph):
+        # Requirement moved (review D3, 2026-12-30): the dry run counts after
+        # normalising identity text, so it reads the identities (one page
+        # here) and groups them itself instead of one count(...) query; the
+        # summary adds "normalised". Was {"groups": 3, "removed": 4} from a
+        # count query.
+        mock_graph.query.return_value = _make_raw_result(
+            self._IDENTITY_COLUMNS,
+            [
+                [1, "1", "a", "", "pkg:npm/a@1"],
+                [2, "1", "a", None, "pkg:npm/a@1"],
+                [3, "1", "a", " ", "pkg:npm/a@1"],
+                [4, "2", "b", "g", None],
+                [5, "2", "b", "g ", None],
+                [6, "3", "c", None, None],
+            ],
+        )
+        p = _make_persistence(mock_graph)
+        assert p.merge_duplicate_versions(dry_run=True) == {
+            "groups": 2,
+            "removed": 3,
+            "normalised": 3,
+            # Requirement moved (review M2, 2026-12-31): "invalid" is counted too.
+            "invalid": 0,
+        }
+        assert mock_graph.query.call_count == 1
+        assert "SET" not in mock_graph.query.call_args.kwargs["q"]
+
+    def test_identities_are_read_in_pages(self, mock_graph):
+        page = [[i, "1", f"p{i}", None, None] for i in range(PAGE_ROWS)]
+        mock_graph.query.side_effect = [
+            _make_raw_result(self._IDENTITY_COLUMNS, page),
+            _make_raw_result(self._IDENTITY_COLUMNS, [[PAGE_ROWS, "1", "x", "", None]]),
+        ]
+        p = _make_persistence(mock_graph)
+        summary = p.merge_duplicate_versions(dry_run=True)
+        assert summary == {
+            "groups": 0,
+            "removed": 0,
+            "normalised": 1,
+            "invalid": 0,
+        }  # Requirement moved (review M2): "invalid" added.
+        second = mock_graph.query.call_args_list[1].kwargs["params"]
+        assert second["after"] == PAGE_ROWS - 1
+
+    def test_unsafe_label_from_graph_is_refused(self, mock_graph):
+        # Requirement moved (review D3, 2026-12-30): the groups come from the
+        # identity read (one page here), not a collect(id) query.
+        mock_graph.query.side_effect = [
+            _make_raw_result(
+                self._IDENTITY_COLUMNS,
+                [[1, "1", "a", "g", None], [2, "1", "a", "g", None]],
+            ),
+            _make_raw_result(
+                ["id", "labels", "props"],
+                [
+                    [1, ["Version", "Library"], {}],
+                    [2, ["Version", "Bad` DETACH DELETE k //"], {}],
+                ],
+            ),
+        ]
+        p = _make_persistence(mock_graph)
+        with pytest.raises(ValueError, match="unsafe graph label"):
+            p.merge_duplicate_versions()
+        assert mock_graph.query.call_count == 2  # nothing written
+
+    def test_group_of_one_is_skipped(self, mock_graph):
+        p = _make_persistence(mock_graph)
+        assert p._merge_version_group([5, 5]) == 0
+        mock_graph.query.assert_not_called()
+
+
+class TestSocketTimeouts:
+    """Optional socket timeouts reach the FalkorDB client; absent by default."""
+
+    def _kwargs(self, **extra):
+        with patch("sbom_graph_model.persistence.FalkorDB") as mock_fdb:
+            Persistence(
+                host="localhost", port=6379, graph_name="g", password="", **extra
+            )
+        return mock_fdb.call_args.kwargs
+
+    def test_absent_by_default(self):
+        kwargs = self._kwargs()
+        assert "socket_timeout" not in kwargs
+        assert "socket_connect_timeout" not in kwargs
+
+    def test_passed_through(self):
+        kwargs = self._kwargs(socket_timeout=7.5, socket_connect_timeout=2.0)
+        assert kwargs["socket_timeout"] == 7.5
+        assert kwargs["socket_connect_timeout"] == 2.0
+
+
+class TestIdentityMatchUnit:
+    """Decision F1 (2026-12-31): the exact Version identity match.
+
+    Behaviour on a real FalkorDB is in ``tests/test_identity_missing_falkordb.py``.
+    """
+
+    def test_missing_fields_become_is_null_guards(self):
+        identity = {
+            "name": "1.3.0",
+            "project_name": "left-pad",
+            "project_group": None,
+            "package_url": None,
+        }
+        props, where, params = Persistence._identity_match("v", identity, "x_")
+        assert props == "name: $x_name, project_name: $x_project_name"
+        assert where == "WHERE v.project_group IS NULL AND v.package_url IS NULL"
+        assert params == {"x_name": "1.3.0", "x_project_name": "left-pad"}
+
+    def test_all_present_has_no_guard(self):
+        identity = {
+            "name": "1",
+            "project_name": "a",
+            "project_group": "g",
+            "package_url": "pkg:npm/a@1",
+        }
+        props, where, params = Persistence._identity_match(
+            "v", identity, param_names={"name": "version_name"}
+        )
+        assert where == ""
+        assert "name: $version_name" in props
+        assert set(params) == {
+            "version_name",
+            "project_name",
+            "project_group",
+            "package_url",
+        }
+
+    def test_values_are_never_query_text(self):
+        evil = "x'}) DETACH DELETE v //"
+        identity = {
+            "name": evil,
+            "project_name": evil,
+            "project_group": evil,
+            "package_url": evil,
+        }
+        props, where, params = Persistence._identity_match("v", identity)
+        assert evil not in props and evil not in where
+        assert set(params.values()) == {evil}
+
+    def test_missing_project_name_is_refused(self):
+        with pytest.raises(ValueError, match="project name"):
+            Persistence._identity_match(
+                "v",
+                {
+                    "name": "1",
+                    "project_name": None,
+                    "project_group": None,
+                    "package_url": None,
+                },
+            )
+
+
+class TestMergeDuplicateKeyedNodesUnit:
+    """Decision F2 (2026-12-31): unit checks of the keyed-node repair.
+
+    Behaviour on a real FalkorDB is in ``tests/test_keyed_identity_falkordb.py``.
+    """
+
+    def test_dry_run_reads_every_label_and_writes_nothing(self, mock_graph):
+        rows = {
+            "Defect": [[1, "CVE-1"], [2, " CVE-1"], [3, " "], [4, 7], [8, ["x"]]],
+            "License": [[5, " MIT\t"], [6, "MIT"]],
+        }
+
+        def answer(q, params=None, timeout=None):
+            for label, data in rows.items():
+                if f"(n:`{label}`)" in q:
+                    return _make_raw_result(["id", "key"], data)
+            return _make_raw_result(["id", "key"], [])
+
+        mock_graph.query.side_effect = answer
+        p = _make_persistence(mock_graph)
+        summary = p.merge_duplicate_keyed_nodes(dry_run=True)
+        assert set(summary) == {f"{lb}.{pr}" for lb, pr in p.KEYED_NODE_KEYS}
+        # Requirement moved (review M2, 2026-12-31): a number key (7) becomes
+        # its text, so it is normalised (was: kept as it is, normalised 1);
+        # a list key is counted as "invalid" and skipped.
+        assert summary["Defect.id"] == {
+            "groups": 1,
+            "removed": 1,
+            "normalised": 2,
+            "blank": 1,
+            "invalid": 1,
+        }
+        assert summary["License.spdx_id"]["groups"] == 1
+        assert summary["TrustScore.purl"] == {
+            "groups": 0,
+            "removed": 0,
+            "normalised": 0,
+            "blank": 0,
+            # Requirement moved (review M2, 2026-12-31): "invalid" is counted too.
+            "invalid": 0,
+        }
+        queries = [c.kwargs["q"] for c in mock_graph.query.call_args_list]
+        assert all("SET" not in q and "DELETE" not in q for q in queries)
+
+    def test_blank_warning_does_not_log_the_key(self, mock_graph, caplog):
+        email = " \t "
+        mock_graph.query.side_effect = lambda q, params=None, timeout=None: (
+            _make_raw_result(["id", "key"], [[1, email]])
+            if "PointOfContact" in q
+            else _make_raw_result(["id", "key"], [])
+        )
+        p = _make_persistence(mock_graph)
+        with caplog.at_level("WARNING"):
+            p.merge_duplicate_keyed_nodes(dry_run=True)
+        assert "1 PointOfContact nodes have a blank email" in caplog.text
+
+    def test_vanished_kept_node_is_skipped(self, mock_graph):
+        mock_graph.query.return_value = _make_raw_result(
+            ["id", "labels", "props"], [[9, ["Defect"], {"id": "x"}]]
+        )
+        p = _make_persistence(mock_graph)
+        assert p._merge_keyed_group("Defect", [1, 9]) == 0
+        assert mock_graph.query.call_count == 1  # the read only
+
+
+class TestContactEmailNotLogged:
+    """Review L5 (2026-12-31, AGENTS.md rule 10): an email address is
+    personal data with no purpose in these logs, at any level."""
+
+    EMAIL = "jane.doe-4b2c@example.org"
+
+    def test_create_point_of_contact(self, mock_persistence, caplog):
+        with caplog.at_level("DEBUG"):
+            mock_persistence.create_point_of_contact(self.EMAIL, team="t")
+        assert self.EMAIL not in caplog.text
+        assert "PointOfContact" in caplog.text
+
+    def test_link_contact_to_version(self, mock_persistence, caplog):
+        with caplog.at_level("DEBUG"):
+            mock_persistence.link_contact_to_version(self.EMAIL, "pkg:npm/a@1")
+            mock_persistence.link_contact_to_version(self.EMAIL, " ")
+        assert self.EMAIL not in caplog.text
+        assert "CONTACT_FOR" in caplog.text

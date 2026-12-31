@@ -23,9 +23,18 @@ class TestCreateSourceImpactExcel:
     def test_has_source_impact_and_summary_sheets(self):
         impact = {
             "packages": [
-                {"project_name": "lib-a", "version": "1.0.0", "direct_dependants": 2, "transitive_dependants": 5},
+                {
+                    "project_name": "lib-a",
+                    "version": "1.0.0",
+                    "direct_dependants": 2,
+                    "transitive_dependants": 5,
+                },
             ],
-            "stats": {"packages_from_repo": 1, "total_downstream_consumers": 5, "affected_applications": 3},
+            "stats": {
+                "packages_from_repo": 1,
+                "total_downstream_consumers": 5,
+                "affected_applications": 3,
+            },
         }
         wb = _load_wb(create_source_impact_excel(impact, "https://github.com/x/y"))
         assert "Source Impact" in wb.sheetnames
@@ -41,8 +50,18 @@ class TestCreateSourceImpactExcel:
     def test_data_rows_present(self):
         impact = {
             "packages": [
-                {"project_name": "a", "version": "1.0", "direct_dependants": 1, "transitive_dependants": 2},
-                {"project_name": "b", "version": "2.0", "direct_dependants": 3, "transitive_dependants": 4},
+                {
+                    "project_name": "a",
+                    "version": "1.0",
+                    "direct_dependants": 1,
+                    "transitive_dependants": 2,
+                },
+                {
+                    "project_name": "b",
+                    "version": "2.0",
+                    "direct_dependants": 3,
+                    "transitive_dependants": 4,
+                },
             ],
             "stats": {},
         }

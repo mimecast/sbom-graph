@@ -46,7 +46,7 @@ from sbom_graph_model import Persistence
 from sbom_graph_model.cyclonedx import CycloneDXProcessor, CycloneDXValidationError
 from sbom_graph_model.spdx import SPDXProcessor, SPDXValidationError
 
-from .persistence_helpers import get_persistence
+from .persistence_helpers import apply_internal_prefix_overlay, get_persistence
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +62,12 @@ def _derive_app_id(component_name: str) -> str:
 
     Matches the pattern used by the Sonatype lifecycle release listener.
     """
-    return hashlib.sha1(component_name.encode("utf-8")).hexdigest()  # noqa: S324  # nosec B324
+    # SHA-1 is an identifier here, not a security control: app_id must stay
+    # identical to the IDs already stored, so the algorithm cannot change.
+    digest = hashlib.sha1(  # nosemgrep: insecure-hash-algorithm-sha1
+        component_name.encode("utf-8"), usedforsecurity=False
+    )
+    return digest.hexdigest()
 
 
 def _extract_cyclonedx_tool_info(sbom: dict) -> tuple[str | None, str | None]:
@@ -82,7 +87,9 @@ def _extract_cyclonedx_tool_info(sbom: dict) -> tuple[str | None, str | None]:
             if isinstance(first, dict):
                 return (
                     first.get("name") if isinstance(first.get("name"), str) else None,
-                    first.get("version") if isinstance(first.get("version"), str) else None,
+                    first.get("version")
+                    if isinstance(first.get("version"), str)
+                    else None,
                 )
         return None, None
 
@@ -108,7 +115,7 @@ def _parse_spdx_tool_creator(value: str) -> tuple[str | None, str | None]:
 
     dash_idx = value.rfind("-")
     if 0 < dash_idx < len(value) - 1:
-        candidate = value[dash_idx + 1:]
+        candidate = value[dash_idx + 1 :]
         if candidate[0].isdigit() and all(c.isdigit() or c == "." for c in candidate):
             name = value[:dash_idx].strip() or None
             return name, candidate
@@ -144,17 +151,21 @@ def _link_versions_to_sbom_record(
     projects: dict[str, tuple[Any, Any]],
     record_id: str,
 ) -> None:
-    """Link every project version to the SBOM record."""
-    for _bom_ref, (project, version) in projects.items():
-        if project.purl:
-            persistence.link_version_to_sbom_record(project.purl, record_id)
-        elif project.name and version.version:
-            persistence.link_version_to_sbom_record_by_name(
-                project.name,
-                project.group,
-                version.version,
-                record_id,
-            )
+    """Link every project version to the SBOM record.
+
+    Each occurrence is linked by its whole identity (review M1, decision F1):
+    before 2026-12-31 one with a purl was linked by the purl alone, which also
+    linked another group's node with the same purl. A version-less occurrence
+    is linked too (review L2).
+    """
+    for project, version in projects.values():
+        persistence.link_version_to_sbom_record_by_name(
+            project.name,
+            project.group,
+            version.version,
+            record_id,
+            package_url=project.purl,
+        )
 
 
 def _document_hash(sbom: dict) -> str:
@@ -209,7 +220,9 @@ def process_cyclonedx(
     )
 
     tool_name, tool_version = _extract_cyclonedx_tool_info(sbom)
-    serial_number = sbom.get("serialNumber") if isinstance(sbom.get("serialNumber"), str) else None
+    serial_number = (
+        sbom.get("serialNumber") if isinstance(sbom.get("serialNumber"), str) else None
+    )
 
     persistence.create_sbom_record(
         record_id=record_id,
@@ -220,8 +233,16 @@ def process_cyclonedx(
         tool_version=tool_version,
         serial_number=serial_number,
         document_hash=_document_hash(sbom),
+        # Whether "direct" edges are real (dependency-freshness design §4.5).
+        dependency_graph=processor.dependency_graph,
     )
     _link_versions_to_sbom_record(persistence, projects, record_id)
+    # After linking, so the new version has an ingest time for non-SemVer
+    # ordering. Never fails the ingest (design §3.1).
+    persistence.refresh_version_flags_safely(
+        Persistence.project_keys_from_processed(projects),
+        Persistence.version_keys_from_processed(projects),
+    )
 
     summary = {
         "status": "ok",
@@ -290,8 +311,16 @@ def process_spdx(
         tool_version=tool_version,
         serial_number=None,
         document_hash=_document_hash(sbom),
+        # Whether "direct" edges are real (dependency-freshness design §4.5).
+        dependency_graph=processor.dependency_graph,
     )
     _link_versions_to_sbom_record(persistence, packages, record_id)
+    # After linking, so the new version has an ingest time for non-SemVer
+    # ordering. Never fails the ingest (design §3.1).
+    persistence.refresh_version_flags_safely(
+        Persistence.project_keys_from_processed(packages),
+        Persistence.version_keys_from_processed(packages),
+    )
 
     summary = {
         "status": "ok",
@@ -395,6 +424,8 @@ def ingest_cyclonedx(
     retry and return a terminal error immediately.
     """
     persistence = get_persistence()
+    # Same internal rules as the API path, admin overlay included (L7).
+    apply_internal_prefix_overlay(persistence)
     try:
         return process_cyclonedx(
             persistence,
@@ -438,6 +469,8 @@ def ingest_spdx(
     MERGE-based idempotency applies to :func:`process_spdx`.
     """
     persistence = get_persistence()
+    # Same internal rules as the API path, admin overlay included (L7).
+    apply_internal_prefix_overlay(persistence)
     try:
         return process_spdx(
             persistence,
@@ -481,7 +514,9 @@ def ingest_sbom(
     """
     detected_format = detect_sbom_format(sbom)
     if detected_format is None:
-        logger.warning("Ingest task could not detect SBOM format: record_id=%s", record_id)
+        logger.warning(
+            "Ingest task could not detect SBOM format: record_id=%s", record_id
+        )
         return _safe_error(
             "Unable to detect SBOM format. "
             "Provide a CycloneDX or SPDX 2.3 JSON document."
@@ -533,8 +568,11 @@ def ingest_vex(self: Any, document: dict) -> dict[str, Any]:
         result = processor.process_vex_document(document)
     except VexProcessingError:
         logger.warning("VEX document validation failed")
-        return {"status": "error", "error": "VEX document validation failed",
-                "error_code": "VEX_VALIDATION_ERROR"}
+        return {
+            "status": "error",
+            "error": "VEX document validation failed",
+            "error_code": "VEX_VALIDATION_ERROR",
+        }
     except Exception as exc:  # pylint: disable=broad-exception-caught
         logger.exception("VEX ingest task failed; retrying")
         return _retry_or_sanitised_error(

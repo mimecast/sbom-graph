@@ -19,6 +19,7 @@
             font-size: 11px; font-weight: 600; text-transform: uppercase;
         }
         .badge-admin { background: #e3f2fd; color: #1565c0; }
+        .badge-vex { background: #f3e5f5; color: #6a1b9a; }
         .badge-active { background: #e8f5e9; color: #2e7d32; }
         .badge-inactive { background: #ffebee; color: #c62828; }
         .badge-password { background: #fff3e0; color: #e65100; }
@@ -33,7 +34,7 @@
             <a href="/">&larr; Back to API</a>
             <a href="/auth/tokens">API Tokens</a>
             <a href="/auth/change-password">Change Password</a>
-            <a href="/auth/logout">Logout</a>
+            {% include "_logout_form.html" %}
         </div>
 
         <div class="header-actions">
@@ -69,6 +70,9 @@
                         {% if user.is_admin %}
                         <span class="badge badge-admin">Admin</span>
                         {% endif %}
+                        {% if user.is_vex_author %}
+                        <span class="badge badge-vex">VEX author</span>
+                        {% endif %}
                         {% if user.is_active %}
                         <span class="badge badge-active">Active</span>
                         {% else %}
@@ -94,7 +98,15 @@
                                 {% if user.is_admin %}Remove Admin{% else %}Make Admin{% endif %}
                             </button>
                         </form>
-                        <form action="/auth/admin/users/{{ user.username }}/toggle-active" method="POST">
+                        <form action="/auth/admin/users/{{ user.username }}/toggle-vex-author" method="POST">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button type="submit" class="btn btn-sm {% if user.is_vex_author %}btn-warning{% endif %}"
+                                    title="{% if user.is_vex_author %}Remove the VEX-author role{% else %}Allow this user to upload VEX{% endif %}">
+                                {% if user.is_vex_author %}Remove VEX Author{% else %}Make VEX Author{% endif %}
+                            </button>
+                        </form>
+                        <form action="/auth/admin/users/{{ user.username }}/toggle-active" method="POST"
+                              {% if user.is_active %}onsubmit="return confirm('Disabling signs this user out everywhere and permanently ends all of their API tokens. Re-enabling the account does not bring the tokens back. Continue?')"{% endif %}>
                             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                             <button type="submit" class="btn btn-sm {% if user.is_active %}btn-warning{% endif %}"
                                     title="{% if user.is_active %}Disable account{% else %}Enable account{% endif %}">

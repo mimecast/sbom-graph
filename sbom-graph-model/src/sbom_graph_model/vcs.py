@@ -6,14 +6,15 @@ CycloneDX and SPDX processors to avoid duplicating host-detection
 logic.
 """
 
-from typing import Optional
 from urllib.parse import urlparse
 
-KNOWN_GIT_HOSTS: frozenset[str] = frozenset({
-    "github.com",
-    "gitlab.com",
-    "bitbucket.org",
-})
+KNOWN_GIT_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "gitlab.com",
+        "bitbucket.org",
+    }
+)
 
 
 def is_known_git_host(hostname: str) -> bool:
@@ -32,7 +33,7 @@ def is_known_git_host(hostname: str) -> bool:
     return False
 
 
-def parse_repo_url(url: str) -> dict[str, Optional[str]]:
+def parse_repo_url(url: str) -> dict[str, str | None]:
     """Parse a repository URL into namespace, name, and vcs_type.
 
     Args:
@@ -47,8 +48,7 @@ def parse_repo_url(url: str) -> dict[str, Optional[str]]:
     parsed = urlparse(url.rstrip("/"))
     namespace = parsed.netloc or None
     path = parsed.path.lstrip("/")
-    if path.endswith(".git"):
-        path = path[:-4]
+    path = path.removesuffix(".git")
     host = (parsed.hostname or "").lower()
     is_git = is_known_git_host(host) or url.endswith(".git")
     return {

@@ -17,7 +17,6 @@ from sbom_graph_model.spdx.processor import (
     _split_spdx_expression,
 )
 
-
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -290,7 +289,10 @@ class TestExtractVcsUrl:
     def test_extracts_gitlab_from_external_refs(self):
         package = {
             "externalRefs": [
-                {"referenceCategory": "OTHER", "referenceLocator": "https://gitlab.com/g/rep"},
+                {
+                    "referenceCategory": "OTHER",
+                    "referenceLocator": "https://gitlab.com/g/rep",
+                },
             ]
         }
         assert SPDXProcessor._extract_vcs_url_from_package(package) == (
@@ -390,9 +392,7 @@ class TestParseRepoUrl:
         assert result["vcs_type"] == "git"
 
     def test_strips_dot_git_suffix(self):
-        result = SPDXProcessor._parse_repo_url(
-            "https://github.com/org/repo.git/"
-        )
+        result = SPDXProcessor._parse_repo_url("https://github.com/org/repo.git/")
         assert result["name"] == "org/repo"
         assert result["vcs_type"] == "git"
 
@@ -517,9 +517,7 @@ class TestFindRootSpdxId:
         root_id = spdx_processor._find_root_spdx_id(minimal_spdx, packages)
         assert root_id is None
 
-    def test_returns_none_when_no_relationships(
-        self, spdx_processor: SPDXProcessor
-    ):
+    def test_returns_none_when_no_relationships(self, spdx_processor: SPDXProcessor):
         json_data = {
             "SPDXID": "SPDXRef-DOCUMENT",
             "spdxVersion": "SPDX-2.3",
@@ -692,7 +690,10 @@ class TestProcessSpdxJson:
             "relationships": [],
         }
         packages, deps, defects = spdx_processor.process_spdx_json(
-            app_id="a", public_app_id="b", project_url=None, json_data=data,
+            app_id="a",
+            public_app_id="b",
+            project_url=None,
+            json_data=data,
         )
         assert len(packages) == 0
         assert len(deps) == 0
@@ -722,7 +723,7 @@ class TestProcessSpdxJsonWithVulnerabilities:
                 "affects": [{"ref": "SPDXRef-LibA"}],
             },
         ]
-        packages, _, defects = spdx_processor.process_spdx_json(
+        _packages, _, defects = spdx_processor.process_spdx_json(
             app_id="a",
             public_app_id="b",
             project_url=None,
@@ -743,7 +744,10 @@ class TestProcessSpdxJsonWithVulnerabilities:
             {"description": "No ID", "affects": []},
         ]
         _, _, defects = spdx_processor.process_spdx_json(
-            app_id="a", public_app_id="b", project_url=None, json_data=minimal_spdx,
+            app_id="a",
+            public_app_id="b",
+            project_url=None,
+            json_data=minimal_spdx,
         )
         assert len(defects) == 0
 
@@ -752,7 +756,10 @@ class TestProcessSpdxJsonWithVulnerabilities:
     ):
         minimal_spdx["vulnerabilities"] = ["invalid", {"id": "CVE-2"}]
         _, _, defects = spdx_processor.process_spdx_json(
-            app_id="a", public_app_id="b", project_url=None, json_data=minimal_spdx,
+            app_id="a",
+            public_app_id="b",
+            project_url=None,
+            json_data=minimal_spdx,
         )
         assert "CVE-2" in defects
         assert len(defects) == 1
@@ -784,8 +791,48 @@ class TestProcessSpdxJsonWithVulnerabilities:
                 "affects": [{"ref": "SPDXRef-NonExistent"}],
             },
         ]
-        packages, _, defects = spdx_processor.process_spdx_json(
-            app_id="a", public_app_id="b", project_url=None, json_data=minimal_spdx,
+        _packages, _, defects = spdx_processor.process_spdx_json(
+            app_id="a",
+            public_app_id="b",
+            project_url=None,
+            json_data=minimal_spdx,
         )
         assert "CVE-2024-X" in defects
         assert len(defects) == 1
+
+
+class TestIdentityTextNormalised:
+    """Identity text leaves the parser in its stored form (review D3, 2026-12-30)."""
+
+    def _parse(self, processor, **fields):
+        package = {"SPDXID": "SPDXRef-x", "name": "x", "versionInfo": "1"}
+        package.update(fields)
+        return processor.parse_package(package=package, scan_id="s")
+
+    @pytest.mark.parametrize("supplier", ["Organization: ", "Organization:  \t"])
+    def test_blank_supplier_is_no_group(self, spdx_processor, supplier):
+        project, _ = self._parse(spdx_processor, supplier=supplier)
+        assert project.group is None
+
+    def test_blank_supplier_falls_back_to_purl_namespace(self, spdx_processor):
+        project, _ = self._parse(
+            spdx_processor,
+            supplier="Organization: ",
+            externalRefs=[
+                {"referenceType": "purl", "referenceLocator": "pkg:maven/org.x/x@1"}
+            ],
+        )
+        assert project.group == "org.x"
+
+    def test_padded_values_are_stripped(self, spdx_processor):
+        project, version = self._parse(
+            spdx_processor,
+            name=" x ",
+            versionInfo="1\n",
+            supplier="Organization:  acme ",
+        )
+        assert (project.name, project.group, version.version) == ("x", "acme", "1")
+
+    def test_blank_version_is_unknown(self, spdx_processor):
+        _, version = self._parse(spdx_processor, versionInfo=" ")
+        assert version.version == "UNKNOWN"
