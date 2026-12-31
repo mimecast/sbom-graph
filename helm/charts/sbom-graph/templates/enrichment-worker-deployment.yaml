@@ -14,6 +14,7 @@ spec:
     metadata:
       labels:
         {{- include "sbom-graph.enrichment.selectorLabels" . | nindent 8 }}
+      {{- include "sbom-graph.tls.podAnnotations" . | nindent 6 }}
     spec:
       securityContext:
         runAsNonRoot: true
@@ -27,7 +28,7 @@ spec:
       enableServiceLinks: false
       {{- if (.Values.falkordb.waitForReady | default true) }}
       initContainers:
-        {{- include "sbom-graph.falkordb.waitContainer" (dict "ctx" . "tlsVolume" "tls-ca") | nindent 8 }}
+        {{- include "sbom-graph.falkordb.waitContainer" (dict "ctx" . "tlsVolume" "tls-ca" "component" "worker") | nindent 8 }}
       {{- end }}
       containers:
         - name: enrichment-worker
@@ -35,6 +36,7 @@ spec:
           imagePullPolicy: {{ .Values.enrichment.image.pullPolicy }}
           env:
             {{- include "sbom-graph.enrichment.env" . | nindent 12 }}
+            {{- include "sbom-graph.falkordb.credentialsEnv" (dict "ctx" . "component" "worker") | nindent 12 }}
           args:
             - "-A"
             - "sbom_graph_enrichment.celery_app"
@@ -65,15 +67,6 @@ spec:
         - name: tmp
           emptyDir: {}
         {{- if .Values.falkordb.tls.enabled }}
-        - name: tls-ca
-          secret:
-            secretName: {{ include "sbom-graph.tls.secretName" . }}
-            items:
-              - key: ca.crt
-                path: ca.crt
-              - key: client.crt
-                path: client.crt
-              - key: client.key
-                path: client.key
+        {{- include "sbom-graph.tls.volume" (dict "ctx" . "name" "tls-ca" "keys" (list "ca.crt" "client.crt" "client.key")) | trim | nindent 8 }}
         {{- end }}
 {{- end }}

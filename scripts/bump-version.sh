@@ -3,9 +3,11 @@
 # version/appVersion, and the three component Docker image tags to a single,
 # identical version string in one pass.
 #
-# This is the missing "write" step ahead of sync-helm-tags.sh / release.sh,
-# which both only *read* versions from pyproject.toml files and propagate
-# them outward -- neither one bumps the version itself.
+# This is the "write" step of a release: after the bump is merged to main, a
+# v<version> tag on that commit makes .github/workflows/release.yml build and
+# publish the release, and it fails unless every pyproject.toml version
+# matches the tag. sync-helm-tags.sh and release.sh (local builds only) just
+# *read* the versions.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -159,5 +161,9 @@ if $DRY_RUN; then
     echo "  ** DRY RUN — no changes were made **"
 else
     echo ""
-    echo "Next: ./release.sh --push --registry <your-registry>   # build & push images at the new version"
+    echo "Next: open a pull request with these changes. Once it is merged to main, tag"
+    echo "      the merge commit and push the tag; .github/workflows/release.yml builds,"
+    echo "      signs and publishes the release (it checks every version matches the tag):"
+    echo "        git tag -s v$VERSION <merge-commit> && git push origin v$VERSION"
+    echo "      For a local build only: ./release.sh --minikube"
 fi

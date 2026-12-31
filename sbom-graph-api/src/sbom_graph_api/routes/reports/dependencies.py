@@ -1,6 +1,7 @@
 """Dependency-analysis reports and PURL redirect helpers."""
 
 from typing import Any
+from urllib.parse import urlencode
 
 from flask import (
     Response,
@@ -12,6 +13,7 @@ from flask import (
 )
 from flask.typing import ResponseReturnValue
 
+from sbom_graph_api.config import upstream_latest_ttl_seconds
 from sbom_graph_api.exports.json_format import (
     dependants_json,
     multi_version_deps_json,
@@ -25,9 +27,12 @@ from sbom_graph_api.exports.streaming import (
     stream_multi_sheet_workbook_response,
 )
 from sbom_graph_api.routes.auth import auth_required
+from sbom_graph_api.routes.reports import _freshness as freshness
 from sbom_graph_api.routes.reports import bp
 from sbom_graph_api.routes.reports._common import (
     TABLE_TEMPLATE,
+    ExtraTable,
+    PageRequest,
     _safe_int,
     get_internal_title,
     parse_pagination,
@@ -36,7 +41,11 @@ from sbom_graph_api.routes.reports._common import (
 from sbom_graph_api.services.falkordb_service import get_falkordb_service
 from sbom_graph_api.utils.purl import resolve_purl, resolve_purl_project
 from sbom_graph_api.utils.validation import (
+    MAX_RESULT_WINDOW,
+    VERSION_SCOPE_ALL,
+    VERSION_SCOPE_LATEST,
     build_url_with_params,
+    parse_tristate_boolean,
     validate_boolean,
     validate_format,
     validate_max_depth,
@@ -44,7 +53,9 @@ from sbom_graph_api.utils.validation import (
     validate_project_name,
     validate_search_term,
     validate_version_name,
+    validate_version_scope,
 )
+from sbom_graph_api.utils.version_scope import STATUS_LABELS, ScopeArgs, parse_scope_args
 
 # ------------------------------------------------------------------
 # Snapshot dependencies
@@ -60,18 +71,24 @@ def snapshot_dependencies() -> ResponseReturnValue:
         format: 'excel' or 'json' to download (default: html)
         internal_only: Set to 'true' to show only internal-labeled
             nodes (default: false)
+        version_scope: 'latest' (default), 'latest_minor' or 'all'; applied
+            to the application version (design §9, R2)
 
     Returns:
         HTML table, Excel download, or JSON
     """
     output_format = validate_format(request.args.get("format"))
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args, default_internal_only=False)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
+    version_scope = scope.version_scope
     req = parse_pagination()
     service = get_falkordb_service()
 
     def fetch_page(offset: int, limit: int) -> list[dict]:
         return service.find_snapshot_dependencies(
-            internal_only=internal_only, limit=limit, offset=offset
+            internal_only=internal_only, limit=limit, offset=offset, version_scope=version_scope
         )
 
     def to_cells(r: dict) -> list:
@@ -101,19 +118,26 @@ def snapshot_dependencies() -> ResponseReturnValue:
         req=req,
         output_format=output_format,
         fetch_page=fetch_page,
-        count=lambda: service.count_snapshot_dependencies(internal_only),
+        count=lambda: service.count_snapshot_dependencies(internal_only, version_scope),
         headers=["Application", "App Version", "Dependency", "Dependency Version"],
         to_cells=to_cells,
-        title="SNAPSHOT Dependencies Report",
+        title=f"SNAPSHOT Dependencies Report ({scope.label.lower()})",
         base_url="/reports/snapshots",
-        params={"internal_only": internal_only},
+        params=scope.url_params(),
         filename_stem="snapshot_dependencies",
         report_type="snapshots",
         schema_url="/schemas/snapshots",
         stats_builder=stats_builder,
         json_stats_builder=json_stats_builder,
-        json_meta={"filter": "internal_only" if internal_only else "all"},
+        json_meta={
+            "filter": "internal_only" if internal_only else "all",
+            **scope.meta(bool(service.version_flags_complete())),
+        },
         internal_only=internal_only,
+        extra_context={
+            "version_scope": version_scope,
+            "version_flags_complete": bool(service.version_flags_complete()),
+        },
     )
 
 
@@ -210,6 +234,8 @@ def multi_version_deps(
         format: 'excel' or 'json' to download (default: html)
         internal_only: Set to 'true' to show only internal-labeled
             dependants
+        version_scope: 'latest' (default), 'latest_minor' or 'all'; applied
+            to the dependants (every library version is listed; design §9, R2)
 
     Returns:
         HTML table, Excel download, or JSON
@@ -218,12 +244,18 @@ def multi_version_deps(
         return jsonify({"error": "Invalid project name"}), 400
 
     output_format = validate_format(request.args.get("format"))
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args, default_internal_only=False)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
+    version_scope = scope.version_scope
     name = validate_search_term(request.args.get("name"))
     req = parse_pagination(request.args)
 
     service = get_falkordb_service()
-    data = service.get_library_version_usage(project_name, internal_only, name=name)
+    data = service.get_library_version_usage(
+        project_name, internal_only, name=name, version_scope=version_scope
+    )
 
     library_info = data.get("library", {})
     versions = data.get("versions", [])
@@ -308,8 +340,11 @@ def multi_version_deps(
         return stream_multi_sheet_workbook_response(sheets, f"version_usage_{safe}.xlsx")
 
     if output_format == "json":
-        payload, fn = multi_version_deps_json(library_info, total_dependants, versions, project_name)
+        payload, fn = multi_version_deps_json(
+            library_info, total_dependants, versions, project_name
+        )
         meta = {k: v for k, v in payload.items() if k != "versions"}
+        meta.update(scope.meta(bool(service.version_flags_complete())))
         return stream_json_response(meta, iter(versions), fn, data_key="versions")
 
     # HTML: in-memory pagination over flattened rows
@@ -347,9 +382,9 @@ def multi_version_deps(
             r["dependant_version"],
             r["project_group"],
         ],
-        title=f"Version Usage: {project_name}",
+        title=f"Version Usage: {project_name} (dependants: {scope.label.lower()})",
         base_url=base_url,
-        params={"internal_only": internal_only, "name": name},
+        params={**scope.url_params(), "name": name},
         filename_stem=f"version_usage_{project_name.replace('/', '_').replace(':', '_')}",
         report_type="multi-version-deps",
         schema_url="/schemas/multi-version-deps",
@@ -359,7 +394,12 @@ def multi_version_deps(
             "Total Dependants": total_dependants,
         },
         internal_only=internal_only,
-        extra_context={"show_name_search": True, "name_search": name},
+        extra_context={
+            "show_name_search": True,
+            "name_search": name,
+            "version_scope": version_scope,
+            "version_flags_complete": bool(service.version_flags_complete()),
+        },
     )
 
 
@@ -551,10 +591,17 @@ def multi_version_dependency_sources(
 
     if output_format == "json":
         payload, fn = multi_version_sources_json(
-            target, multi_deps, total_versions, len(all_apps), project_name, version_name,
+            target,
+            multi_deps,
+            total_versions,
+            len(all_apps),
+            project_name,
+            version_name,
         )
         meta = {k: v for k, v in payload.items() if k != "multi_version_dependencies"}
-        return stream_json_response(meta, iter(multi_deps), fn, data_key="multi_version_dependencies")
+        return stream_json_response(
+            meta, iter(multi_deps), fn, data_key="multi_version_dependencies"
+        )
 
     # HTML: in-memory pagination over flattened rows
     flat_rows = _flatten_multi_version_sources(multi_deps)
@@ -666,7 +713,12 @@ def non_semver_versions() -> ResponseReturnValue:
     if output_format == "excel":
         filename = "non_semver_internal.xlsx" if internal_only else "non_semver_versions.xlsx"
         main_headers = [
-            "Project Name", "Version", "SemVer Compliant", "Released", "Reason", "Labels",
+            "Project Name",
+            "Version",
+            "SemVer Compliant",
+            "Released",
+            "Reason",
+            "Labels",
         ]
         main_rows = [
             [
@@ -720,7 +772,12 @@ def non_semver_versions() -> ResponseReturnValue:
         fetch_page=fetch_page,
         count=lambda: total,
         headers=[
-            "Project Name", "Version", "SemVer Compliant", "Released", "Reason", "Labels",
+            "Project Name",
+            "Version",
+            "SemVer Compliant",
+            "Released",
+            "Reason",
+            "Labels",
         ],
         to_cells=lambda r: [
             r["project_name"],
@@ -1106,9 +1163,17 @@ def _render_version_deps(  # noqa: PLR0913
 
     if output_format == "json":
         payload, fn = version_dependencies_json(
-            dependencies, project_name, resolved_version, internal_only, max_depth,
-            is_semver_compliant, latest_version, len(non_compliant_versions),
-            unique_dependencies, direct_deps, max_depth_reached,
+            dependencies,
+            project_name,
+            resolved_version,
+            internal_only,
+            max_depth,
+            is_semver_compliant,
+            latest_version,
+            len(non_compliant_versions),
+            unique_dependencies,
+            direct_deps,
+            max_depth_reached,
         )
         meta = {k: v for k, v in payload.items() if k != "data"}
         return stream_json_response(meta, iter(payload.get("data", [])), fn)
@@ -1189,13 +1254,17 @@ def dependants_report(
         format: 'excel' or 'json' to download (default: html)
         max_depth: Maximum traversal depth
             (default: 50, max: 100)
-        internal_only: Set to 'true' to show only
-            internal-labeled nodes
+        internal_only: 'true' (default) for internal-labeled nodes only;
+            'false' for all projects
+        version_scope: 'latest' (default), 'latest_minor' or 'all'; selects
+            the listed dependants (the walk visits every version)
         longest_only: Set to 'false' to show all paths
             (default: true, shows only longest)
 
     Returns:
-        HTML table, Excel download, or JSON
+        HTML table, Excel download, or JSON. Each dependant carries
+        ``latest_status``: whether its project's latest release still depends
+        on the target.
     """
     if not validate_project_name(
         project_name,
@@ -1211,9 +1280,10 @@ def dependants_report(
     max_depth = validate_max_depth(
         request.args.get("max_depth", type=int),
     )
-    internal_only = validate_boolean(
-        request.args.get("internal_only"),
-    )
+    scope = parse_scope_args(request.args)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
     project_group = validate_project_group(
         request.args.get("project_group"),
     )
@@ -1267,7 +1337,9 @@ def dependants_report(
         longest_only,
         project_group=project_group,
         name=name,
+        version_scope=scope.version_scope,
     )
+    flags_complete = bool(service.version_flags_complete())
 
     if output_format == "excel":
         safe_n = project_name.replace("/", "_").replace(":", "_")
@@ -1285,6 +1357,8 @@ def dependants_report(
             "Max Path Edges",
             "Path Count",
             "Labels",
+            "Latest Version",
+            "Latest Release Status",
         ]
         main_rows = [
             [
@@ -1294,6 +1368,8 @@ def dependants_report(
                 d.get("max_path_edges", 0),
                 d.get("path_count", 0),
                 ", ".join(d.get("labels", [])),
+                d.get("latest_version") or "",
+                STATUS_LABELS.get(d.get("latest_status") or "", ""),
             ]
             for d in _deps
         ]
@@ -1316,6 +1392,9 @@ def dependants_report(
             ["Max Partition (Longest Path)", _stats.get("max_partition", 0)],
             ["Unique Projects", _stats.get("unique_projects", 0)],
             ["Path Mode", "Longest only" if longest_only else "All paths"],
+            ["Filter Mode", "Internal Only" if internal_only else "All"],
+            ["Version Scope", scope.label],
+            ["Version Flags Complete", "Yes" if flags_complete else "No"],
         ]
         sheets = [
             SheetSpec(title="Dependants", headers=main_headers, rows=main_rows),
@@ -1329,9 +1408,18 @@ def dependants_report(
         return stream_multi_sheet_workbook_response(sheets, fn)
 
     if output_format == "json":
-        payload, fn = dependants_json(report_data, internal_only, longest_only, project_name, version_name)
+        payload, fn = dependants_json(
+            report_data,
+            internal_only,
+            longest_only,
+            project_name,
+            version_name,
+            scope_meta=scope.meta(flags_complete),
+        )
         meta = {k: v for k, v in payload.items() if k != "dependants"}
-        return stream_json_response(meta, iter(report_data.get("dependants", [])), fn, data_key="dependants")
+        return stream_json_response(
+            meta, iter(report_data.get("dependants", [])), fn, data_key="dependants"
+        )
 
     # HTML — custom dependants template
     base_url = f"/reports/dependants/{project_name}/{version_name}"
@@ -1343,6 +1431,8 @@ def dependants_report(
         project_name=project_name,
         version_name=version_name,
         internal_only=internal_only,
+        version_scope=scope.version_scope,
+        version_flags_complete=flags_complete,
         longest_only=longest_only,
         excel_url=build_url_with_params(
             base_url,
@@ -1351,6 +1441,8 @@ def dependants_report(
             internal_only=internal_only,
             longest_only=longest_only,
             name=name,
+            version_scope=scope.version_scope,
+            internal_only_default=True,
         ),
         json_url=build_url_with_params(
             base_url,
@@ -1359,6 +1451,8 @@ def dependants_report(
             internal_only=internal_only,
             longest_only=longest_only,
             name=name,
+            version_scope=scope.version_scope,
+            internal_only_default=True,
         ),
         total_dependants=stats.get(
             "total_dependants",
@@ -1401,8 +1495,9 @@ def _purl_redirect(
 
     target = url_for(endpoint, **kwargs)  # type: ignore[arg-type]
     if params:
-        qs = "&".join(f"{k}={v}" for k, v in params.items())
-        target = f"{target}?{qs}"
+        # urlencode so a value containing & or = cannot add or change
+        # parameters on the redirect target.
+        target = f"{target}?{urlencode(params)}"
 
     return redirect(target, code=307)
 
@@ -1481,9 +1576,16 @@ def _bipartite_report_impl(
     project_name: str,
     project_group: str | None = None,
 ) -> ResponseReturnValue:
-    """Tabular bipartite report: dependants vs. target-version recency."""
+    """Tabular bipartite report: dependants vs. target-version recency.
+
+    ``version_scope`` (default ``latest``) selects the dependant versions
+    listed (design §9, R2); ``recency`` still classifies the target version.
+    """
     output_format = validate_format(request.args.get("format"))
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args, default_internal_only=False)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
     name = validate_search_term(request.args.get("name"))
     name_lower = name.lower() if name else None
     recency = request.args.get("recency")
@@ -1496,7 +1598,9 @@ def _bipartite_report_impl(
     recent_set = {v for v in (latest, prev) if v}
 
     enriched: list[dict[str, Any]] = []
-    for r in service.get_direct_dependants(project_name, internal_only=internal_only):
+    for r in service.get_direct_dependants(
+        project_name, internal_only=internal_only, version_scope=scope.version_scope
+    ):
         dependant_project = r.get("dependant_project")
         if name_lower and name_lower not in (dependant_project or "").lower():
             continue
@@ -1542,14 +1646,18 @@ def _bipartite_report_impl(
         fetch_page=fetch_page,
         count=lambda: total,
         headers=[
-            "Target Project", "Target Version", "Is Latest",
-            "Is Latest-or-(Latest-1)", "Dependant Project", "Dependant Version",
+            "Target Project",
+            "Target Version",
+            "Is Latest",
+            "Is Latest-or-(Latest-1)",
+            "Dependant Project",
+            "Dependant Version",
         ],
         to_cells=to_cells,
         to_export_cells=to_cells,
-        title=f"Bipartite Dependants: {project_name}",
+        title=f"Bipartite Dependants: {project_name} (dependants: {scope.label.lower()})",
         base_url=base_url,
-        params={"internal_only": internal_only, "recency": recency, "name": name},
+        params={**scope.url_params(), "recency": recency, "name": name},
         filename_stem=f"bipartite_{project_name}",
         report_type="bipartite",
         schema_url="/schemas/bipartite",
@@ -1566,9 +1674,15 @@ def _bipartite_report_impl(
         json_meta={
             "project_name": project_name,
             "filter": "internal_only" if internal_only else "all",
+            **scope.meta(bool(service.version_flags_complete())),
         },
         internal_only=internal_only,
-        extra_context={"show_name_search": True, "name_search": name},
+        extra_context={
+            "show_name_search": True,
+            "name_search": name,
+            "version_scope": scope.version_scope,
+            "version_flags_complete": bool(service.version_flags_complete()),
+        },
     )
 
 
@@ -1619,18 +1733,24 @@ def unreleased_in_prod() -> Response | tuple[Response, int]:
         internal_only: 'true' to restrict to internal-labeled nodes
         page / page_size: Pagination (page_size 1..1000, default 100)
         all: 'true' to lift the total cap (exports stream the full set)
+        version_scope: 'latest' (default), 'latest_minor' or 'all'; applied
+            to the application version (design §9, R2)
 
     Returns:
         Paged HTML table, streamed Excel download, or streamed JSON
     """
     output_format = validate_format(request.args.get("format"))
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args, default_internal_only=False)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
+    version_scope = scope.version_scope
     req = parse_pagination()
     service = get_falkordb_service()
 
     def fetch_page(offset: int, limit: int) -> list[dict]:
         return service.get_unreleased_in_production(
-            internal_only=internal_only, limit=limit, offset=offset
+            internal_only=internal_only, limit=limit, offset=offset, version_scope=version_scope
         )
 
     def to_cells(r: dict) -> list:
@@ -1652,50 +1772,185 @@ def unreleased_in_prod() -> Response | tuple[Response, int]:
         req=req,
         output_format=output_format,
         fetch_page=fetch_page,
-        count=lambda: service.count_unreleased_in_production(internal_only=internal_only),
+        count=lambda: service.count_unreleased_in_production(
+            internal_only=internal_only, version_scope=version_scope
+        ),
         headers=[
-            "Application", "Application Version", "Dependency",
-            "Dependency Version", "Reason",
+            "Application",
+            "Application Version",
+            "Dependency",
+            "Dependency Version",
+            "Reason",
         ],
         to_cells=to_cells,
-        title=get_internal_title("Unreleased Dependencies In Production", internal_only),
+        title=(
+            f"{get_internal_title('Unreleased Dependencies In Production', internal_only)}"
+            f" ({scope.label.lower()})"
+        ),
         base_url="/reports/unreleased-in-prod",
-        params={"internal_only": "true"} if internal_only else {},
+        params=scope.url_params(),
         filename_stem="unreleased_in_prod",
         report_type="unreleased-in-prod",
         schema_url="/schemas/unreleased-in-prod",
         stats_builder=stats_builder,
         json_stats_builder=json_stats_builder,
+        json_meta=scope.meta(bool(service.version_flags_complete())),
         internal_only=internal_only,
+        extra_context={
+            "version_scope": version_scope,
+            "version_flags_complete": bool(service.version_flags_complete()),
+        },
     )
 
 
 # ------------------------------------------------------------------
-# Dependency-freshness fleet report (Phase 7 gap #1)
+# Dependency freshness (docs/design/dependency-freshness-upstream.md §4.5)
 # ------------------------------------------------------------------
 
 
 @bp.route("/dependency-freshness")
 @auth_required
 def dependency_freshness() -> Response | tuple[Response, int]:
-    """Fleet-wide dependency freshness ranked by fan-in.
+    """Dependency freshness against the upstream latest release.
 
-    One row per dependency library: how many consumers are on the latest /
-    latest-1 version versus stale, so upgrade campaigns can target the
-    highest-impact stale libraries first.
+    ``scope=latest`` (default) or ``latest_minor``: one row per (latest
+    release of an internal project, direct dependency version), with the
+    upstream latest (deps.dev for external libraries, the latest ingested
+    release for internal ones), a status, the gap and how far behind, plus a
+    per-library summary. ``scope=all``: the earlier fleet view, one row per
+    library (group and name) with consumers on latest / latest-1 / stale.
 
     Query Parameters:
-        format: 'excel' or 'json' to download (default: html)
-        internal_only: 'true' to restrict to internal-labeled nodes
-        page / page_size: Pagination (page_size 1..1000, default 100)
-        all: 'true' to lift the total cap (exports stream the full set)
+        scope: ``latest`` (default), ``latest_minor`` or ``all``.
+        consumer_type: ``any`` (default) or ``application`` (latest scopes).
+        library: Library-name glob with ``*`` (latest scopes).
+        status: ``on_latest``, ``behind``, ``ahead``, ``deprecated`` or
+            ``unknown`` (latest scopes).
+        gap: ``major``, ``minor`` or ``patch`` (latest scopes; behind rows).
+        internal_only: ``true`` / ``false`` (default), ``scope=all`` only:
+            both ends internal.
+        format: ``excel`` or ``json`` to download (default: html).
+        page / page_size: Row pagination (page_size 1..1000, default 100).
+        summary_page: Summary pagination (latest scopes, HTML).
 
     Returns:
-        Paged HTML table, streamed Excel download, or streamed JSON
+        Paged HTML, streamed Excel, or streamed JSON; 400 with a fixed
+        message for an invalid value.
     """
     output_format = validate_format(request.args.get("format"))
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = validate_version_scope(request.args.get("scope"), default=VERSION_SCOPE_LATEST)
+    if scope is None:
+        return freshness.bad_request("Invalid scope; use latest, latest_minor or all")
     req = parse_pagination()
+    if scope == VERSION_SCOPE_ALL:
+        internal_only = parse_tristate_boolean(request.args.get("internal_only"), False)
+        if internal_only is None:
+            return freshness.bad_request("Invalid internal_only; use true or false")
+        return _dependency_freshness_all(req, output_format, internal_only)
+    parsed = freshness.parse_freshness_args(request.args, scope, upstream_latest_ttl_seconds())
+    if not isinstance(parsed, freshness.FreshnessArgs):
+        return parsed
+    return _dependency_freshness_latest(req, output_format, parsed)
+
+
+def _dependency_freshness_latest(
+    req: PageRequest, output_format: str, args: "freshness.FreshnessArgs"
+) -> Response | tuple[Response, int]:
+    """Latest scopes: rows, summary and totals (design §4.5)."""
+    # Precomputed rows when a usable generation exists, else the live query
+    # (design §15); one reader per request, so every query of the request
+    # reads the same generation.
+    reader = get_falkordb_service().dependency_freshness_report_reader()
+    query = args.query
+    source = reader.source(query)
+    base_url = "/reports/dependency-freshness"
+    params = {**args.url_params(), "summary_page": args.summary_page}
+    totals_cache: dict[str, dict[str, int]] = {}
+
+    def totals() -> dict[str, int]:
+        # One aggregate serves the pager count, the stats and the JSON totals.
+        if "totals" not in totals_cache:
+            totals_cache["totals"] = reader.totals(query)
+        return totals_cache["totals"]
+
+    def page_context(_page: list[dict]) -> dict:
+        summary_total = int(totals().get("libraries") or 0)
+        offset = min((args.summary_page - 1) * req.page_size, MAX_RESULT_WINDOW)
+        summary = reader.summary(query, offset, req.page_size)
+        return {
+            "summary_headers": freshness.SUMMARY_HEADERS,
+            "summary_rows": [freshness.summary_html_cells(r) for r in summary],
+            "summary_pagination": freshness.summary_page_view(
+                req, args.summary_page, summary_total, base_url, args.url_params()
+            ),
+        }
+
+    def stats_builder(_total: int) -> dict:
+        stats = freshness.stats_from_totals(totals(), query.ttl_seconds)
+        stats.update(freshness.source_stats(source))
+        if output_format == "excel":
+            stats["Export row order"] = freshness.ROW_ORDER_NOTE
+        return stats
+
+    json_meta: dict[str, Any] = {}
+    if output_format == "json":
+        json_meta = {
+            "scope": query.version_scope,
+            "consumer_type": args.consumer_type,
+            "filters": query.filters(),
+            "row_order": freshness.ROW_ORDER_NOTE,
+            "upstream_ttl_seconds": query.ttl_seconds,
+            "precomputed": source.as_meta(),
+            "totals": totals(),
+        }
+
+    release = "latest minor release" if query.version_scope == "latest_minor" else "latest release"
+    consumers = "applications" if query.application_only else "internal projects"
+    title = f"Dependency Freshness: {consumers}, {release}, vs upstream latest"
+    return render_paged_report(
+        req=req,
+        output_format=output_format,
+        fetch_page=lambda offset, limit: reader.rows(query, offset, limit),
+        count=lambda: totals().get("rows", 0),
+        headers=freshness.HTML_HEADERS,
+        to_cells=freshness.html_cells,
+        to_export_cells=freshness.export_cells,
+        export_headers=freshness.EXPORT_HEADERS,
+        to_json_row=freshness.json_row,
+        export_pages=lambda: reader.iter_row_pages(query),
+        extra_tables=[
+            ExtraTable(
+                sheet_title="Library summary",
+                json_key="summary",
+                headers=freshness.SUMMARY_EXPORT_HEADERS,
+                to_cells=freshness.summary_export_cells,
+                pages=lambda: reader.iter_summary_pages(query),
+            )
+        ],
+        title=title,
+        base_url=base_url,
+        params=params,
+        filename_stem="dependency_freshness",
+        report_type="dependency-freshness-v2",
+        schema_url="/schemas/dependency-freshness-v2",
+        stats_builder=stats_builder,
+        json_stats_builder=lambda total: {"rows": total},
+        json_meta=json_meta,
+        template="dependency_freshness.html",
+        page_context_fn=page_context,
+        extra_context={
+            "base_url": base_url,
+            "filters": args.url_params(),
+            "limitations": freshness.LIMITATIONS,
+            "source_note": freshness.source_note(source),
+        },
+    )
+
+
+def _dependency_freshness_all(
+    req: PageRequest, output_format: str, internal_only: bool
+) -> Response | tuple[Response, int]:
+    """``scope=all``: the fleet view, libraries by group and name (design §4.5)."""
     service = get_falkordb_service()
 
     def fetch_page(offset: int, limit: int) -> list[dict]:
@@ -1705,6 +1960,7 @@ def dependency_freshness() -> Response | tuple[Response, int]:
 
     def to_cells(r: dict) -> list:
         return [
+            r.get("project_group", ""),
             r["target_project"],
             r["latest"],
             r["prev"],
@@ -1721,23 +1977,34 @@ def dependency_freshness() -> Response | tuple[Response, int]:
     def json_stats_builder(total: int) -> dict:
         return {"libraries": total}
 
+    params: dict[str, Any] = {"scope": VERSION_SCOPE_ALL}
+    if internal_only:
+        params["internal_only"] = "true"
     return render_paged_report(
         req=req,
         output_format=output_format,
         fetch_page=fetch_page,
         count=lambda: service.count_dependency_freshness(internal_only=internal_only),
         headers=[
-            "Target Project", "Latest", "Latest-1", "Consumers",
-            "On Latest", "On Latest-or-(Latest-1)", "Stale", "% Stale",
+            "Group",
+            "Target Project",
+            "Latest",
+            "Latest-1",
+            "Consumers",
+            "On Latest",
+            "On Latest-or-(Latest-1)",
+            "Stale",
+            "% Stale",
         ],
         to_cells=to_cells,
-        title=get_internal_title("Dependency Freshness (Fleet)", internal_only),
+        title=get_internal_title("Dependency Freshness (Fleet, all versions)", internal_only),
         base_url="/reports/dependency-freshness",
-        params={"internal_only": "true"} if internal_only else {},
+        params=params,
         filename_stem="dependency_freshness",
         report_type="dependency-freshness",
         schema_url="/schemas/dependency-freshness",
         stats_builder=stats_builder,
         json_stats_builder=json_stats_builder,
+        json_meta={"scope": VERSION_SCOPE_ALL, "internal_only": internal_only},
         internal_only=internal_only,
     )

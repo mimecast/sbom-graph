@@ -1,0 +1,17 @@
+## 13. Assumptions & Limitations
+
+- Reflects the repository at commit `102f90a` plus the working tree of 2026-12-31; status values are point-in-time, and no tracking issues exist yet for the open items.
+- Docs-read vs code-read: findings were confirmed against code and chart except D5 and the server-side cap in D4, which are tagged "if present"; a code pass over `routes/reports/` and `trust-check` would confirm them. O3 is tagged "if present" because CI may live outside the repository.
+- CVE counts in §8.2 are carried from v1 and were not re-queried; the Sonatype IQ scan is authoritative.
+- Roots of trust assumed: the Kubernetes control plane, etcd encryption, the container registry, the node OS and the LDAP directory are operator-provided and trusted; Sonatype IQ is trusted to send authentic webhooks and SBOMs.
+- Threat-model stance: an attacker may hold a valid user account, may compromise one pod in the namespace, and may reach the API Service from inside the cluster.
+- The candidate register (`threat-model-candidates/`) was walked against the §3 architecture map and `threat-model-abuse-cases.md`, and validated with the threat-modeling 8.3.0 `check_candidates.py` (0 FAIL, 0 WARN). The deliverable was validated with `check_deliverable.py --candidates`.
+- GitHub organisation and repository settings (branch protection, deploy keys, apps, audit log, member MFA) were not available. The SF-VC rows that depend on them are recorded as not in scope, and should be re-walked with an organisation owner.
+- E1 in v2.0 was wrong: it claimed a `good` annotation passes the gate. `check_policy` was re-read for v3.0 and ignores `good`. The correction is recorded in §1.
+- v3.2 (2026-12-30) was written while other work was still changing the tree. Statuses are as read at that time. I15, D16 and D20 are recorded as in progress and were not verified. D18 was read from the code and not run. The "purl-prefix integrity fix" named in the session's notes could not be matched to a change in the tree and is not recorded. T18–T22 rest on lead verification and on the ingest authorisation design's three reviews, which ran probes on FalkorDB v4.24.1 containers. None of the design's performance figures are measured.
+- v3.3 (2026-12-31) records the identity-text work and verifies the fixes v3.2 left in progress. I15, D16, D18 and D20 were verified by reading the code and by their tests, which passed in the final gates of 2026-12-31 against a real FalkorDB v4.24.1. T28–T36, D21 and P3 rest on that work's tests and on an independent review (verdict "not ready", then "ready" on re-check). T29's residual (past mis-merges) is not accepted: no maintainer has signed it off. **The v3.3 additions have not been through a validation session**: the only session in Appendix G covered v2.0. They are the author's and the reviewer agent's analysis, not yet walked through with the team. The FalkorDB defects in T28 were observed on v4.24.1 only and were not reported upstream. actionlint was not run in the final gates (not installed).
+- Not legal advice; the GDPR basis, the CRA position and the SSPL constraint in O4 should be confirmed with counsel.
+- **Next iteration:** re-run after the launch gates in §10 close, or before any external-facing deployment, with access to the operator's cluster baseline (admission, etcd encryption, audit pipeline) and the CI system, if one exists outside this repository.
+
+---
+

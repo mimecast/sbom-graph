@@ -50,6 +50,39 @@ class TestSourceRepoPackages:
         assert data["packages"] == mock_packages
         assert data["count"] == 1
 
+    # Requirement (2026-12-30): optional latest-only listing; default unchanged.
+    def _get(self, client, **query):
+        with patch("sbom_graph_api.routes.api_v1.get_falkordb_service") as mock_get_svc:
+            mock_svc = MagicMock()
+            mock_svc.get_packages_by_source_repo.return_value = []
+            mock_get_svc.return_value = mock_svc
+            response = client.get(
+                "/api/v1/source/packages",
+                query_string={"repo_url": "https://github.com/org/repo", **query},
+            )
+        return response, mock_svc
+
+    def test_default_scope_is_all(self, client):
+        response, svc = self._get(client)
+        assert response.status_code == 200
+        assert response.get_json()["version_scope"] == "all"
+        assert svc.get_packages_by_source_repo.call_args.kwargs["version_scope"] == "all"
+
+    def test_latest_scope_is_passed_through(self, client):
+        response, svc = self._get(client, version_scope="LATEST")
+        assert response.get_json()["version_scope"] == "latest"
+        assert svc.get_packages_by_source_repo.call_args.kwargs["version_scope"] == "latest"
+
+    def test_latest_only_alias(self, client):
+        _, svc = self._get(client, latest_only="true")
+        assert svc.get_packages_by_source_repo.call_args.kwargs["version_scope"] == "latest"
+
+    def test_invalid_scope_is_a_fixed_400(self, client):
+        response, svc = self._get(client, version_scope="<b>newest</b>")
+        assert response.status_code == 400
+        assert "<b>" not in response.get_data(as_text=True)
+        svc.get_packages_by_source_repo.assert_not_called()
+
 
 class TestSourceRepoVulnerabilities:
     """Tests for GET /api/v1/source/vulnerabilities."""

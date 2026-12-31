@@ -18,6 +18,8 @@
             <span class="toggle-status" id="toggleStatus">{{ 'Internal Only' if internal_only else 'All projects' }}</span>
         </div>
 
+        {% include '_version_scope.html' %}
+
         {% if extra_toggles %}
         {% for toggle in extra_toggles %}
         <div class="toggle-container">
@@ -101,7 +103,7 @@
             if (isChecked) {
                 currentUrl.searchParams.set('internal_only', 'true');
             } else {
-                currentUrl.searchParams.delete('internal_only');
+                currentUrl.searchParams.set('internal_only', 'false');
             }
 
             // Reload page with new parameter

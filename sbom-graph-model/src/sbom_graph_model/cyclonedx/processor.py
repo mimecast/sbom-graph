@@ -9,9 +9,17 @@ dependencies, and vulnerabilities.
 import logging
 import operator
 from functools import reduce
-from typing import Optional
 
-from ..model import Defect, License, Project, ProjectType, Version, VersionDefect
+from ..identity_text import IdentityTypeError, coerce_identity
+from ..model import (
+    Defect,
+    License,
+    Project,
+    ProjectType,
+    SbomDependencyGraph,
+    Version,
+    VersionDefect,
+)
 from ..persistence import Persistence
 from ..vcs import parse_repo_url
 
@@ -43,6 +51,9 @@ class CycloneDXProcessor:
             persistence: The Persistence instance to use for database operations.
         """
         self.persistence = persistence
+        #: Set by :meth:`process_cyclone_dx_json`: whether the document
+        #: carried a dependency graph for its root, for the SBOMRecord.
+        self.dependency_graph: SbomDependencyGraph | None = None
 
     @staticmethod
     def _validate_cyclonedx_structure(json_data: dict) -> None:
@@ -94,9 +105,7 @@ class CycloneDXProcessor:
             ("vulnerabilities", list),
         ]:
             present = section in json_data
-            wrong_type = present and not isinstance(
-                json_data[section], expected_type
-            )
+            wrong_type = present and not isinstance(json_data[section], expected_type)
             if wrong_type:
                 raise CycloneDXValidationError(
                     f"'{section}' must be a {expected_type.__name__}"
@@ -133,9 +142,9 @@ class CycloneDXProcessor:
         """
         logger.debug("Looking for property %s in %s", property_name, properties)
         for prop in properties:
-            if prop['name'] == property_name:
-                return prop['value']
-        return ''
+            if prop["name"] == property_name:
+                return prop["value"]
+        return ""
 
     @staticmethod
     def parse_application_from_cyclone_dx(
@@ -143,7 +152,7 @@ class CycloneDXProcessor:
         public_app_id: str,
         scan_id: str,
         metadata_json: dict,
-        gitlab_project_url: Optional[str] = None,
+        gitlab_project_url: str | None = None,
     ) -> tuple[str, tuple[Project, Version]]:
         """Parse CycloneDX data for the scanned application.
 
@@ -158,33 +167,43 @@ class CycloneDXProcessor:
 
         Returns:
             Tuple of (bom-ref, (Project, Version)).
+
+        Raises:
+            IdentityTypeError: an identity value (name, group, version, purl)
+                is not text or a number (review M2).
         """
-        component = metadata_json['component']
+        component = metadata_json["component"]
 
         application = Project()
         application.application_id = app_id
         application.public_app_id = public_app_id
-        application.name = component.get('name')
-        application.group = component.get('group')
-        raw_type = component.get('type')
+        # Identity text in its stored form (identity_text): a blank group is
+        # no group, and padding is stripped.
+        # coerce_identity (review M2): a number is its text; another type
+        # raises IdentityTypeError, which the caller turns into a refusal.
+        application.name = coerce_identity(component.get("name"))
+        application.group = coerce_identity(component.get("group"))
+        raw_type = component.get("type")
         if raw_type is not None:
             application.type = (
                 ProjectType.Application
-                if str(raw_type).lower() == 'application'
+                if str(raw_type).lower() == "application"
                 else ProjectType.Library
             )
-        application.purl = component.get('purl')
+        application.purl = coerce_identity(component.get("purl"))
         application.repo = gitlab_project_url
-        application.licenses = (
-            CycloneDXProcessor.parse_licenses_from_component(component)
+        application.licenses = CycloneDXProcessor.parse_licenses_from_component(
+            component
         )
 
         version = Version()
         version.scan_id = scan_id
         version.project = application
-        version.version = component.get('version', "UNKNOWN")
+        # A blank version is a missing one.
+        root_version = coerce_identity(component.get("version"))
+        version.version = "UNKNOWN" if root_version is None else root_version
         version.sbom_format = "cyclonedx"
-        ref = component.get('bom-ref')
+        ref = component.get("bom-ref")
 
         return ref, (application, version)
 
@@ -203,25 +222,31 @@ class CycloneDXProcessor:
 
         Returns:
             Tuple of (Project, Version).
+
+        Raises:
+            IdentityTypeError: an identity value (name, group, version, purl)
+                is not text or a number (review M2); the caller skips the
+                component.
         """
         project = Project()
-        project.name = json_component.get('name')
-        project.group = json_component.get('group')
-        raw_type = json_component.get('type')
+        # Identity text in its stored form (identity_text, review M2).
+        project.name = coerce_identity(json_component.get("name"))
+        project.group = coerce_identity(json_component.get("group"))
+        raw_type = json_component.get("type")
         if raw_type is not None:
             project.type = (
                 ProjectType.Application
-                if str(raw_type).lower() == 'application'
+                if str(raw_type).lower() == "application"
                 else ProjectType.Library
             )
-        project.purl = json_component.get('purl')
-        project.licenses = (
-            CycloneDXProcessor.parse_licenses_from_component(json_component)
+        project.purl = coerce_identity(json_component.get("purl"))
+        project.licenses = CycloneDXProcessor.parse_licenses_from_component(
+            json_component
         )
 
         version = Version()
         version.project = project
-        version.version = json_component.get('version')
+        version.version = coerce_identity(json_component.get("version"))
         version.scan_id = scan_id
         version.sbom_format = "cyclonedx"
 
@@ -253,12 +278,18 @@ class CycloneDXProcessor:
                 continue
 
             lic = License()
-            spdx_id = lic_obj.get("id")
+            # Keys in their stored form (decision F2): a blank one is none.
+            try:
+                spdx_id = coerce_identity(lic_obj.get("id"))
+                name = coerce_identity(lic_obj.get("name", ""))
+            except IdentityTypeError as exc:
+                # Review M2: skip this licence; the type only, not the value.
+                logger.warning("Skipping CycloneDX licence: %s", exc)
+                continue
             if spdx_id:
                 lic.spdx_id = spdx_id
                 lic.name = spdx_id
             else:
-                name = lic_obj.get("name", "")
                 if name:
                     lic.spdx_id = name
                     lic.name = name
@@ -271,7 +302,7 @@ class CycloneDXProcessor:
         return licenses
 
     @staticmethod
-    def extract_vcs_url_from_component(component: dict) -> Optional[str]:
+    def extract_vcs_url_from_component(component: dict) -> str | None:
         """Extract a VCS repository URL from CycloneDX externalReferences.
 
         Looks for ``externalReferences`` entries with ``type`` equal to
@@ -290,13 +321,18 @@ class CycloneDXProcessor:
             if not isinstance(ref, dict):
                 continue
             if ref.get("type") == "vcs":
-                url = ref.get("url", "")
+                # The stored form of the SourceRepository key (decision F2).
+                try:
+                    url = coerce_identity(ref.get("url", ""))
+                except IdentityTypeError as exc:
+                    logger.warning("Skipping CycloneDX VCS reference: %s", exc)
+                    continue
                 if url:
                     return url
         return None
 
     @staticmethod
-    def _parse_repo_url(url: str) -> dict[str, Optional[str]]:
+    def _parse_repo_url(url: str) -> dict[str, str | None]:
         """Parse a repository URL into namespace, name, and vcs_type."""
         return parse_repo_url(url)
 
@@ -315,17 +351,22 @@ class CycloneDXProcessor:
         Returns:
             A Defect object, or ``None`` if the entry has no ``id``.
         """
-        defect_id = cyclone_dx_json.get('id')
+        # The stored form of the Defect key (decision F2): a blank id is none.
+        try:
+            defect_id = coerce_identity(cyclone_dx_json.get("id"))
+        except IdentityTypeError as exc:
+            logger.warning("Skipping CycloneDX vulnerability: %s", exc)
+            return None
         if not defect_id:
             logger.warning("Skipping CycloneDX vulnerability with no id")
             return None
 
         defect = Defect()
         defect.id = defect_id
-        source = cyclone_dx_json.get('source') or {}
-        defect.source = (source.get('name', ''), source.get('url', ''))
+        source = cyclone_dx_json.get("source") or {}
+        defect.source = (source.get("name", ""), source.get("url", ""))
 
-        ratings = cyclone_dx_json.get('ratings') or []
+        ratings = cyclone_dx_json.get("ratings") or []
         if len(ratings) > 1:
             logger.warning(
                 "CycloneDX vulnerability %s has %d ratings; using the first",
@@ -333,10 +374,10 @@ class CycloneDXProcessor:
                 len(ratings),
             )
         first_rating = ratings[0] if ratings and isinstance(ratings[0], dict) else {}
-        defect.severity = first_rating.get('severity')
-        defect.cwes = cyclone_dx_json.get('cwes', [])
-        defect.cvss = first_rating.get('score')
-        defect.cvss_string = first_rating.get('vector')
+        defect.severity = first_rating.get("severity")
+        defect.cwes = cyclone_dx_json.get("cwes", [])
+        defect.cvss = first_rating.get("score")
+        defect.cvss_string = first_rating.get("vector")
 
         return defect
 
@@ -356,7 +397,7 @@ class CycloneDXProcessor:
         """
         result = []
         for entry in cyclone_dx_json:
-            ref = entry.get('ref')
+            ref = entry.get("ref")
             if ref and ref in projects:
                 result.append(projects[ref][1])
             else:
@@ -367,7 +408,7 @@ class CycloneDXProcessor:
         self,
         app_id: str,
         public_app_id: str,
-        gitlab_project_url: Optional[str],
+        gitlab_project_url: str | None,
         json_data: dict,
     ) -> tuple[
         dict[str, tuple[Project, Version]],
@@ -394,8 +435,8 @@ class CycloneDXProcessor:
         self._validate_cyclonedx_structure(json_data)
 
         scan_id = self._get_property_value(
-            json_data.get('metadata', {}).get('properties', []),
-            'Scan ID',
+            json_data.get("metadata", {}).get("properties", []),
+            "Scan ID",
         )
 
         projects: dict[str, tuple[Project, Version]] = {}
@@ -403,45 +444,78 @@ class CycloneDXProcessor:
         defects: dict[str, Defect] = {}
 
         # Parse components
-        if 'components' in json_data:
-            projects.update({
-                comp['bom-ref']: self.parse_component_from_cyclone_dx(
+        for comp in json_data.get("components", []):
+            try:
+                projects[comp["bom-ref"]] = self.parse_component_from_cyclone_dx(
                     comp, scan_id
                 )
-                for comp in json_data['components']
-            })
+            except IdentityTypeError as exc:
+                # Review M2: skipped, not stored with a field dropped (that
+                # would be another package's identity). The type only.
+                logger.warning("Skipping CycloneDX component: %s", exc)
 
-        # Parse dependencies
-        if 'dependencies' in json_data:
-            dependency_versions.update({
-                project_deps['ref']: set(project_deps['dependsOn'])
-                for project_deps in json_data['dependencies']
-            })
+        # Parse dependencies. An entry without ``dependsOn`` is a leaf (valid
+        # CycloneDX); before 2026-12-30 it raised KeyError and failed the
+        # ingest. Entries that are not objects or have no ``ref`` are skipped,
+        # and a non-list ``dependsOn`` counts as empty.
+        for project_deps in json_data.get("dependencies", []):
+            if not isinstance(project_deps, dict):
+                continue
+            ref = project_deps.get("ref")
+            if not isinstance(ref, str):
+                continue
+            depends_on = project_deps.get("dependsOn")
+            children = depends_on if isinstance(depends_on, list) else []
+            dependency_versions.setdefault(ref, set()).update(
+                c for c in children if isinstance(c, str)
+            )
 
         # Parse vulnerabilities
-        if 'vulnerabilities' in json_data:
-            defects.update({
-                d.id: d
-                for vuln in json_data['vulnerabilities']
-                if (d := self.parse_defect_from_cyclone_dx(vuln)) is not None
-            })
+        if "vulnerabilities" in json_data:
+            defects.update(
+                {
+                    d.id: d
+                    for vuln in json_data["vulnerabilities"]
+                    if (d := self.parse_defect_from_cyclone_dx(vuln)) is not None
+                }
+            )
 
         # Parse application metadata
-        bom_ref, app_version_pair = self.parse_application_from_cyclone_dx(
-            app_id=app_id,
-            public_app_id=public_app_id,
-            scan_id=scan_id,
-            metadata_json=json_data['metadata'],
-            gitlab_project_url=gitlab_project_url,
-        )
+        try:
+            bom_ref, app_version_pair = self.parse_application_from_cyclone_dx(
+                app_id=app_id,
+                public_app_id=public_app_id,
+                scan_id=scan_id,
+                metadata_json=json_data["metadata"],
+                gitlab_project_url=gitlab_project_url,
+            )
+        except IdentityTypeError as exc:
+            # Review M2: the root has no usable identity. A fixed message
+            # naming the type only (CWE-209).
+            raise CycloneDXValidationError(
+                f"metadata.component has an identity value of an {exc}"
+            ) from None
 
         # Handle unlinked libraries
+        root_has_entry = bom_ref in dependency_versions
         dependency_versions_ref_set = set(dependency_versions.keys())
         dependency_versions_ref_set.update(
             reduce(operator.iconcat, dependency_versions.values(), [])
         )
         unlinked_libraries = set(projects.keys()).difference(
             dependency_versions_ref_set
+        )
+        # docs/design/dependency-freshness-upstream.md §4.5: unlinked
+        # components are attached to the root below, so they look direct.
+        # The record says so, for the report's direct_approximate flag.
+        app_project, app_version = app_version_pair
+        self.dependency_graph = SbomDependencyGraph(
+            root_purl=app_project.purl or None,
+            root_project_group=app_project.group or "",
+            root_project_name=app_project.name,
+            root_version=app_version.version,
+            unlinked_count=len(unlinked_libraries),
+            has_dependency_graph=root_has_entry and not unlinked_libraries,
         )
 
         if len(unlinked_libraries) > 0:
@@ -493,6 +567,7 @@ class CycloneDXProcessor:
                     project_group=project.group,
                     version_name=version.version or "",
                     spdx_id=lic.spdx_id,
+                    package_url=project.purl,
                 )
 
     def _persist_source_repos(
@@ -538,6 +613,7 @@ class CycloneDXProcessor:
                 project_group=project.group,
                 version_name=version.version or "",
                 repo_url=url,
+                package_url=project.purl,
             )
 
     def _persist_dependencies(
@@ -593,12 +669,16 @@ class CycloneDXProcessor:
         # Build version_defects mapping
         version_defects: dict[Defect, list[Version]] = {}
 
-        for vuln in json_data.get('vulnerabilities', []):
-            defect_id = vuln.get('id')
+        for vuln in json_data.get("vulnerabilities", []):
+            # The same stored form the defects are keyed by (decision F2).
+            try:
+                defect_id = coerce_identity(vuln.get("id"))
+            except IdentityTypeError:
+                continue  # skipped (and logged) when the defects were parsed
             if defect_id and defect_id in defects:
                 defect = defects[defect_id]
                 affected_versions = self._get_affects_list(
-                    vuln.get('affects', []),
+                    vuln.get("affects", []),
                     projects,
                 )
                 version_defects[defect] = affected_versions

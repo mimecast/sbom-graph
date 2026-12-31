@@ -255,9 +255,7 @@ class TestAsyncEnqueue:
                 job_id,
             ),
             patch("sbom_graph_api.routes.ingest.CycloneDXProcessor") as mock_proc,
-            patch(
-                "sbom_graph_api.routes.ingest.create_ingestion_persistence"
-            ) as mock_persist,
+            patch("sbom_graph_api.routes.ingest.create_ingestion_persistence") as mock_persist,
         ):
             response = client.post(
                 "/ingest/cyclonedx",
@@ -292,9 +290,7 @@ class TestSyncEscapeHatchAcceptance:
                 # we only care that the route entered ``_run_cyclonedx_inline``
                 # and not ``_enqueue_async``.
                 mock_proc = MagicMock()
-                mock_proc.process_cyclone_dx_json.side_effect = (
-                    CycloneDXValidationError("forced")
-                )
+                mock_proc.process_cyclone_dx_json.side_effect = CycloneDXValidationError("forced")
                 mock_cls.return_value = mock_proc
 
                 response = client.post(
@@ -304,8 +300,7 @@ class TestSyncEscapeHatchAcceptance:
                 )
 
             assert response.status_code == 422, (
-                f"sync={flag!r} did not dispatch to inline path "
-                f"(got {response.status_code})"
+                f"sync={flag!r} did not dispatch to inline path (got {response.status_code})"
             )
 
 

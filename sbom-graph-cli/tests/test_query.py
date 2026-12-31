@@ -240,3 +240,83 @@ def test_query_vulns_severity_styles() -> None:
         assert "MEDIUM" in result.output
         assert "LOW" in result.output
         assert "UNKNOWN" in result.output
+
+
+def _impact() -> dict:
+    return {
+        "direct_dependants": [
+            {
+                "project_name": "mid-lib",
+                "version": "1.0.0",
+                "via": ["log4j-core@2.14.1"],
+                "latest_status": "vulnerable_in_latest",
+            }
+        ],
+        "affected_applications": [
+            {
+                "project_name": "app-[bold]x",
+                "version": "2.0.0",
+                "path": ["app-x@2.0.0", "mid-lib@1.0.0", "log4j-core@2.14.1"],
+                "latest_status": "vulnerable_in_latest",
+            }
+        ],
+        "affected_versions": [],
+        "stats": {"truncated": True},
+    }
+
+
+def test_query_cve_impact_table(monkeypatch) -> None:
+    """query cve-impact prints both sections, escaped, and the truncation note."""
+    monkeypatch.setenv("COLUMNS", "250")
+    with patch("sbom_graph_cli.commands.query.SBOMGraphClient") as mock_cls:
+        mock_client = MagicMock()
+        mock_client.get_cve_impact.return_value = _impact()
+        mock_cls.return_value = mock_client
+        result = CliRunner().invoke(main, ["query", "cve-impact", "CVE-2021-44228"])
+        assert result.exit_code == 0, result.output
+        assert "mid-lib" in result.output
+        assert "app-[bold]x" in result.output  # markup is shown, not applied
+        assert "app-x@2.0.0 -> mid-lib@1.0.0 -> log4j-core@2.14.1" in result.output
+        # Requirement change (review finding MEDIUM 3, 2026-12-30): the walk
+        # also stops at an edge limit.
+        assert "depth, node or edge limit" in result.output
+        kwargs = mock_client.get_cve_impact.call_args.kwargs
+        assert kwargs == {"version_scope": None, "internal_only": None}
+
+
+def test_query_cve_impact_json_and_scope() -> None:
+    with patch("sbom_graph_cli.commands.query.SBOMGraphClient") as mock_cls:
+        mock_client = MagicMock()
+        mock_client.get_cve_impact.return_value = _impact()
+        mock_cls.return_value = mock_client
+        result = CliRunner().invoke(
+            main,
+            [
+                "--output",
+                "json",
+                "query",
+                "cve-impact",
+                "CVE-1",
+                "--version-scope",
+                "all",
+                "--all-projects",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert '"affected_applications"' in result.output
+        kwargs = mock_client.get_cve_impact.call_args.kwargs
+        assert kwargs == {"version_scope": "all", "internal_only": False}
+
+
+def test_query_cve_impact_warns_when_flags_are_stale() -> None:
+    """Review finding LOW 6: the CLI says when counts may be stale."""
+    with patch("sbom_graph_cli.commands.query.SBOMGraphClient") as mock_cls:
+        mock_client = MagicMock()
+        mock_client.get_cve_impact.return_value = {
+            **_impact(),
+            "version_flags_complete": False,
+        }
+        mock_cls.return_value = mock_client
+        result = CliRunner().invoke(main, ["query", "cve-impact", "CVE-1"])
+        assert result.exit_code == 0, result.output
+        assert "not up to date" in result.output

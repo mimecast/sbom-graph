@@ -384,11 +384,11 @@ FDB_POD=$(kubectl -n "$NS" get pod -l app.kubernetes.io/component=falkordb \
 
 kubectl -n "$NS" exec "$FDB_POD" -- sh -c '
   redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a "$FALKORDB_PASSWORD" \
+    -h 127.0.0.1 -p 6379 --user admin \
     GRAPH.QUERY acme-corp \
     "MATCH (d:Defect) RETURN count(DISTINCT d) AS distinct_defects" --no-raw
   redis-cli --tls --cacert /tls/ca.crt --cert /tls/client.crt --key /tls/client.key \
-    -h 127.0.0.1 -p 6379 -a "$FALKORDB_PASSWORD" \
+    -h 127.0.0.1 -p 6379 --user admin \
     GRAPH.QUERY acme-corp \
     "MATCH (v:Version)-[:VERSION_DEFECT]->(d:Defect) RETURN count(*) AS edges" --no-raw
 '

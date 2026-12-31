@@ -29,9 +29,9 @@ from typing import Any
 from urllib.parse import quote, unquote
 
 import httpx
-
 from sbom_graph_model import LicenseRiskCategory
 
+from . import outbound
 from .base import Certifier, Finding, FindingKind
 
 
@@ -46,7 +46,6 @@ def _cd_segment(segment: str) -> str:
     return quote(unquote(segment), safe="")
 
 
-
 logger = logging.getLogger(__name__)
 
 CLEARLY_DEFINED_API = "https://api.clearlydefined.io/definitions"
@@ -55,9 +54,7 @@ _PURL_RE = re.compile(
     r"^pkg:(?P<type>[^/]+)/(?:(?P<ns>[^/]+)/)?(?P<name>[^@]+)@(?P<version>.+)$"
 )
 
-_GOLANG_PURL_RE = re.compile(
-    r"^pkg:golang/(?P<path>.+)@(?P<version>.+)$"
-)
+_GOLANG_PURL_RE = re.compile(r"^pkg:golang/(?P<path>.+)@(?P<version>.+)$")
 
 _RISK_CATEGORIES: dict[str, str] = {
     "MIT": LicenseRiskCategory.PERMISSIVE,
@@ -104,6 +101,14 @@ class LicenseCertifier(Certifier):
         return "clearlydefined"
 
     def enrich(self, purl: str, *, client: httpx.Client) -> list[Finding]:
+        # Never name an internal package to ClearlyDefined; fails closed. Checked
+        # before the purl is parsed or logged: it may be the internal name.
+        if outbound.refuses_internal(purl):
+            logger.info(
+                "ClearlyDefined lookup skipped: internal package or rules unavailable"
+            )
+            return []
+
         coord = _purl_to_coordinates(purl)
         if coord is None:
             logger.warning(
@@ -147,7 +152,9 @@ def _golang_purl_to_coordinates(purl: str) -> str | None:
         namespace = "-"
         name = path
 
-    return f"go/golang/{_cd_segment(namespace)}/{_cd_segment(name)}/{_cd_segment(version)}"
+    return (
+        f"go/golang/{_cd_segment(namespace)}/{_cd_segment(name)}/{_cd_segment(version)}"
+    )
 
 
 def _purl_to_coordinates(purl: str) -> str | None:

@@ -6,20 +6,38 @@ AppSec data from a FalkorDB graph database.
 """
 
 import logging
+import os
 import re
-from datetime import datetime, timedelta, timezone
-from typing import Any, LiteralString, Optional, cast
+from datetime import UTC, datetime, timedelta
+from typing import Any, LiteralString, Self, cast
+
 from falkordb import FalkorDB, Graph
 
+from . import consumer_flags, direct_flags, version_flags
+from .falkordb_tls import hostname_check_kwargs
+from .identity_text import IdentityTypeError, coerce_identity, normalise_identity
 from .model import (
+    Defect,
     LicenseRiskCategory,
+    PolicyType,
     Project,
     ProjectType,
+    SbomDependencyGraph,
     Version,
-    Defect,
     VersionDefect,
-    PolicyType,
     VexStatus,
+)
+from .result_cap import (
+    DEFAULT_RESULT_CAP,
+    PAGE_ROWS,
+    check_result_cap,
+    result_cap_from_env,
+)
+from .upstream_key import (
+    identity_forms,
+    matches_internal_rules,
+    rule_matches,
+    upstream_key_for_purl,
 )
 
 logger = logging.getLogger(__name__)
@@ -59,32 +77,86 @@ _SBOM_GRAPH_CONFIG_ID_VALUE = "__sbom_graph__"
 INTERNAL_PREFIX_OVERLAY_PROP = "internal_prefixes_overlay"
 _MAX_INTERNAL_PREFIX_OVERLAY_CHARS = 16_384
 
-# Pre-built, fully-literal Cypher per internal-prefix field. Selecting a complete
-# query from this lookup table (rather than f-string-interpolating the column name)
-# keeps the property name out of dynamic string building and avoids training an
-# unsafe Cypher-construction pattern (L7). The only runtime substitution is the
-# allowlist-validated secondary label — Cypher cannot parameterise a label — and it
-# is backtick-quoted so a hyphenated label is still valid (see L9).
-_INTERNAL_LABEL_BACKFILL_BY_FIELD: dict[str, str] = {
-    "group": (
-        "MATCH (v:Version)\n"
-        "WHERE v.project_group IS NOT NULL "
-        "AND toString(v.project_group) STARTS WITH $prefix "
-        "SET v:`{label}` RETURN count(v) AS cnt"
-    ),
-    "name": (
-        "MATCH (v:Version)\n"
-        "WHERE v.project_name IS NOT NULL "
-        "AND toString(v.project_name) STARTS WITH $prefix "
-        "SET v:`{label}` RETURN count(v) AS cnt"
-    ),
-    "purl": (
-        "MATCH (v:Version)\n"
-        "WHERE v.package_url IS NOT NULL "
-        "AND toString(v.package_url) STARTS WITH $prefix "
-        "SET v:`{label}` RETURN count(v) AS cnt"
-    ),
-}
+#: ``Version`` properties a node keeps only while it is external: its deps.dev
+#: identity is ``upstream_key``; these hold the deps.dev answer stored for it
+#: by the enrichment worker's ``refresh_upstream_latest``
+#: (``sbom_graph_enrichment.upstream.fields.FIELDS``; a test there keeps the
+#: two lists equal). The admin back-fill clears them when it labels a node
+#: internal, unless the answer came from the graph (``upstream_source =
+#: 'ingested'``), which is what internal libraries get.
+UPSTREAM_LOOKUP_FIELDS: tuple[str, ...] = (
+    "upstream_latest_version",
+    "upstream_latest_published_at",
+    "upstream_relation",
+    "upstream_releases_behind",
+    "upstream_gap",
+    "upstream_variant",
+    "upstream_outdated_since",
+    "upstream_deprecated",
+    "upstream_package_deprecated",
+    "upstream_source",
+    "upstream_status",
+    "upstream_order_approximate",
+    "upstream_checked_at",
+)
+
+# The internal-label back-fill reads every Version's identity in id-keyset
+# pages and decides in Python with the same canonical matching as ingest
+# (upstream_key.rule_matches), because Cypher STARTS WITH on the raw strings
+# missed other spellings of a name (certifier review item 3).
+_INTERNAL_BACKFILL_PAGE_QUERY: LiteralString = """
+    MATCH (v:Version) WHERE id(v) > $after
+    RETURN id(v) AS id, v.project_group AS grp, v.project_name AS name,
+           v.package_url AS purl
+    ORDER BY id LIMIT $limit
+"""
+
+
+def _text(value: Any) -> str | None:
+    """A stored property as text (the old Cypher used ``toString``)."""
+    return None if value is None else str(value)
+
+
+def _key_text(value: Any) -> str | None:
+    """The stored form of a node key or purl, or ``None`` for no key.
+
+    :func:`~sbom_graph_model.identity_text.coerce_identity` (review M2): a
+    number becomes its text, and a value of another type is treated as no
+    key, with a warning that names its type only (it may be personal data).
+    """
+    try:
+        return coerce_identity(value)
+    except IdentityTypeError as exc:
+        logger.warning("Ignoring a key: %s", exc)
+        return None
+
+
+# Labels the given ids. Only the allowlist-validated secondary label is
+# substituted ({label}; Cypher cannot parameterise a label), backtick-quoted
+# so a hyphenated label is still valid (L9); the field list is the literal
+# tuple above. A node made internal loses upstream_key, as ingest does, and
+# a deps.dev answer stored for it (certifier review item 4).
+_INTERNAL_BACKFILL_LABEL_QUERY: str = (
+    "UNWIND $ids AS i MATCH (v:Version) WHERE id(v) = i\n"
+    "WITH v, coalesce(v.upstream_source, '') = 'ingested' AS keep\n"
+    "SET v:`{label}`, v.upstream_key = NULL, "
+    + ", ".join(
+        f"v.{field} = CASE WHEN keep THEN v.{field} ELSE NULL END"
+        for field in UPSTREAM_LOOKUP_FIELDS
+    )
+    + "\nRETURN count(v) AS cnt"
+)
+
+# The same clearing for the ingest MERGE (node ``n``), appended to its
+# internal clause: literal field names only, no substitution.
+_CLEAR_DEPSDEV_ANSWER_CLAUSE: str = (
+    "WITH n, coalesce(n.upstream_source, '') = 'ingested' AS keep\n"
+    "SET "
+    + ", ".join(
+        f"n.{field} = CASE WHEN keep THEN n.{field} ELSE NULL END"
+        for field in UPSTREAM_LOOKUP_FIELDS
+    )
+)
 
 # CycloneDX 1.6 component type taxonomy (used as Cypher node labels).
 # Values are validated against this set before interpolation into queries
@@ -105,12 +177,6 @@ ALLOWED_PROJECT_TYPES: frozenset[str] = frozenset(
 )
 
 _SAFE_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
-_IPV4_LITERAL = re.compile(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$")
-
-
-def _host_is_ipv4_literal(host: str) -> bool:
-    m = _IPV4_LITERAL.fullmatch(host.strip())
-    return m is not None and all(0 <= int(g) <= 255 for g in m.groups())
 
 
 ALLOWED_SBOM_FORMATS: frozenset[str] = frozenset({"cyclonedx", "spdx"})
@@ -135,7 +201,13 @@ class Persistence:
         ssl_keyfile: Client private key for mutual TLS.
         internal_prefixes: List of (field, prefix) tuples for INTERNAL
             label assignment. See :meth:`parse_internal_prefixes`.
+        username: Redis ACL user to authenticate as. ``None`` or empty
+            means the ``default`` user.
     """
+
+    #: Rows at which a result counts as cut (``FALKORDB_RESULTSET_CAP``);
+    #: set from the environment in ``__init__``.
+    result_cap: int = DEFAULT_RESULT_CAP
 
     def __init__(
         self,
@@ -144,10 +216,13 @@ class Persistence:
         graph_name: str,
         password: str,
         ssl: bool = True,
-        ssl_ca_certs: Optional[str] = None,
-        ssl_certfile: Optional[str] = None,
-        ssl_keyfile: Optional[str] = None,
-        internal_prefixes: Optional[list[tuple[str, str]]] = None,
+        ssl_ca_certs: str | None = None,
+        ssl_certfile: str | None = None,
+        ssl_keyfile: str | None = None,
+        internal_prefixes: list[tuple[str, str]] | None = None,
+        username: str | None = None,
+        socket_timeout: float | None = None,
+        socket_connect_timeout: float | None = None,
     ):
         """Initialize the Persistence class with database connection.
 
@@ -164,6 +239,16 @@ class Persistence:
                 whether a project should receive the INTERNAL label. Supported
                 fields: ``"group"``, ``"name"``, ``"purl"``.
                 Example: ``[("group", "com.acme"), ("name", "acme-")]``.
+            username: Redis ACL user to authenticate as (each deployed
+                component has its own; see
+                ``docs/design/e4-s2-falkordb-acl-users.md``). ``None`` or
+                empty means the ``default`` user, for local development.
+            socket_timeout: Seconds a socket read or write may take; ``None``
+                (the default) waits without limit.
+            socket_connect_timeout: Seconds a connection attempt may take;
+                ``None`` (the default) uses the operating system's limit. The
+                API's start-up index creation sets both so that an
+                unreachable FalkorDB cannot hold up start-up.
         """
         connection_kwargs: dict = {
             "host": host,
@@ -171,28 +256,29 @@ class Persistence:
             "password": password,
             "ssl": ssl,
         }
+        if username:
+            connection_kwargs["username"] = username
+        if socket_timeout is not None:
+            connection_kwargs["socket_timeout"] = socket_timeout
+        if socket_connect_timeout is not None:
+            connection_kwargs["socket_connect_timeout"] = socket_connect_timeout
         if ssl_ca_certs:
             connection_kwargs["ssl_ca_certs"] = ssl_ca_certs
         if ssl_certfile:
             connection_kwargs["ssl_certfile"] = ssl_certfile
         if ssl_keyfile:
             connection_kwargs["ssl_keyfile"] = ssl_keyfile
-        if ssl and _host_is_ipv4_literal(host):
-            # TLS certs typically name the Service DNS name; ClusterIP connectHost would fail verify.
-            # With hostname verification disabled, a network MitM could present any
-            # CA-trusted certificate (issued for any name) and be accepted. Require
-            # mutual TLS in this mode so the channel is still mutually authenticated by
-            # the client certificate (CWE-297).
-            if not (ssl_certfile and ssl_keyfile):
-                raise ValueError(
-                    "FalkorDB TLS to an IPv4-literal host disables hostname "
-                    "verification; mutual TLS is required in this mode. Provide "
-                    "both a client certificate and key (FALKORDB_CLIENT_CERT / "
-                    "FALKORDB_CLIENT_KEY) or connect via the Service DNS name."
-                )
-            connection_kwargs["ssl_check_hostname"] = False
+        # The falkordb client defaults ssl_check_hostname=False and overrides
+        # redis-py's secure default, so the flag is always set here: DNS hosts
+        # are verified; an IPv4 literal needs mutual TLS instead (CWE-297).
+        connection_kwargs.update(
+            hostname_check_kwargs(
+                host, ssl=ssl, mutual_tls=bool(ssl_certfile and ssl_keyfile)
+            )
+        )
         self.db = FalkorDB(**connection_kwargs)
         self.graph: Graph = self.db.select_graph(graph_name)
+        self.result_cap = result_cap_from_env()
         self.internal_prefixes: list[tuple[str, str]] = internal_prefixes or []
         for field, _ in self.internal_prefixes:
             if field not in INTERNAL_PREFIX_FIELDS:
@@ -214,7 +300,7 @@ class Persistence:
         except Exception:  # pragma: no cover - best-effort teardown
             logger.debug("Error closing FalkorDB connection", exc_info=True)
 
-    def __enter__(self) -> "Persistence":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -227,13 +313,33 @@ class Persistence:
             project: The project to check.
 
         Returns:
-            True if any (field, prefix) pair matches the project's attribute.
+            True if any (field, prefix) pair matches the project's attribute,
+            as spelled in the SBOM or in any canonical spelling of its purl
+            (:func:`sbom_graph_model.upstream_key.matches_internal_rules`).
+
+        The canonical spellings were added on 2026-12-30 (review finding H1,
+        High): ``upstream_key`` is built from the canonical identity, so a
+        raw-only match let ``pkg:npm/%40acme/x``, ``pkg:npm/acme/x``,
+        ``pkg:NPM/@acme/x`` or an SPDX supplier group look external and their
+        names reach deps.dev.
         """
         for field, prefix in self.internal_prefixes:
-            value = getattr(project, field, None) or ""
-            if value.startswith(prefix):
-                return True
-        return False
+            raw = getattr(project, field, None)
+            # The stored (normalised) spelling counts too: a group padded in
+            # the SBOM is stored stripped and must not look external.
+            for value in (raw, normalise_identity(raw)):
+                if isinstance(value, str) and value.startswith(prefix):
+                    return True
+        if not self.internal_prefixes:
+            return False
+        return matches_internal_rules(
+            self.internal_prefixes, project.group, project.name, project.purl
+        ) or matches_internal_rules(
+            self.internal_prefixes,
+            normalise_identity(project.group),
+            normalise_identity(project.name),
+            normalise_identity(project.purl),
+        )
 
     @staticmethod
     def parse_internal_prefixes(env_value: str) -> list[tuple[str, str]]:
@@ -382,6 +488,9 @@ class Persistence:
             raise ValueError(f"reserved structural label {label!r}")
         return label
 
+    #: Version nodes read per page by :meth:`apply_internal_label_for_prefix_rules`.
+    INTERNAL_BACKFILL_PAGE = PAGE_ROWS
+
     def apply_internal_label_for_prefix_rules(
         self,
         internal_label: str,
@@ -392,51 +501,619 @@ class Persistence:
         New ingests honour prefixes automatically at MERGE-time; this back-fills graphs
         that were populated before prefix rules were extended.
 
+        A node matches as at ingest (:meth:`is_internal`): a rule's prefix
+        starts its raw ``project_group`` / ``project_name`` / ``package_url``
+        or any canonical spelling of them
+        (:func:`sbom_graph_model.upstream_key.identity_forms`: npm ``%40``
+        scope or scope without ``@``, any case of the purl type, PEP 503
+        names). Nodes are read in id pages of :attr:`INTERNAL_BACKFILL_PAGE`,
+        matched in Python and labelled by id. Every matched node also loses
+        ``upstream_key`` and, unless ``upstream_source`` is ``ingested``, the
+        :data:`UPSTREAM_LOOKUP_FIELDS` (the deps.dev answer about the name),
+        so an internal node never keeps a deps.dev identity (§4.1) or shows
+        a public package's versions as its own.
+
+        Benchmark (2026-12-30, FalkorDB v4.24.1 in Docker on a laptop): 20,000
+        versions, 5,000 matched, in about 0.4 s
+        (``tests/test_internal_label_backfill_falkordb.py::TestCost``, bound
+        30 s).
+
         Args:
             internal_label: Secondary label fragment (validated; typically matches
                 ``FALKORDB_INTERNAL_LABEL``, e.g. ``INTERNAL``).
             prefixes: ``(field, prefix)`` rules identical to ingestion-time matching.
 
         Returns:
-            JSON-serialisable dict with per-rule matched counts plus ``rules_applied``.
+            JSON-serialisable dict with per-rule matched counts (nodes the rule
+            names, whether or not they were labelled already).
+
+        Raises:
+            ValueError: An invalid label or an unsupported prefix field.
         """
         validated = self._validate_secondary_label_fragment(internal_label)
-        per_rule: list[dict[str, Any]] = []
-        for field, prefix in prefixes:
-            template = _INTERNAL_LABEL_BACKFILL_BY_FIELD.get(field)
-            if template is None:
+        for field, _prefix in prefixes:
+            if field not in INTERNAL_PREFIX_FIELDS:
                 raise ValueError(f"unsupported prefix field {field!r}")
-            if not prefix:
-                logger.debug("Skipping empty-prefix rule for field=%s", field)
-                per_rule.append(
-                    {
-                        "field": field,
-                        "prefix": prefix,
-                        "matched_versions": 0,
-                    },
+        # An empty prefix would match every node: it is skipped, as before.
+        rules = [(i, f, p) for i, (f, p) in enumerate(prefixes) if p]
+        counts = [0] * len(prefixes)
+        label_query = cast(
+            LiteralString, _INTERNAL_BACKFILL_LABEL_QUERY.format(label=validated)
+        )
+        after = -1
+        while True:
+            page = self.run_query(
+                _INTERNAL_BACKFILL_PAGE_QUERY,
+                params={"after": after, "limit": self.INTERNAL_BACKFILL_PAGE},
+            ).result_set
+            ids = []
+            for row in page:
+                forms = identity_forms(
+                    _text(row.get("grp")),
+                    _text(row.get("name")),
+                    _text(row.get("purl")),
                 )
-                continue
-            # Only the validated label is substituted; the column name comes from
-            # the literal template selected above, not from interpolation.
-            q_fragment = cast(LiteralString, template.format(label=validated))
-            res = self.run_query(
-                q_fragment,
-                params={"prefix": prefix},
-            )
-            cnt = 0
-            if res.result_set:
-                rv = res.result_set[0].get("cnt")
-                if isinstance(rv, (int, float)):
-                    cnt = int(rv)
-            per_rule.append(
-                {"field": field, "prefix": prefix, "matched_versions": cnt},
-            )
-            logger.info(
-                "Applied internal label %s to Versions matching %s STARTS WITH prefix",
-                validated,
-                field,
-            )
+                matched = False
+                for index, field, prefix in rules:
+                    if rule_matches(forms, field, prefix):
+                        counts[index] += 1
+                        matched = True
+                if matched:
+                    ids.append(row["id"])
+            if ids:
+                self.run_query(label_query, params={"ids": ids})
+            if len(page) < self.INTERNAL_BACKFILL_PAGE:
+                break
+            after = page[-1]["id"]
+        per_rule = [
+            {"field": field, "prefix": prefix, "matched_versions": counts[i]}
+            for i, (field, prefix) in enumerate(prefixes)
+        ]
+        logger.info(
+            "Applied internal label %s: %d rule(s), %d match(es)",
+            validated,
+            len(prefixes),
+            sum(counts),
+        )
+        if any(counts):
+            # Newly internal applications are not in the stored internal
+            # consumer counts until the next backfill, so the internal views
+            # could hide their CVEs: say so (review finding 3).
+            try:
+                consumer_flags.mark_consumers_stale(self._flag_rows)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Could not mark consumer flags stale")
         return {"internal_label": validated, "per_rule": per_rule}
+
+    # One-off repair of the duplicate Version nodes made before the L8 fix.
+
+    #: Duplicate groups merged per round of :meth:`merge_duplicate_versions`.
+    MERGE_DUPLICATES_BATCH = 200
+
+    #: The properties that identify a Version node (the ingest MERGE key).
+    _VERSION_IDENTITY_FIELDS: tuple[str, ...] = (
+        "name",
+        "project_name",
+        "project_group",
+        "package_url",
+    )
+
+    # Paged by id, below the result-set cap. ``id(v) > $after`` is not an
+    # identity lookup, so the string-index defect cannot hide a node.
+    _VERSION_IDENTITY_PAGE: LiteralString = """
+        MATCH (v:Version)
+        WHERE id(v) > $after
+        RETURN id(v) AS id, v.name AS name, v.project_name AS project_name,
+               v.project_group AS project_group, v.package_url AS package_url
+        ORDER BY id
+        LIMIT $limit
+    """
+
+    # Setting a property to null removes it.
+    _NORMALISE_VERSION_IDENTITY: LiteralString = """
+        UNWIND $rows AS row
+        MATCH (v:Version) WHERE id(v) = row.id
+        SET v.name = row.name, v.project_name = row.project_name,
+            v.project_group = row.project_group, v.package_url = row.package_url
+    """
+
+    # (pattern matched on a duplicate d, relationship made on the kept node k)
+    _MOVE_EDGE_PATTERNS: tuple[tuple[str, str], ...] = (
+        ("(d)-[r:`{t}`]->(o)", "(k)-[n:`{t}`]->(o)"),
+        ("(o)-[r:`{t}`]->(d)", "(o)-[n:`{t}`]->(k)"),
+    )
+
+    def merge_duplicate_versions(self, *, dry_run: bool = False) -> dict[str, int]:
+        """Merge ``Version`` nodes that share one identity into one node.
+
+        Before 2026-12-30 ingest put the type and internal labels in the
+        Version MERGE pattern, so one identity (``name``, ``project_name``,
+        ``project_group``, ``package_url``) could have an ``Application`` and
+        a ``Library`` node, or an internal and an external one (lead L8).
+        This merges each such group into its lowest-id node:
+
+        - every relationship of the other nodes moves to it, with its type
+          and properties; an equal relationship it already has is kept as
+          is, and relationships between members of the group are dropped;
+        - labels are united by the ingest rules: one type label, with
+          ``Application`` winning (otherwise the kept node's own type), and
+          every other label (the internal label included) kept;
+        - properties are united, the kept node's values winning; ``scan_ids``
+          lists are joined; ``type`` follows the type label; a node that ends
+          up internal loses ``upstream_key``
+          (``docs/design/dependency-freshness-upstream.md`` §4.1).
+
+        First every node's identity is put in its stored form
+        (:func:`sbom_graph_model.identity_text.normalise_identity`, review D3):
+        before 2026-12-30 ingest stored a blank or whitespace-padded group,
+        name, version or purl as given, which FalkorDB's index cannot find, so
+        each ingest of such a component made another node. A blank value
+        becomes a missing property and a padded one is stripped. Then nodes
+        match only when all four normalised identity properties are equal, a
+        missing one equal only to missing (so ``""`` and missing are one
+        identity).
+
+        The identities are read in pages by node id and grouped in memory
+        (four strings per node), so the run takes one full read of the
+        ``Version`` nodes. The grouping key is the whole normalised tuple, so
+        a node without a group (or purl) is never merged into one with it
+        (decision F1, 2026-12-31). Occurrences that ingest merged wrongly into
+        a node with more fields before that decision cannot be split back:
+        the graph no longer holds what each came from. Re-ingesting the
+        affected SBOMs creates the correct separate nodes.
+
+        Benchmark (2026-12-31, FalkorDB v4.24.1 in Docker on a laptop;
+        ``tests/test_keyed_repair_benchmark_falkordb.py`` bounds it loosely):
+        100,000 Version nodes plus 1,000 padded-group duplicates, each with
+        one relationship: dry run 3.2 s, repair 6.2 s, second run 3.1 s; peak
+        Python memory 54 MB (``tracemalloc``), so about 540 bytes per node.
+
+        Not run automatically: run it once after upgrading
+        (``python -m sbom_graph_model.merge_duplicate_versions``), then
+        :meth:`refresh_all_version_flags`, which the script does. Safe to run
+        again: an interrupted run leaves the duplicates in place until their
+        relationships have moved, and the next run finishes them.
+
+        Args:
+            dry_run: Count the identities that would be normalised, the
+                groups and the nodes that would be removed, and change nothing.
+
+        A number stored as identity becomes its text (review M2), so an int
+        version ``1`` merges with ``"1"``. A node with any other type of
+        identity value (a list, a map, a bool) is skipped and counted as
+        ``invalid``: no lookup can reach it, and the run carries on.
+
+        Returns:
+            ``{"groups": n, "removed": m, "normalised": k, "invalid": i}``.
+        """
+        identities = self._read_version_identities()
+        to_normalise: list[dict[str, Any]] = []
+        groups_by_key: dict[tuple[Any, ...], list[int]] = {}
+        invalid = 0
+        for node_id, raw in identities.items():
+            try:
+                canonical = tuple(coerce_identity(value) for value in raw)
+            except IdentityTypeError:
+                invalid += 1
+                continue
+            if canonical != raw:
+                to_normalise.append(
+                    {
+                        "id": node_id,
+                        **dict(
+                            zip(self._VERSION_IDENTITY_FIELDS, canonical, strict=True)
+                        ),
+                    }
+                )
+            groups_by_key.setdefault(canonical, []).append(node_id)
+        duplicate_groups = [ids for ids in groups_by_key.values() if len(ids) > 1]
+        summary = {
+            "groups": len(duplicate_groups),
+            "removed": sum(len(ids) - 1 for ids in duplicate_groups),
+            "normalised": len(to_normalise),
+            "invalid": invalid,
+        }
+        if invalid:
+            logger.warning(
+                "%d Version nodes have an identity value that is not text; "
+                "left in place",
+                invalid,
+            )
+        if dry_run:
+            return summary
+
+        # Identities first, so each kept node ends with the stored form.
+        for start in range(0, len(to_normalise), self.MERGE_DUPLICATES_BATCH):
+            self.run_query(
+                self._NORMALISE_VERSION_IDENTITY,
+                params={
+                    "rows": to_normalise[start : start + self.MERGE_DUPLICATES_BATCH]
+                },
+            )
+        removed = 0
+        for ids in duplicate_groups:
+            removed += self._merge_version_group(ids)
+        summary["removed"] = removed
+        logger.info(
+            "Normalised %d Version identities; merged %d duplicate groups, "
+            "removed %d nodes",
+            summary["normalised"],
+            summary["groups"],
+            removed,
+        )
+        return summary
+
+    def _read_version_identities(self) -> dict[int, tuple[Any, ...]]:
+        """Read the raw identity of every Version node, in pages by id.
+
+        Returns:
+            ``{node id: (name, project_name, project_group, package_url)}``.
+        """
+        identities: dict[int, tuple[Any, ...]] = {}
+        after = -1
+        while True:
+            rows = self.run_query(
+                self._VERSION_IDENTITY_PAGE,
+                params={"after": after, "limit": PAGE_ROWS},
+            ).result_set
+            for row in rows:
+                identities[int(row["id"])] = tuple(
+                    row[field] for field in self._VERSION_IDENTITY_FIELDS
+                )
+            if len(rows) < PAGE_ROWS:
+                return identities
+            after = int(rows[-1]["id"])
+
+    @staticmethod
+    def _graph_label(label: str) -> str:
+        """Check a label read from the graph before it is interpolated.
+
+        Raises:
+            ValueError: The label is not a plain identifier.
+        """
+        if len(label) > 96 or not _SAFE_IDENTIFIER_RE.fullmatch(label):
+            raise ValueError(f"unsafe graph label {label!r}")
+        return label
+
+    def _merge_version_group(self, ids: list[int]) -> int:
+        """Merge one duplicate group into its lowest-id node.
+
+        Returns:
+            The number of nodes removed.
+        """
+        ids = sorted(set(ids))
+        keep, dups = ids[0], ids[1:]
+        if not dups:
+            return 0
+        # ``UNWIND ... id(v) = i`` is an id seek; ``id(v) IN $ids`` scans
+        # every node of the label (FalkorDB v4.24.1 plans), which made the
+        # repair take about 65 ms per group on 100,000 nodes.
+        rows = self.run_query(
+            "UNWIND $ids AS i MATCH (v:Version) WHERE id(v) = i "
+            "RETURN id(v) AS id, labels(v) AS labels, properties(v) AS props",
+            params={"ids": ids},
+        ).result_set
+        by_id = {int(r["id"]): r for r in rows}
+        if keep not in by_id:
+            return 0
+
+        labels: set[str] = set()
+        for row in rows:
+            labels.update(self._graph_label(label) for label in row["labels"])
+        types = labels & ALLOWED_PROJECT_TYPES
+        keep_types = set(by_id[keep]["labels"]) & ALLOWED_PROJECT_TYPES
+        chosen: str | None = None
+        if "Application" in types:
+            chosen = "Application"
+        elif keep_types or types:
+            chosen = min(keep_types or types)
+        configured = self._validate_secondary_label_fragment(self._internal_label())
+        internal = bool(labels & {"INTERNAL", configured})
+
+        # Kept node's values win: apply the others first, highest id first.
+        props: dict[str, Any] = {}
+        scan_ids: list[Any] = []
+        for node_id in sorted(by_id, reverse=True):
+            props.update(dict(by_id[node_id]["props"]))
+        for node_id in sorted(by_id):
+            for scan_id in by_id[node_id]["props"].get("scan_ids") or []:
+                if scan_id not in scan_ids:
+                    scan_ids.append(scan_id)
+        if scan_ids:
+            props["scan_ids"] = scan_ids
+        if chosen == "Application":
+            props["type"] = int(ProjectType.Application)
+        if internal:
+            props.pop("upstream_key", None)
+
+        keep_labels = labels - ALLOWED_PROJECT_TYPES - {"Version"}
+        if chosen is not None:
+            keep_labels.add(chosen)
+        add = sorted(keep_labels)
+        drop = sorted(ALLOWED_PROJECT_TYPES - keep_labels)
+        # Safety (AGENTS.md rule 9): labels are ALLOWED_PROJECT_TYPES members
+        # or graph labels checked by _graph_label, backtick-quoted; values
+        # are parameters.
+        set_labels = "".join(f":`{label}`" for label in add)
+        remove_labels = ", ".join(f"k:`{label}`" for label in drop)
+        set_clause = f" SET k{set_labels}" if add else ""
+        self.run_query(
+            cast(
+                LiteralString,
+                "MATCH (k:Version) WHERE id(k) = $keep "
+                f"SET k = $props REMOVE {remove_labels}{set_clause}",
+            ),
+            params={"keep": keep, "props": props},
+        )
+
+        self._move_relationships_and_delete("Version", keep, dups)
+        logger.info("Merged %d duplicate Version nodes into node %d", len(dups), keep)
+        return len(dups)
+
+    def _move_relationships_and_delete(
+        self, label: str, keep: int, dups: list[int]
+    ) -> None:
+        """Move every relationship of ``dups`` to ``keep``, then delete them.
+
+        Each relationship keeps its type and properties; an equal one the kept
+        node already has is kept as is (``ON CREATE``), and relationships
+        between members of the group are dropped.
+
+        Args:
+            label: The nodes' label: ``Version`` or a label of
+                :data:`KEYED_NODE_KEYS`, never external text.
+            keep: The id of the node that stays.
+            dups: The ids of the nodes merged into it.
+        """
+        label = self._graph_label(label)
+        ids = [keep, *dups]
+        # Every id lookup here is ``UNWIND ... id(d) = i``, an id seek; ``id(d)
+        # IN $dups`` would scan every node (FalkorDB v4.24.1 plans). In the
+        # move, ``d`` is found first (``WITH k, d``): otherwise the planner
+        # starts from ``o`` with a scan of every node.
+        rel_types = self.run_query(
+            "UNWIND $dups AS i MATCH (d)-[r]-() WHERE id(d) = i "
+            "RETURN DISTINCT type(r) AS t",
+            params={"dups": dups},
+        ).result_set
+        for rel in rel_types:
+            rel_type = self._graph_label(rel["t"])
+            # ON CREATE: an equal relationship the kept node has wins.
+            for matched, made in self._MOVE_EDGE_PATTERNS:
+                # Safety (AGENTS.md rule 9): label and rel_type pass
+                # _graph_label and are backtick-quoted; ids are parameters.
+                query = (
+                    f"MATCH (k:`{label}`) WHERE id(k) = $keep "
+                    "UNWIND $dups AS i MATCH (d) WHERE id(d) = i WITH k, d "
+                    f"MATCH {matched.format(t=rel_type)} "
+                    "WHERE NOT id(o) IN $ids "
+                    f"MERGE {made.format(t=rel_type)} "
+                    "ON CREATE SET n += properties(r) "
+                    "DELETE r"
+                )
+                self.run_query(
+                    cast(LiteralString, query),
+                    params={"keep": keep, "dups": dups, "ids": ids},
+                )
+
+        self.run_query(
+            cast(
+                LiteralString,
+                f"UNWIND $dups AS i MATCH (d:`{label}`) WHERE id(d) = i "
+                "DETACH DELETE d",
+            ),
+            params={"dups": dups},
+        )
+
+    # One-off repair of the other keyed nodes (decision F2, 2026-12-31).
+
+    #: The indexed string key of every keyed node type but ``Version``
+    #: (:meth:`create_indexes`), each written and looked up in its stored form
+    #: (:func:`~sbom_graph_model.identity_text.normalise_identity`; for
+    #: ``License`` :meth:`_license_key`). ``GraphMeta.key`` is left out: its
+    #: values are constants of this library. These labels and properties are
+    #: the only ones :meth:`merge_duplicate_keyed_nodes` interpolates.
+    KEYED_NODE_KEYS: tuple[tuple[str, str], ...] = (
+        ("Defect", "id"),
+        ("License", "spdx_id"),
+        ("PointOfContact", "email"),
+        ("SourceRepository", "url"),
+        ("TrustScore", "purl"),
+        ("SBOMRecord", "record_id"),
+        ("PolicyAnnotation", "annotation_id"),
+        ("VexStatement", "statement_id"),
+    )
+
+    def _stored_key(self, label: str, value: Any) -> str | None:
+        """The stored form of one key of :data:`KEYED_NODE_KEYS`.
+
+        Raises:
+            IdentityTypeError: the stored key is not text or a number.
+        """
+        if label == "License" and isinstance(value, str):
+            return self._license_key(value)
+        return coerce_identity(value)
+
+    def merge_duplicate_keyed_nodes(
+        self, *, dry_run: bool = False
+    ) -> dict[str, dict[str, int]]:
+        """Normalise the keys of the keyed nodes and merge the duplicates.
+
+        Before 2026-12-31 the keys in :data:`KEYED_NODE_KEYS` were stored as
+        given. FalkorDB v4.24.1's index trims ASCII whitespace when it indexes
+        a string but not when it looks one up (:mod:`~sbom_graph_model.
+        identity_text`), so a padded key was never found again (each write
+        made another node), and a lookup of ``'a'`` also returned the node
+        stored as ``' a'``. For each label this:
+
+        - strips each key to its stored form (:meth:`_stored_key`);
+        - merges the nodes whose stored keys are then equal into the
+          lowest-id one: relationships move with their type and properties
+          (an equal one the kept node has wins), labels are united, and
+          properties are united with the kept node's values winning;
+        - leaves a node whose key is blank where it is and counts it as
+          ``blank``: no lookup can reach it, and whether to delete it (and
+          its relationships) is a person's decision, so it is logged, not
+          deleted;
+        - turns a number key into its text, and leaves a node whose key is of
+          another type (a list, a bool) where it is, counted as ``invalid``
+          (review M2): the run never fails on it.
+
+        Not run automatically; run it once after upgrading with
+        ``python -m sbom_graph_model.merge_duplicate_versions
+        --keyed-entities``. Safe to run again: the next run finishes what an
+        interrupted one left.
+
+        Cost: the keys are read in pages by node id (one string per node) and
+        grouped in memory, one label at a time; each duplicate group then
+        takes a few id-seek queries. Benchmark (2026-12-31, FalkorDB v4.24.1
+        in Docker on a laptop; ``tests/test_keyed_repair_benchmark_falkordb.py``
+        bounds it loosely): 100,000 ``Defect`` nodes plus 1,000 padded
+        duplicates, each with one relationship: dry run 1.4 s, repair 4.1 s,
+        second run 1.4 s; peak Python memory 23 MB (``tracemalloc``), so
+        about 230 bytes per node of the largest label.
+
+        Args:
+            dry_run: Count only; change nothing.
+
+        Returns:
+            ``{"Label.prop": {"groups", "removed", "normalised", "blank",
+            "invalid"}}``
+            for every entry of :data:`KEYED_NODE_KEYS`.
+        """
+        summary: dict[str, dict[str, int]] = {}
+        for label, prop in self.KEYED_NODE_KEYS:
+            summary[f"{label}.{prop}"] = self._repair_keyed_label(
+                label, prop, dry_run=dry_run
+            )
+        return summary
+
+    def _repair_keyed_label(
+        self, label: str, prop: str, *, dry_run: bool
+    ) -> dict[str, int]:
+        """Repair one entry of :data:`KEYED_NODE_KEYS`; see the caller."""
+        # Safety (AGENTS.md rule 9): label and prop come from the literal
+        # KEYED_NODE_KEYS table, never from input; values are parameters.
+        page_query = cast(
+            LiteralString,
+            f"MATCH (n:`{label}`) WHERE id(n) > $after "
+            f"RETURN id(n) AS id, n.`{prop}` AS key ORDER BY id LIMIT $limit",
+        )
+        to_normalise: list[dict[str, Any]] = []
+        groups: dict[Any, list[int]] = {}
+        blank = 0
+        invalid = 0
+        after = -1
+        while True:
+            rows = self.run_query(
+                page_query, params={"after": after, "limit": PAGE_ROWS}
+            ).result_set
+            for row in rows:
+                node_id, raw = int(row["id"]), row["key"]
+                try:
+                    stored = self._stored_key(label, raw)
+                except IdentityTypeError:
+                    invalid += 1
+                    continue
+                if stored is None:
+                    blank += 1
+                    continue
+                if stored != raw:
+                    to_normalise.append({"id": node_id, "key": stored})
+                groups.setdefault(stored, []).append(node_id)
+            if len(rows) < PAGE_ROWS:
+                break
+            after = int(rows[-1]["id"])
+
+        duplicate_groups = [ids for ids in groups.values() if len(ids) > 1]
+        result = {
+            "groups": len(duplicate_groups),
+            "removed": sum(len(ids) - 1 for ids in duplicate_groups),
+            "normalised": len(to_normalise),
+            "blank": blank,
+            "invalid": invalid,
+        }
+        if invalid:
+            logger.warning(
+                "%d %s nodes have a %s that is not text; left in place",
+                invalid,
+                label,
+                prop,
+            )
+        if blank:
+            # Counts only: a key can be personal data (an email).
+            logger.warning(
+                "%d %s nodes have a blank %s; left in place", blank, label, prop
+            )
+        if dry_run:
+            return result
+
+        set_key = cast(
+            LiteralString,
+            "UNWIND $rows AS row "
+            f"MATCH (n:`{label}`) WHERE id(n) = row.id SET n.`{prop}` = row.key",
+        )
+        for start in range(0, len(to_normalise), self.MERGE_DUPLICATES_BATCH):
+            self.run_query(
+                set_key,
+                params={
+                    "rows": to_normalise[start : start + self.MERGE_DUPLICATES_BATCH]
+                },
+            )
+        removed = 0
+        for ids in duplicate_groups:
+            removed += self._merge_keyed_group(label, sorted(ids))
+        result["removed"] = removed
+        logger.info(
+            "%s.%s: normalised %d keys; merged %d duplicate groups, removed %d",
+            label,
+            prop,
+            result["normalised"],
+            result["groups"],
+            removed,
+        )
+        return result
+
+    def _merge_keyed_group(self, label: str, ids: list[int]) -> int:
+        """Merge one group of keyed nodes into its lowest-id node.
+
+        Returns:
+            The number of nodes removed.
+        """
+        keep, dups = ids[0], ids[1:]
+        rows = self.run_query(
+            cast(
+                LiteralString,
+                f"UNWIND $ids AS i MATCH (n:`{label}`) WHERE id(n) = i "
+                "RETURN id(n) AS id, labels(n) AS labels, properties(n) AS props",
+            ),
+            params={"ids": ids},
+        ).result_set
+        by_id = {int(r["id"]): r for r in rows}
+        if keep not in by_id:
+            return 0
+        labels: set[str] = set()
+        props: dict[str, Any] = {}
+        # Kept node's values win: apply the others first, highest id first.
+        for node_id in sorted(by_id, reverse=True):
+            labels.update(self._graph_label(lb) for lb in by_id[node_id]["labels"])
+            props.update(dict(by_id[node_id]["props"]))
+        extra = sorted(labels - {label})
+        # Safety (AGENTS.md rule 9): labels read from the graph pass
+        # _graph_label and are backtick-quoted; values are parameters.
+        set_labels = "".join(f":`{lb}`" for lb in extra)
+        label_clause = f" SET k{set_labels}" if extra else ""
+        self.run_query(
+            cast(
+                LiteralString,
+                f"MATCH (k:`{label}`) WHERE id(k) = $keep SET k = $props{label_clause}",
+            ),
+            params={"keep": keep, "props": props},
+        )
+        present = [d for d in dups if d in by_id]
+        if present:
+            self._move_relationships_and_delete(label, keep, present)
+        return len(present)
 
     @staticmethod
     def _validate_label(label: str, allowed: frozenset[str]) -> str:
@@ -467,20 +1144,37 @@ class Persistence:
     def run_query(
         self,
         query: LiteralString,
-        params: Optional[dict[str, Any]] = None,
+        params: dict[str, Any] | None = None,
+        *,
+        check_cap: bool = True,
     ):
         """Execute a query on the graph.
 
         Args:
             query: The Cypher query to run.
             params: Optional parameters for the query.
+            check_cap: Raise when the result reaches the result-set cap
+                (default). Pass ``False`` only for a query whose own
+                ``LIMIT`` is below the cap, where a full result is expected.
 
         Returns:
             The result of the query.  ``result_set`` rows are converted
             from positional lists to dicts keyed by the column aliases
             so callers can use ``row["col"]`` / ``row.get("col")``.
+
+        Raises:
+            ResultCapReached: the result has :attr:`result_cap` rows or more,
+                so FalkorDB may have cut it silently (threat model D4;
+                ``docs/design/falkordb-query-limits.md``). Bulk reads page
+                below the cap, so this means a query was missed. For a write
+                the raise comes after the write was applied: only the
+                returned rows may be cut, so writes should return counts.
+            redis.exceptions.ResponseError: FalkorDB rejected the query, for
+                example ``Query timed out`` after the 60 s per-query timeout.
         """
         result = self.graph.query(q=query, params=params, timeout=60000)
+        if check_cap:
+            check_result_cap(len(result.result_set or []), self.result_cap)
         return _DictQueryResult(result)
 
     # Query building utilities
@@ -488,7 +1182,7 @@ class Persistence:
     @staticmethod
     def _append_to_main_fields(
         field_name: str,
-        value: Optional[Any],
+        value: Any | None,
         params: dict[str, Any],
         main_fields: str,
     ) -> tuple[str, dict[str, Any]]:
@@ -585,9 +1279,58 @@ class Persistence:
             purl: The package URL to extract prefix from.
 
         Returns:
-            The purl prefix (everything before the version).
+            The purl up to and including the ``@`` that starts its version,
+            without qualifiers or subpath; for a versionless purl, the purl
+            itself without them.
+
+        The version's ``@`` is the first one after the last ``/`` of the path.
+        Before 2026-12-30 this took the first ``@`` anywhere, so an unencoded
+        npm scope (``pkg:npm/@babel/core@7.0.0``) gave ``pkg:npm/@``, which
+        matched every scoped package, and a versionless purl got a trailing
+        ``@`` that never matched its own node. Callers also match the project
+        name exactly, so a versionless prefix cannot pick up ``lodash-es`` for
+        ``lodash``.
         """
-        return purl.rsplit("@")[0] + "@"
+        head = purl.split("#", 1)[0].split("?", 1)[0]
+        at = head.find("@", head.rfind("/") + 1)
+        return head[: at + 1] if at != -1 else head
+
+    @staticmethod
+    def _type_label_clause(project_type: str, *, set_type_property: bool) -> str:
+        """Cypher that leaves node ``n`` with exactly one type label.
+
+        ``Application`` wins over every other type: an application occurrence
+        replaces any other type label, and any other occurrence changes the
+        type only when the node is not already an application (lead L8). The
+        ``type`` property (parameter ``$type``) moves with the label.
+
+        Args:
+            project_type: A member of :data:`ALLOWED_PROJECT_TYPES`.
+            set_type_property: Also set ``n.type = $type``.
+
+        Returns:
+            Clauses to follow ``MERGE (n:Version ...)``.
+
+        Raises:
+            ValueError: ``project_type`` is not an allowed type.
+        """
+        if project_type not in ALLOWED_PROJECT_TYPES:
+            raise ValueError(f"Invalid node label {project_type!r}")
+        type_set = ", n.type = $type" if set_type_property else ""
+        # Only ALLOWED_PROJECT_TYPES members are interpolated, backtick-quoted.
+        if project_type == "Application":
+            others = sorted(ALLOWED_PROJECT_TYPES - {"Application"})
+            removes = ", ".join(f"n:`{label}`" for label in others)
+            return f"REMOVE {removes}\nSET n:`Application`{type_set}"
+        others = sorted(ALLOWED_PROJECT_TYPES - {"Application", project_type})
+        removes = ", ".join(f"n:`{label}`" for label in others)
+        # FOREACH over an empty or one-element list is Cypher's conditional
+        # write: it skips the relabel when the node is already an application.
+        return (
+            "FOREACH (_ IN CASE WHEN n:`Application` THEN [] ELSE [1] END |\n"
+            f"    REMOVE {removes}\n"
+            f"    SET n:`{project_type}`{type_set})"
+        )
 
     # Node creation methods
 
@@ -596,6 +1339,53 @@ class Persistence:
 
         Creates a Version node in the database and associates it with
         a HAS_VERSION edge if the project is an application.
+
+        An external node (not internal by ``INTERNAL_PREFIXES``, and not
+        already carrying ``INTERNAL`` or ``FALKORDB_INTERNAL_LABEL``) whose
+        purl deps.dev covers also gets ``upstream_key``
+        (:func:`sbom_graph_model.upstream_key.upstream_key_for_purl`), in the
+        same query. Cost, 2,000-component CycloneDX SBOM on FalkorDB v4.24.1:
+        about 1.8 s to ingest with or without the key, within noise
+        (``tests/test_upstream_ingest_falkordb.py``).
+
+        **Identity (lead L8, decision F1).** The node is found by ``name``,
+        ``project_name``, ``project_group`` and ``package_url`` only, exactly:
+        a field missing from the version must be missing on the node
+        (:meth:`_identity_match`), so a no-group, no-purl occurrence never
+        lands on a grouped node with a purl. It is created when there is
+        none, in the same query (a guarded lookup and a conditional
+        ``CREATE``, not a ``MERGE``, which cannot carry the guards); labels
+        are set afterwards in the same query. Before
+        2026-12-30 the type and internal labels were part of the MERGE
+        pattern, so a package that was the root of its own SBOM
+        (``Application``) and a component elsewhere (``Library``), or that one
+        ingest path saw as internal and the other did not, became two nodes.
+        The label rules:
+
+        - exactly one type label; ``Application`` wins, so a component
+          occurrence never demotes an application to ``Library``, and an
+          application occurrence promotes a library node (``type`` follows);
+        - the internal label, ``FALKORDB_INTERNAL_LABEL`` (default
+          ``INTERNAL``, lead L7), is added when the project is internal by
+          the prefix rules and never removed here
+          (:meth:`apply_internal_label_for_prefix_rules` owns labelling);
+        - ``upstream_key`` is set only when, after the labels, the node has
+          neither ``INTERNAL`` nor the configured label.
+
+        :meth:`merge_duplicate_versions` merges the duplicates made before.
+
+        Benchmark (2026-12-30, FalkorDB v4.24.1 in Docker on a laptop,
+        2,000-component CycloneDX SBOM, median of 3,
+        ``tests/test_ingest_cost_falkordb.py``): this method takes 1.3-1.4 s
+        for the 2,000 nodes on an empty graph and 3.0-3.3 s on a graph that
+        already holds 20 other releases of each package, the same with and
+        without the ``Version.package_url`` index; the whole ingest takes
+        1.9-2.1 s on an empty graph, as before the identity change. Re-run
+        after decision F1 (2026-12-31, same set-up, two runs): 1.44-1.50 s on
+        an empty graph and 2.8-3.2 s with 20 other releases; the whole ingest
+        2.15-2.21 s on an empty graph, so the guarded lookup costs about 5 to
+        10 per cent of an ingest of new nodes and nothing measurable on a
+        populated graph.
 
         Args:
             version: The Version to persist.
@@ -614,63 +1404,47 @@ class Persistence:
             )
             return
 
-        if version.project.purl is None or len(version.project.purl) == 0:
+        identity = self._version_identity(version)
+        if identity is None:
+            return
+        if identity["project_name"] is None:
+            # Refused, not stored without a name: with project_name omitted the
+            # MERGE would match any node of the same version and group, so
+            # every unnamed component of a group would become one node.
+            logger.warning(
+                "Cannot create project version: project name is empty (version %s)",
+                identity["name"],
+            )
+            return
+
+        purl_value = identity["package_url"]
+        if purl_value is None:
             logger.debug("Version has no purl: %s", version)
 
-        params: dict[str, Any] = {}
-        main_fields = ""
+        identity_map, guard_e, params = self._identity_match("e", identity)
+        _, guard_n, _ = self._identity_match("n", identity)
 
-        main_fields, params = self._append_to_main_fields(
-            field_name="name",
-            value=version.version,
-            params=params,
-            main_fields=main_fields,
-        )
-        main_fields, params = self._append_to_main_fields(
-            field_name="project_name",
-            value=version.project.name if version.project else None,
-            params=params,
-            main_fields=main_fields,
-        )
-        main_fields, params = self._append_to_main_fields(
-            field_name="project_group",
-            value=version.project.group if version.project else None,
-            params=params,
-            main_fields=main_fields,
-        )
-        # purl is part of the MERGE identity so components sharing
-        # name/project_name/project_group but differing by purl become distinct
-        # nodes (provenance preserved). Null/empty purls are skipped by
-        # _append_to_main_fields, falling back to the name/project_name/
-        # project_group triplet bucket.
-        purl_value = (
-            version.project.purl
-            if version.project and version.project.purl
-            else None
-        )
-        main_fields, params = self._append_to_main_fields(
-            field_name="package_url",
-            value=purl_value,
-            params=params,
-            main_fields=main_fields,
-        )
-
-        name_value_pairs: list[tuple[str, Any]] = [
+        set_pairs: list[tuple[str, Any]] = [
             ("app_id", version.project.application_id if version.project else None),
             ("public_id", version.project.public_app_id if version.project else None),
-            ("type", version.project.type if version.project else None),
-            ("package_url", version.project.purl if version.project else None),
+            # ``type`` is not here: it follows the type label (see
+            # _type_label_clause), so a component occurrence cannot set it
+            # back to Library on an application.
             ("repo", version.project.repo if version.project else None),
             ("sbom_format", version.sbom_format),
         ]
 
         if version.project and version.project.type == ProjectType.Application:
-            name_value_pairs.append(("scan_id", version.scan_id))
+            set_pairs.append(("scan_id", version.scan_id))
 
-        extended_query, params = self._create_extended_query(
-            name_value_pairs=name_value_pairs,
-            params=params,
-        )
+        set_clause = ""
+        for field_name, value in set_pairs:
+            set_clause, params = self._append_to_additional_fields(
+                field_name=field_name,
+                value=value,
+                params=params,
+                additional_fields=set_clause,
+            )
 
         raw_type = "Library"
         if version.project and version.project.type is not None:
@@ -681,77 +1455,207 @@ class Persistence:
         project_type = self._validate_label(raw_type, ALLOWED_PROJECT_TYPES)
 
         internal = version.project is not None and self.is_internal(version.project)
-        internal_label = ":INTERNAL" if internal else ""
+        configured = self._validate_secondary_label_fragment(self._internal_label())
 
-        # Safety: project_type is validated against ALLOWED_PROJECT_TYPES;
-        # internal_label is a hardcoded literal chosen by a boolean;
-        # main_fields/extended_query use only hardcoded field names with
-        # parameterized values — cast(LiteralString, ...) is acceptable.
-        # project_type is backtick-quoted because allowlisted values such as
-        # "Machine-Learning-Model" contain hyphens, which are a Cypher syntax
-        # error as a bare label (CWE-20: latent runtime error, not injection).
+        project_type_value = version.project.type if version.project else None
+        if project_type_value is not None:
+            params["type"] = project_type_value
+        type_clause = self._type_label_clause(
+            project_type, set_type_property=project_type_value is not None
+        )
+        # Added, never removed: the admin back-fill owns internal labelling.
+        # A node keyed while another path saw it as external loses its key
+        # now: an internal node never keeps an upstream_key (§4.1), nor the
+        # deps.dev answer stored for that key unless it came from the graph
+        # (certifier review, residual 1; as the admin back-fill does).
+        internal_clause = (
+            f"SET n:`{configured}` REMOVE n.upstream_key\n"
+            + _CLEAR_DEPSDEV_ANSWER_CLAUSE
+            if internal
+            else ""
+        )
+
+        upstream_clause = ""
+        upstream_key = None if internal else upstream_key_for_purl(purl_value or "")
+        if upstream_key is not None:
+            # docs/design/dependency-freshness-upstream.md §4.1: only external
+            # nodes get a key. The node may already exist and carry the
+            # internal label (applied after INTERNAL_PREFIXES grew, or by the
+            # other ingest path, which merges the admin overlay), so the
+            # guard is in the query, after the labels are set, for both the
+            # literal label older readers use and the configured one. In the
+            # same query, so ingest makes no extra round trip (benchmark in
+            # test_upstream_ingest_falkordb.py).
+            labels = sorted({"INTERNAL", configured})
+            guard = " AND ".join(f"NOT n:`{label}`" for label in labels)
+            upstream_clause = f"""
+            WITH n
+            WHERE {guard}
+            SET n.upstream_key = $upstream_key
+            """
+            params["upstream_key"] = upstream_key
+
+        # Safety (AGENTS.md rule 9): identity_map, the guards and set_clause
+        # use only the hardcoded field names with parameterised values;
+        # type_clause interpolates only ALLOWED_PROJECT_TYPES members
+        # (project_type is validated against it above); internal_clause and
+        # upstream_clause interpolate only labels checked by
+        # _validate_secondary_label_fragment, backtick-quoted because
+        # allowlisted values such as "Machine-Learning-Model" contain hyphens
+        # (CWE-20). Labels are not in the identity pattern: the identity is
+        # the properties alone (lead L8).
+        #
+        # Not a MERGE (decision F1, 2026-12-31): a missing identity field must
+        # match only a node without it, and FalkorDB's MERGE cannot carry the
+        # ``IS NULL`` guards. So: find the node with the guards, create it when
+        # there is none, then find it again to set the rest. The guards are on
+        # the OPTIONAL MATCH itself: FalkorDB v4.24.1 drops a ``WITH ... WHERE``
+        # filter that follows a leading OPTIONAL MATCH. The read and the
+        # create are one query, and FalkorDB runs a writing query under the
+        # graph's write lock from start to end, so two ingests of one
+        # identity cannot both create it (tested with concurrent writers in
+        # tests/test_identity_missing_falkordb.py).
         query = f"""
-            MERGE (
-                n:Version:`{project_type}`{internal_label} {{
-                    {main_fields}
-                }}
-            )
-            {extended_query}
+            OPTIONAL MATCH (e:Version {{{identity_map}}})
+            {guard_e}
+            WITH collect(e) AS found
+            FOREACH (_ IN CASE WHEN size(found) = 0 THEN [1] ELSE [] END |
+                CREATE (:Version {{{identity_map}}}))
+            WITH found
+            MATCH (n:Version {{{identity_map}}})
+            {guard_n}
+            {set_clause}
+            {type_clause}
+            {internal_clause}
+            {upstream_clause}
         """
 
         logger.info(
             "Creating Version node for project=%s version=%s type=%s internal=%s",
-            version.project.name if version.project else "unknown",
-            version.version,
+            identity["project_name"],
+            identity["name"],
             project_type,
             internal,
         )
-        logger.debug("Version MERGE query: %s | param_keys: %s", query, sorted(params))
+        logger.debug("Version upsert query: %s | param_keys: %s", query, sorted(params))
         self.run_query(query=cast(LiteralString, query), params=params)
 
-        # Add scan_id to the version's scan_ids list
-        if version.version and version.project and version.project.name:
+        # Add scan_id to the version's scan_ids list. A missing version is a
+        # valid identity (review L2), so only a missing scan_id is skipped:
+        # [null] is not a storable property value.
+        if version.scan_id is not None:
             logger.debug(
                 "Adding scan ID %s to version %s of project %s",
                 version.scan_id,
-                version.version,
-                version.project.name,
+                identity["name"],
+                identity["project_name"],
             )
-            self._append_scan_id(version, purl_value)
+            self._append_scan_id(identity, version.scan_id)
 
-    def _append_scan_id(self, version: Version, purl_value: Optional[str]) -> None:
-        """Append the version's scan_id to the matching Version node.
+    @staticmethod
+    def _version_identity(version: Version) -> dict[str, Any] | None:
+        """Return the normalised identity properties of a Version.
 
-        Matches the same identity used by the MERGE in
-        :meth:`create_project_version`: it includes ``package_url`` when present
-        so the scan_id attaches to the correct node after the purl split, and
-        omits it to hit the name/project_name/project_group triplet-bucket node.
+        Every query that finds a Version node by identity uses these values
+        (:mod:`sbom_graph_model.identity_text`: FalkorDB's index cannot find a
+        blank or whitespace-padded string, so none is ever stored).
+
+        Values go through
+        :func:`~sbom_graph_model.identity_text.coerce_identity` (review M2): a
+        number is stored as its text, so ``1`` and ``"1"`` are one identity.
+
+        Returns:
+            ``name``, ``project_name``, ``project_group`` and ``package_url``,
+            each ``None`` when missing or blank; or ``None`` (with a warning
+            naming the type only) when a value is of another type, such as a
+            list ``group``: no node is stored or found for it.
+        """
+        project = version.project
+        try:
+            return {
+                "name": coerce_identity(version.version),
+                "project_name": coerce_identity(project.name if project else None),
+                "project_group": coerce_identity(project.group if project else None),
+                "package_url": coerce_identity(project.purl if project else None),
+            }
+        except IdentityTypeError as exc:
+            logger.warning("Ignoring a Version identity: %s", exc)
+            return None
+
+    @classmethod
+    def _identity_match(
+        cls,
+        var: str,
+        identity: dict[str, Any],
+        prefix: str = "",
+        param_names: dict[str, str] | None = None,
+    ) -> tuple[str, str, dict[str, Any]]:
+        """Build the exact identity match of one Version node.
+
+        The rule (decision F1, 2026-12-31): a node matches only when every
+        identity field present in ``identity`` is equal on the node, and
+        every field missing from it (``None``) is missing on the node too;
+        a missing value is equal only to a missing value. Before, the missing
+        fields were left out of the pattern, so a no-group, no-purl
+        occurrence matched (and was merged into) a grouped node with a purl.
 
         Args:
-            version: The version whose scan_id is being recorded.
-            purl_value: The normalised purl (``None`` when null/empty).
+            var: The Cypher variable, a literal of the caller.
+            identity: The normalised identity (:meth:`_version_identity`);
+                ``project_name`` must be present.
+            prefix: Prepended to each parameter name, to match two nodes in
+                one query.
+            param_names: Parameter names for some fields, overriding
+                ``prefix + field``.
+
+        Returns:
+            ``(map, where, params)``: the property map for
+            ``(var:Version {map})`` (present fields, as parameters), the
+            ``WHERE var.f IS NULL AND ...`` clause for the missing fields
+            (empty when none is missing), and the parameters.
+
+        Raises:
+            ValueError: ``project_name`` is missing; no caller stores or links
+                a Version without one, and a map without it would match
+                nodes of every project.
         """
-        match_fields = (
-            "name: $version_name,\n"
-            "                        project_name: $project_name,\n"
-            "                        project_group: $project_group"
-        )
-        params: dict[str, Any] = {
-            "version_name": version.version,
-            "project_name": version.project.name if version.project else None,
-            "project_group": version.project.group if version.project else None,
-            "scan_id": version.scan_id,
-        }
-        if purl_value is not None:
-            match_fields += ",\n                        package_url: $package_url"
-            params["package_url"] = purl_value
-        # Safety: match_fields uses only hardcoded field names with
-        # parameterized values — cast(LiteralString, ...) is acceptable.
+        if identity.get("project_name") is None:
+            raise ValueError("a Version identity needs a project name")
+        names = param_names or {}
+        props: list[str] = []
+        missing: list[str] = []
+        params: dict[str, Any] = {}
+        for field in cls._VERSION_IDENTITY_FIELDS:
+            value = identity.get(field)
+            if value is None:
+                missing.append(f"{var}.{field} IS NULL")
+                continue
+            param = names.get(field, prefix + field)
+            params[param] = value
+            props.append(f"{field}: ${param}")
+        where = "WHERE " + " AND ".join(missing) if missing else ""
+        return ", ".join(props), where, params
+
+    def _append_scan_id(self, identity: dict[str, Any], scan_id: Any) -> None:
+        """Append a scan_id to the Version node with this identity.
+
+        Matches the exact identity :meth:`create_project_version` stored
+        (:meth:`_identity_match`): a missing ``project_group`` or
+        ``package_url`` matches only a node without it, so the scan_id never
+        lands on another node of the same name and version (decision F1).
+
+        Args:
+            identity: The normalised identity (:meth:`_version_identity`).
+            scan_id: The scan_id to record.
+        """
+        identity_map, where, params = self._identity_match("p", identity)
+        params["scan_id"] = scan_id
+        guard = f"{where} AND" if where else "WHERE"
+        # Safety: identity_map and the guard use only hardcoded field names
+        # with parameterised values (_identity_match).
         query = f"""
-                    MATCH (p:Version {{
-                        {match_fields}
-                    }})
-                    WHERE NOT $scan_id IN coalesce(p.scan_ids, [])
+                    MATCH (p:Version {{{identity_map}}})
+                    {guard} NOT $scan_id IN coalesce(p.scan_ids, [])
                     SET p.scan_ids = coalesce(p.scan_ids, []) + [$scan_id]
                 """
         self.run_query(query=cast(LiteralString, query), params=params)
@@ -766,11 +1670,14 @@ class Persistence:
             logger.warning("Cannot create defect: defect is None")
             return
 
-        if defect.id is None:
-            logger.warning("Cannot create defect: defect.id is None")
+        # The stored form of the key (decision F2): FalkorDB's index cannot
+        # find a blank or padded string, so a blank id is no defect.
+        defect_id = _key_text(defect.id)
+        if defect_id is None:
+            logger.warning("Cannot create defect: defect id is empty")
             return
 
-        params = {"id": defect.id}
+        params = {"id": defect_id}
 
         name_value_pairs: list[tuple[str, Any]] = [
             ("source", defect.source),
@@ -801,7 +1708,7 @@ class Persistence:
             {extended_query}
         """
         logger.info(
-            "Creating Defect node id=%s severity=%s", defect.id, defect.severity
+            "Creating Defect node id=%s severity=%s", defect_id, defect.severity
         )
         logger.debug("Defect MERGE query: %s | param_keys: %s", query, sorted(params))
         self.run_query(query=cast(LiteralString, query), params=params)
@@ -821,6 +1728,7 @@ class Persistence:
             aliases: List of cross-reference IDs.
             timestamp: ISO timestamp of enrichment.
         """
+        defect_id = _key_text(defect_id)  # stored form (decision F2)
         if not defect_id:
             return
 
@@ -856,7 +1764,7 @@ class Persistence:
         Returns:
             List of package URL strings.
         """
-        cutoff = datetime.now(tz=timezone.utc) - timedelta(hours=older_than_hours)
+        cutoff = datetime.now(tz=UTC) - timedelta(hours=older_than_hours)
         cutoff_str = cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")
         result = self.run_query(
             query=(
@@ -891,6 +1799,7 @@ class Persistence:
             created_at: ISO timestamp.
             expires_at: Optional expiry ISO timestamp.
         """
+        annotation_id = _key_text(annotation_id)  # decision F2
         if not annotation_id:
             logger.warning("Cannot create policy annotation: annotation_id is empty")
             return
@@ -933,6 +1842,9 @@ class Persistence:
             purl: The package URL of the version.
             annotation_id: The annotation ID.
         """
+        # The stored forms of the keys (identity_text, review D3, decision F2).
+        purl = _key_text(purl)
+        annotation_id = _key_text(annotation_id)
         if not purl or not annotation_id:
             logger.warning(
                 "Cannot create HAS_POLICY edge: purl=%s annotation_id=%s",
@@ -962,6 +1874,7 @@ class Persistence:
         Returns:
             True if a node was deleted, False if not found.
         """
+        annotation_id = _key_text(annotation_id)  # decision F2
         if not annotation_id:
             return False
 
@@ -993,6 +1906,7 @@ class Persistence:
             team: Team name.
             slack_channel: Slack channel.
         """
+        email = _key_text(email)  # the stored form (decision F2)
         if not email:
             logger.warning("Cannot create point of contact: email is empty")
             return
@@ -1012,7 +1926,9 @@ class Persistence:
             MERGE (n:PointOfContact {{email: $email}})
             {extended_query}
         """
-        logger.info("Creating PointOfContact email=%s", email)
+        # No email in the log (review L5, AGENTS.md rule 10): it is personal
+        # data with no purpose here.
+        logger.info("Creating PointOfContact (team=%s)", team)
         self.run_query(query=cast(LiteralString, query), params=params)
 
     def link_contact_to_version(self, email: str, purl: str) -> None:
@@ -1022,10 +1938,14 @@ class Persistence:
             email: The contact email.
             purl: The package URL of the version.
         """
+        # The stored forms of the keys (identity_text, review D3, decision F2).
+        purl = _key_text(purl)
+        email = _key_text(email)
         if not email or not purl:
+            # Which value is missing, not the email (review L5).
             logger.warning(
-                "Cannot create CONTACT_FOR edge: email=%s purl=%s",
-                email,
+                "Cannot create CONTACT_FOR edge: email given=%s purl=%s",
+                bool(email),
                 purl,
             )
             return
@@ -1035,7 +1955,7 @@ class Persistence:
             MATCH (v:Version {package_url: $purl})
             MERGE (c)-[:CONTACT_FOR]->(v)
         """
-        logger.info("Creating CONTACT_FOR edge email=%s -> purl=%s", email, purl)
+        logger.info("Creating CONTACT_FOR edge -> purl=%s", purl)  # no email (L5)
         self.run_query(query=query, params={"email": email, "purl": purl})
 
     def create_vex_statement(
@@ -1059,6 +1979,7 @@ class Persistence:
             source_document: Source document URI.
             timestamp: ISO timestamp.
         """
+        statement_id = _key_text(statement_id)  # decision F2
         if not statement_id:
             logger.warning("Cannot create VEX statement: statement_id is empty")
             return
@@ -1094,6 +2015,9 @@ class Persistence:
             statement_id: The VEX statement ID.
             purl: The package URL of the version.
         """
+        # The stored forms of the keys (identity_text, review D3, decision F2).
+        purl = _key_text(purl)
+        statement_id = _key_text(statement_id)
         if not statement_id or not purl:
             return
 
@@ -1112,6 +2036,9 @@ class Persistence:
             statement_id: The VEX statement ID.
             defect_id: The defect/vulnerability ID.
         """
+        # The stored forms of the keys (decision F2).
+        statement_id = _key_text(statement_id)
+        defect_id = _key_text(defect_id)
         if not statement_id or not defect_id:
             return
 
@@ -1151,6 +2078,7 @@ class Persistence:
             tag: Tag for the linked version.
             commit: Commit hash for the linked version.
         """
+        url = _key_text(url)  # the stored form (decision F2)
         if not url:
             logger.warning("Cannot create source repository: url is empty")
             return
@@ -1183,6 +2111,9 @@ class Persistence:
             purl: The package URL of the version.
             repo_url: The repository URL.
         """
+        # The stored forms of the keys (identity_text, review D3, decision F2).
+        purl = _key_text(purl)
+        repo_url = _key_text(repo_url)
         if not purl or not repo_url:
             logger.warning(
                 "Cannot create HAS_SOURCE edge: purl=%s repo_url=%s",
@@ -1199,62 +2130,120 @@ class Persistence:
         logger.info("Creating HAS_SOURCE edge purl=%s -> repo=%s", purl, repo_url)
         self.run_query(query=query, params={"purl": purl, "repo_url": repo_url})
 
+    @classmethod
+    def _version_match_by_name(
+        cls,
+        project_name: str | None,
+        project_group: str | None,
+        version_name: str | None,
+        package_url: str | None = None,
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Build the ``MATCH`` pattern for a Version found by its identity.
+
+        The values are normalised first (:mod:`sbom_graph_model.identity_text`),
+        so a blank or padded value matches the node ingest stored. The match
+        is exact (:meth:`_identity_match`, decision F1): a missing group or
+        purl matches only a node without one. Before 2026-12-31 the purl was
+        not part of this match and a missing group was left out, so a link for
+        a no-group, no-purl component landed on every node of that name and
+        version.
+
+        Returns:
+            ``(pattern, params)``, the pattern being ``(v:Version {...})``
+            followed by its ``WHERE`` guard when a field is missing, or
+            ``None`` when the project name is blank (ingest refuses one, so no
+            node has that identity) or a value is not text or a number. A
+            missing version is an identity like any other (review L2,
+            2026-12-31): it matches the node stored without one, as
+            :meth:`create_dependency` does; before, it was refused, so a
+            version-less component got no licence or source edge.
+        """
+        version = Version()
+        version.version = version_name
+        version.project = Project()
+        version.project.name = project_name
+        version.project.group = project_group
+        version.project.purl = package_url
+        identity = cls._version_identity(version)
+        if identity is None:
+            return None
+        if identity["project_name"] is None:
+            logger.warning("Cannot link a Version without a project name")
+            return None
+        identity_map, where, params = cls._identity_match(
+            "v", identity, param_names={"name": "version_name"}
+        )
+        return f"(v:Version {{{identity_map}}}) {where}".rstrip(), params
+
     def link_version_to_source_by_name(
         self,
         project_name: str,
         project_group: str | None,
         version_name: str,
         repo_url: str,
+        *,
+        package_url: str | None = None,
     ) -> None:
         """Create a HAS_SOURCE edge using version identity fields.
 
-        Useful during SBOM ingestion when the purl may not yet be set.
+        The Version is matched on its whole identity (decision F1,
+        2026-12-31): pass the component's ``package_url``; without one, only
+        a node that has no purl matches.
 
         Args:
             project_name: The project name.
             project_group: The project group (may be None).
             version_name: The version string.
             repo_url: The repository URL.
+            package_url: The component's purl, or ``None`` when it has none.
         """
+        repo_url = _key_text(repo_url)  # the stored form (decision F2)
         if not repo_url:
             return
 
-        params: dict[str, Any] = {
-            "project_name": project_name,
-            "version_name": version_name,
-            "repo_url": repo_url,
-        }
-
-        if project_group is not None:
-            query = """
-                MATCH (v:Version {
-                    name: $version_name,
-                    project_name: $project_name,
-                    project_group: $project_group
-                })
-                MATCH (r:SourceRepository {url: $repo_url})
-                MERGE (v)-[:HAS_SOURCE]->(r)
-            """
-            params["project_group"] = project_group
-        else:
-            query = """
-                MATCH (v:Version {name: $version_name, project_name: $project_name})
-                MATCH (r:SourceRepository {url: $repo_url})
+        found = self._version_match_by_name(
+            project_name, project_group, version_name, package_url
+        )
+        if found is None:
+            return
+        version_match, params = found
+        params["repo_url"] = repo_url
+        # Safety: version_match is a hardcoded pattern with parameterised
+        # values (_version_match_by_name).
+        query = f"""
+                MATCH {version_match}
+                MATCH (r:SourceRepository {{url: $repo_url}})
                 MERGE (v)-[:HAS_SOURCE]->(r)
             """
 
         logger.info(
             "Creating HAS_SOURCE edge %s/%s -> %s",
-            project_name,
-            version_name,
+            params["project_name"],
+            params.get("version_name"),
             repo_url,
         )
-        self.run_query(query=query, params=params)
+        self.run_query(query=cast(LiteralString, query), params=params)
 
     # Edge creation methods
 
     def create_dependency(self, parent: Version, child: Version) -> None:
         """Connect a dependency version to its parent version.
+
+        Matches both ends on identity properties only, never on type or
+        internal labels, so it finds the one node per identity that
+        :meth:`create_project_version` keeps (lead L8). Each end matches
+        exactly (:meth:`_identity_match`, decision F1, 2026-12-31): a missing
+        group or purl matches only a node without one, and a present purl
+        must be equal. Before, an end without a group was found by
+        ``package_url STARTS WITH`` the purl up to its version (so a node
+        with other qualifiers matched too) and the purl of a grouped end was
+        not checked at all; an end with neither a group nor a purl was
+        refused as ambiguous. With the exact match it is not ambiguous, so it
+        is linked. Benchmark
+        (2026-12-30, FalkorDB v4.24.1, ``tests/test_ingest_cost_falkordb.py``):
+        the 2,000 edges of a 2,000-component SBOM take 0.6-0.8 s, empty graph
+        or one holding 20 other releases of each package, with or without
+        the ``Version.package_url`` index.
 
         Args:
             parent: The parent version.
@@ -1270,62 +2259,30 @@ class Persistence:
             )
             return
 
-        params = {
-            "child_version": child.version,
-            "child_project_name": child.project.name if child.project else None,
-            "parent_version": parent.version,
-            "parent_project_name": parent.project.name if parent.project else None,
-        }
+        # The same normalised identity as the nodes ingest stored.
+        parent_id = self._version_identity(parent)
+        child_id = self._version_identity(child)
+        if parent_id is None or child_id is None:
+            return
+        if parent_id["project_name"] is None or child_id["project_name"] is None:
+            logger.warning("Cannot create dependency: a project name is empty")
+            return
+        pv_map, pv_where, params = self._identity_match(
+            "pv", parent_id, prefix="parent_"
+        )
+        cv_map, cv_where, child_params = self._identity_match(
+            "cv", child_id, prefix="child_"
+        )
+        params.update(child_params)
 
-        if parent.project.group is None:
-            if parent.project.purl is None:
-                logger.warning("Cannot create dependency: parent has no group or purl")
-                return
-            params["parent_purl_prefix"] = self._get_purl_prefix(parent.project.purl)
-            pv = (
-                "pv:Version {name: $parent_version, project_name: $parent_project_name}"
-            )
-            pv_where_clause = "WHERE pv.package_url STARTS WITH $parent_purl_prefix"
-        else:
-            params["parent_project_group"] = parent.project.group
-            pv = """
-            pv:Version {
-                name: $parent_version, 
-                project_name: $parent_project_name, 
-                project_group: $parent_project_group
-            }"""
-            pv_where_clause = ""
-
-        if child.project.group is None:
-            if child.project.purl is None:
-                logger.warning("Cannot create dependency: child has no group or purl")
-                return
-            params["child_purl_prefix"] = self._get_purl_prefix(child.project.purl)
-            cv = "cv:Version {name: $child_version, project_name: $child_project_name}"
-            cv_where_clause = "WHERE cv.package_url STARTS WITH $child_purl_prefix"
-        else:
-            params["child_project_group"] = child.project.group
-            cv = """
-            cv:Version {
-                name: $child_version, 
-                project_name: $child_project_name, 
-                project_group: $child_project_group
-            }"""
-            cv_where_clause = ""
-
-        # Safety: pv/cv/where clauses are built from hardcoded Cypher
-        # fragments with parameterized values — no external identifiers.
+        # Safety: the maps and guards are built from hardcoded field names
+        # with parameterised values (_identity_match), no external identifiers.
         query = f"""
-            MATCH 
-            (
-                {pv}
-            )
-            {pv_where_clause} 
-            CALL {{ 
-                MATCH (
-                    {cv}
-                )
-                {cv_where_clause}
+            MATCH (pv:Version {{{pv_map}}})
+            {pv_where}
+            CALL {{
+                MATCH (cv:Version {{{cv_map}}})
+                {cv_where}
                 RETURN cv
             }}
             MERGE (pv)-[:DEPENDENCY_VERSION]->(cv)
@@ -1337,11 +2294,17 @@ class Persistence:
             child.project.name if child.project else "?",
             child.version,
         )
-        logger.debug("Dependency MERGE query: %s | param_keys: %s", query, sorted(params))
+        logger.debug(
+            "Dependency MERGE query: %s | param_keys: %s", query, sorted(params)
+        )
         self.run_query(query=cast(LiteralString, query), params=params)
 
     def create_version_defect(self, version_defect: VersionDefect) -> None:
         """Connect a project version to a Defect.
+
+        The Version is matched exactly (:meth:`_identity_match`, decision F1,
+        2026-12-31), as in :meth:`create_dependency`; a version with neither a
+        group nor a purl is linked to the one node without either.
 
         Args:
             version_defect: The VersionDefect relationship to create.
@@ -1364,42 +2327,27 @@ class Persistence:
             logger.warning("Cannot create version_defect: defect is None")
             return
 
-        project = version_defect.project_version.project
+        identity = self._version_identity(version_defect.project_version)
+        if identity is None:
+            return
+        if identity["project_name"] is None:
+            logger.warning("Cannot create version_defect: project name is empty")
+            return
 
-        if project.group is None:
-            pv = "pv:Version {name: $version_name, project_name: $project_name}"
-            pv_where_clause = "WHERE pv.package_url STARTS WITH $purl_prefix"
-        else:
-            pv = (
-                "pv:Version {name: $version_name, project_name: $project_name, "
-                "project_group: $project_group}"
-            )
-            pv_where_clause = ""
+        pv_map, pv_where, params = self._identity_match(
+            "pv", identity, param_names={"name": "version_name"}
+        )
+        defect_id = _key_text(version_defect.defect.id)
+        if defect_id is None:
+            logger.warning("Cannot create version_defect: defect id is empty")
+            return
+        params["id"] = defect_id
 
-        params = {
-            "version_name": version_defect.project_version.version,
-            "project_name": project.name,
-            "id": version_defect.defect.id,
-        }
-
-        if project.group is None:
-            if project.purl is None:
-                logger.warning(
-                    "Cannot create version_defect: project has no group or purl"
-                )
-                return
-            params["purl_prefix"] = self._get_purl_prefix(project.purl)
-        else:
-            params["project_group"] = project.group
-
-        # Safety: pv/where clause are built from hardcoded Cypher fragments
-        # with parameterized values — no external identifiers.
+        # Safety: the map and guard are built from hardcoded field names with
+        # parameterised values (_identity_match), no external identifiers.
         query = f"""
-                MATCH
-                (
-                    {pv}
-                )
-                {pv_where_clause}
+                MATCH (pv:Version {{{pv_map}}})
+                {pv_where}
                 CALL {{
                     MATCH (defect:Defect {{id: $id}})
                     RETURN defect
@@ -1409,11 +2357,13 @@ class Persistence:
 
         logger.info(
             "Creating version-defect edge version=%s project=%s defect=%s",
-            version_defect.project_version.version,
-            project.name,
-            version_defect.defect.id,
+            identity["name"],
+            identity["project_name"],
+            defect_id,
         )
-        logger.debug("VersionDefect MERGE query: %s | param_keys: %s", query, sorted(params))
+        logger.debug(
+            "VersionDefect MERGE query: %s | param_keys: %s", query, sorted(params)
+        )
         self.run_query(query=cast(LiteralString, query), params=params)
 
     # License methods
@@ -1427,7 +2377,24 @@ class Persistence:
         newline in an attacker-supplied freetext license name must not reach the
         logs or the graph verbatim.
         """
-        return value.replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()[:255]
+        return (
+            value.replace("\r", " ").replace("\n", " ").replace("\t", " ").strip()[:255]
+        )
+
+    @classmethod
+    def _license_key(cls, spdx_id: Any) -> Any:
+        """Return the stored form of a ``License.spdx_id``, or ``None``.
+
+        The same at every write and lookup (decision F2, 2026-12-31): the
+        freetext clean-up (:meth:`_clean_license_text`), then
+        :func:`~sbom_graph_model.identity_text.normalise_identity`, because
+        the cut to 255 characters can leave trailing whitespace the index
+        would trim. A value that is not a string is returned unchanged.
+        """
+        if not isinstance(spdx_id, str):
+            # A number is its text; another type is no licence (review M2).
+            return _key_text(spdx_id)
+        return normalise_identity(cls._clean_license_text(spdx_id))
 
     def create_license(
         self,
@@ -1446,9 +2413,18 @@ class Persistence:
             name: Human-readable license name. Defaults to *spdx_id*.
             url: URL to the license text.
             risk_category: A :class:`LicenseRiskCategory` value.
-                Unrecognised strings are normalised to ``"unknown"``.
+                Unrecognised strings are normalised to ``"unknown"``. A new
+                node always gets a category; an existing node's category is
+                only replaced by a real classification, never by
+                ``"unknown"``.
+
+        SBOM ingest passes the model default (``unknown``) for every licence
+        it sees, and enrichment (``sbom_graph_enrichment.tasks``) passes the
+        ClearlyDefined classification. Before 2026-12-30 the MERGE set the
+        category on match too, so every ingest reset a classified licence to
+        ``unknown`` until enrichment ran again (lead L4).
         """
-        spdx_id = self._clean_license_text(spdx_id) if spdx_id else spdx_id
+        spdx_id = self._license_key(spdx_id)
         if not spdx_id:
             logger.warning("Cannot create license: spdx_id is empty")
             return
@@ -1457,21 +2433,26 @@ class Persistence:
 
         safe_category = LicenseRiskCategory.from_str(risk_category)
 
-        params: dict[str, Any] = {"spdx_id": spdx_id}
-        name_value_pairs: list[tuple[str, Any]] = [
-            ("name", name or spdx_id),
-            ("url", url),
-            ("risk_category", safe_category),
-        ]
+        params: dict[str, Any] = {
+            "spdx_id": spdx_id,
+            "name": name or spdx_id,
+            "risk_category": safe_category,
+        }
+        on_create = ["n.name = $name", "n.risk_category = $risk_category"]
+        on_match = ["n.name = $name"]
+        if url is not None:
+            params["url"] = url
+            on_create.append("n.url = $url")
+            on_match.append("n.url = $url")
+        if safe_category != LicenseRiskCategory.UNKNOWN:
+            on_match.append("n.risk_category = $risk_category")
 
-        extended_query, params = self._create_extended_query(
-            name_value_pairs=name_value_pairs,
-            params=params,
-        )
-
+        # Safety: the SET items are the literals above; values are parameters
+        # (AGENTS.md rule 9).
         query = f"""
             MERGE (n:License {{spdx_id: $spdx_id}})
-            {extended_query}
+            ON CREATE SET {", ".join(on_create)}
+            ON MATCH SET {", ".join(on_match)}
         """
         logger.info("Creating License node spdx_id=%s", spdx_id)
         self.run_query(query=cast(LiteralString, query), params=params)
@@ -1486,6 +2467,9 @@ class Persistence:
             purl: The package URL of the version.
             spdx_id: The SPDX identifier of the license.
         """
+        # The stored forms of the keys (identity_text, review D3, decision F2).
+        purl = _key_text(purl)
+        spdx_id = self._license_key(spdx_id)
         if not purl or not spdx_id:
             logger.warning(
                 "Cannot create version-license edge: purl=%s spdx_id=%s",
@@ -1509,69 +2493,69 @@ class Persistence:
         project_group: str | None,
         version_name: str,
         spdx_id: str,
+        *,
+        package_url: str | None = None,
     ) -> None:
         """Create a HAS_LICENSE edge using version identity fields.
 
-        Useful during CycloneDX ingestion when the purl may not yet be
-        set on the Version node.
+        The Version is matched on its whole identity (decision F1,
+        2026-12-31): pass the component's ``package_url``; without one, only
+        a node that has no purl matches.
 
         Args:
             project_name: The project name.
             project_group: The project group (may be None).
             version_name: The version string.
             spdx_id: The SPDX identifier of the license.
+            package_url: The component's purl, or ``None`` when it has none.
         """
+        spdx_id = self._license_key(spdx_id)  # the stored form (decision F2)
         if not spdx_id:
             return
 
-        params: dict[str, Any] = {
-            "project_name": project_name,
-            "version_name": version_name,
-            "spdx_id": spdx_id,
-        }
-
-        if project_group is not None:
-            query = """
-                MATCH (v:Version {
-                    name: $version_name,
-                    project_name: $project_name,
-                    project_group: $project_group
-                })
-                MATCH (l:License {spdx_id: $spdx_id})
-                MERGE (v)-[:HAS_LICENSE]->(l)
-            """
-            params["project_group"] = project_group
-        else:
-            query = """
-                MATCH (v:Version {name: $version_name, project_name: $project_name})
-                MATCH (l:License {spdx_id: $spdx_id})
+        found = self._version_match_by_name(
+            project_name, project_group, version_name, package_url
+        )
+        if found is None:
+            return
+        version_match, params = found
+        params["spdx_id"] = spdx_id
+        # Safety: version_match is a hardcoded pattern with parameterised
+        # values (_version_match_by_name).
+        query = f"""
+                MATCH {version_match}
+                MATCH (l:License {{spdx_id: $spdx_id}})
                 MERGE (v)-[:HAS_LICENSE]->(l)
             """
 
         logger.info(
             "Creating HAS_LICENSE edge %s/%s -> %s",
-            project_name,
-            version_name,
+            params["project_name"],
+            params.get("version_name"),
             spdx_id,
         )
-        self.run_query(query=query, params=params)
+        self.run_query(query=cast(LiteralString, query), params=params)
 
     # Labeling methods
 
     def label_projects_with_type_information(self) -> None:
-        """Add type labels to all Version nodes."""
+        """Add type labels to all Version nodes.
+
+        Returns a count, not the nodes: a write that returned every node
+        would reach the result-set cap and raise after it had been applied.
+        """
         self.run_query(
             query="""
                 MATCH (p:Version {type: 'library'})
                 SET p:Library
-                RETURN p
+                RETURN count(p) AS n
             """
         )
         self.run_query(
             query="""
                 MATCH (p:Version {type: 'application'})
                 SET p:Application
-                RETURN p
+                RETURN count(p) AS n
             """
         )
 
@@ -1613,6 +2597,10 @@ class Persistence:
             List of dicts with keys ``name``, ``project_name``, and
             ``project_group`` (any of which may be ``None``).
         """
+        # The stored form of the purl (identity_text, review D3).
+        purl = _key_text(purl)
+        if purl is None:
+            return []
         result = self.run_query(
             query=(
                 "MATCH (v:Version) WHERE v.package_url = $purl "
@@ -1652,8 +2640,27 @@ class Persistence:
 
     # Centrality methods
 
+    # Stored degrees use the centrality report's definition (2026-12-30): only
+    # DEPENDENCY_VERSION edges, counted as distinct *other* projects (group and
+    # name). The earlier untyped ``SET n.inDegree = SIZE((n)<--())`` counted
+    # SBOM, licence, trust-score, defect and source links, and FalkorDB
+    # v4.24.1 refuses it outright ("Unable to locate a value with alias").
+    _DEGREE_QUERY = """
+        MATCH (n:Version:{label})
+        OPTIONAL MATCH {pattern}
+        WHERE NOT (m.project_name = n.project_name
+                   AND coalesce(m.project_group, '') = coalesce(n.project_group, ''))
+        WITH n, count(DISTINCT CASE WHEN m IS NULL THEN NULL
+                      ELSE [coalesce(m.project_group, ''), m.project_name] END) AS degree
+        SET n.{prop} = degree
+        RETURN count(n)
+    """
+
     def add_inward_centrality_scores(self, internal_label: str | None = None) -> None:
-        """Set ``inDegree`` on internal ``Version`` nodes (incoming edge count).
+        """Set ``inDegree`` on internal ``Version`` nodes.
+
+        ``inDegree`` is the number of distinct other projects with a version
+        that depends on this one (``DEPENDENCY_VERSION`` edges only).
 
         Args:
             internal_label: Secondary graph label for internal versions (validated),
@@ -1661,25 +2668,31 @@ class Persistence:
                 configuration.
         """
         label = self._validate_secondary_label_fragment(internal_label or "INTERNAL")
+        # Only the validated label and two constants are formatted in (rule 9).
         self.run_query(
-            query=f"""
-                MATCH (n:Version:{label})
-                SET n.inDegree = SIZE((n)<--())
-            """
+            query=self._DEGREE_QUERY.format(
+                label=label,
+                pattern="(m:Version)-[:DEPENDENCY_VERSION]->(n)",
+                prop="inDegree",
+            )
         )
 
     def add_outward_centrality_scores(self, internal_label: str | None = None) -> None:
-        """Set ``outDegree`` on internal ``Version`` nodes (outgoing edge count).
+        """Set ``outDegree`` on internal ``Version`` nodes.
+
+        ``outDegree`` is the number of distinct other projects this version
+        depends on (``DEPENDENCY_VERSION`` edges only).
 
         Args:
             internal_label: Same semantics as :meth:`add_inward_centrality_scores`.
         """
         label = self._validate_secondary_label_fragment(internal_label or "INTERNAL")
         self.run_query(
-            query=f"""
-                MATCH (n:Version:{label})
-                SET n.outDegree = SIZE((n)-->())
-            """
+            query=self._DEGREE_QUERY.format(
+                label=label,
+                pattern="(n)-[:DEPENDENCY_VERSION]->(m:Version)",
+                prop="outDegree",
+            )
         )
 
     def refresh_internal_degree_centrality(
@@ -1687,8 +2700,10 @@ class Persistence:
     ) -> None:
         """Refresh stored in- and out-degree counts for internal ``Version`` nodes.
 
-        Used by scheduled enrichment so reports and queries can read ``inDegree`` /
-        ``outDegree`` properties without recomputing ``SIZE()`` on every request.
+        Used by scheduled enrichment so ad-hoc queries can read ``inDegree`` /
+        ``outDegree`` properties. The centrality report computes its counts
+        live (``FalkorDBService.get_internal_centrality``) with the same
+        definition.
 
         Args:
             internal_label: Secondary label fragment (default ``INTERNAL``).
@@ -1730,6 +2745,7 @@ class Persistence:
             scorecard_raw: Optional raw Scorecard JSON.
             depsdev_raw: Optional raw deps.dev JSON.
         """
+        purl = _key_text(purl)  # the stored form (decision F2)
         if not purl:
             logger.warning("Cannot create TrustScore: purl is empty")
             return
@@ -1786,6 +2802,8 @@ class Persistence:
         Args:
             purl: The package URL shared by the Version and TrustScore nodes.
         """
+        # The stored form of the purl (identity_text, review D3).
+        purl = _key_text(purl)
         if not purl:
             return
 
@@ -1815,8 +2833,10 @@ class Persistence:
             effective_score: Blended own + inherited score (0--10).
             inherited_score: Weighted aggregate from deps (0--10).
             min_path_score: Weakest direct_score on any dependency path (0--10).
-            dep_count: Number of deps used in the calculation.
+            dep_count: Distinct scored packages reachable within the
+                propagation depth limit (direct + transitive).
         """
+        purl = _key_text(purl)  # the stored form (decision F2)
         if not purl:
             return
 
@@ -1838,26 +2858,65 @@ class Persistence:
             },
         )
 
+    #: TrustScore nodes, keyset-paged by node id (audit finding H1).
+    _TRUST_SCORES_PAGE_QUERY: LiteralString = (
+        "MATCH (t:TrustScore) WHERE id(t) > $after "
+        "RETURN id(t) AS id, t.purl AS purl, t.direct_score AS direct_score, "
+        "t.effective_score AS effective_score, "
+        "t.inherited_score AS inherited_score, "
+        "t.min_path_score AS min_path_score, "
+        "t.confidence AS confidence, "
+        "t.dep_count AS dep_count "
+        "ORDER BY id LIMIT $limit"
+    )
+
+    #: One row per parent Version with its child purls, keyset-paged by the
+    #: parent's id (audit finding H1). The page of parents is chosen first,
+    #: and ``OPTIONAL MATCH`` keeps parents without children, so a short page
+    #: means the end. The ``WITH p`` before the edge match keeps the planner
+    #: expanding from the page's parents rather than scanning edges.
+    _PROPAGATION_EDGES_PAGE_QUERY: LiteralString = (
+        "MATCH (p:Version) WHERE id(p) > $after AND p.package_url IS NOT NULL "
+        "WITH p ORDER BY id(p) LIMIT $limit "
+        "OPTIONAL MATCH (p)-[:DEPENDENCY_VERSION]->(c:Version) "
+        "WHERE c.package_url IS NOT NULL "
+        "RETURN id(p) AS id, p.package_url AS parent_purl, "
+        "collect(DISTINCT c.package_url) AS child_purls"
+    )
+
+    def _keyset_pages(self, query: LiteralString) -> list[dict[str, Any]]:
+        """All rows of a query paged by ``$after`` / ``$limit`` on ``id``.
+
+        Each page has at most :data:`PAGE_ROWS` rows, half the result-set
+        cap, so no page can be the cut one; a short page is the last. A node
+        created during the read with a reused lower id (FalkorDB reuses
+        deleted ids) is missed by this read; the next run sees it.
+        """
+        rows: list[dict[str, Any]] = []
+        after = -1
+        while True:
+            page = self.run_query(
+                query=query, params={"after": after, "limit": PAGE_ROWS}
+            ).result_set
+            rows.extend(page)
+            if len(page) < PAGE_ROWS:
+                return rows
+            # Rows are not ordered after aggregation, so take the largest id.
+            after = max(row["id"] for row in page)
+
     def get_all_trust_scores(self) -> list[dict[str, Any]]:
         """Return all TrustScore nodes as dictionaries.
 
-        Used by the propagation task to read current direct_scores.
+        Used by the propagation task to read current direct_scores. Read in
+        keyset pages of :data:`PAGE_ROWS` so a large graph is never cut at
+        FalkorDB's result-set cap (audit finding H1). Measured 2026-12-30 on
+        v4.24.1: 50,000 TrustScore nodes in 10 pages, 0.65 s (each page
+        re-sorts the nodes after its cursor).
 
         Returns:
             List of dictionaries with purl, direct_score, effective_score,
             inherited_score, min_path_score, confidence, and dep_count.
         """
-        result = self.run_query(
-            query=(
-                "MATCH (t:TrustScore) "
-                "RETURN t.purl AS purl, t.direct_score AS direct_score, "
-                "t.effective_score AS effective_score, "
-                "t.inherited_score AS inherited_score, "
-                "t.min_path_score AS min_path_score, "
-                "t.confidence AS confidence, "
-                "t.dep_count AS dep_count"
-            ),
-        )
         return [
             {
                 "purl": row.get("purl"),
@@ -1868,34 +2927,33 @@ class Persistence:
                 "confidence": row.get("confidence"),
                 "dep_count": row.get("dep_count"),
             }
-            for row in result.result_set
+            for row in self._keyset_pages(self._TRUST_SCORES_PAGE_QUERY)
         ]
 
     def get_dependency_graph_for_propagation(self) -> list[dict[str, str]]:
         """Return the dependency adjacency list for trust score propagation.
 
-        Returns pairs of (parent_purl, child_purl) from the
-        DEPENDENCY_VERSION edges, only for versions that have package_url set.
+        Returns the distinct (parent_purl, child_purl) pairs of the
+        DEPENDENCY_VERSION edges between versions that have package_url set.
+        Read as one row per parent version with its children collected,
+        keyset-paged by the parent's id, so neither the number of edges nor
+        the number of parents can reach the result-set cap (audit finding
+        H1: past 10,000 rows propagation treated packages as leaves).
+        Measured 2026-12-30 on v4.24.1: 21,000 Versions / 21,000 edges in
+        0.27 s.
 
         Returns:
             List of dicts with ``parent_purl`` and ``child_purl`` keys.
         """
-        result = self.run_query(
-            query=(
-                "MATCH (parent:Version)-[:DEPENDENCY_VERSION]->(child:Version) "
-                "WHERE parent.package_url IS NOT NULL "
-                "AND child.package_url IS NOT NULL "
-                "RETURN DISTINCT parent.package_url AS parent_purl, "
-                "child.package_url AS child_purl"
-            ),
-        )
-        return [
-            {
-                "parent_purl": row.get("parent_purl"),
-                "child_purl": row.get("child_purl"),
-            }
-            for row in result.result_set
-        ]
+        pairs: dict[tuple[str, str], None] = {}
+        for row in self._keyset_pages(self._PROPAGATION_EDGES_PAGE_QUERY):
+            parent = row.get("parent_purl")
+            if not parent:
+                continue
+            for child in row.get("child_purls") or []:
+                if child:
+                    pairs[(parent, child)] = None
+        return [{"parent_purl": p, "child_purl": c} for p, c in pairs]
 
     # SBOM Record methods
 
@@ -1909,6 +2967,7 @@ class Persistence:
         tool_version: str | None = None,
         serial_number: str | None = None,
         document_hash: str | None = None,
+        dependency_graph: SbomDependencyGraph | None = None,
     ) -> None:
         """Create or update an SBOMRecord node.
 
@@ -1924,7 +2983,13 @@ class Persistence:
             tool_version: Optional tool version.
             serial_number: Optional CycloneDX serialNumber.
             document_hash: Optional SHA-256 hash of the SBOM document.
+            dependency_graph: The processor's ``dependency_graph``
+                (:class:`SbomDependencyGraph`). Writes ``unlinked_count``,
+                ``has_dependency_graph`` and the root fields that have a
+                value. ``None`` writes none of them, so readers treat the
+                record as approximate rather than reading a guess.
         """
+        record_id = _key_text(record_id)  # stored form (decision F2)
         if not record_id:
             logger.warning("Cannot create SBOM record: record_id is empty")
             return
@@ -1959,6 +3024,20 @@ class Persistence:
         if document_hash is not None:
             params["document_hash"] = document_hash
             opt_sets.append("n.document_hash = $document_hash")
+        if isinstance(dependency_graph, SbomDependencyGraph):
+            graph_fields: dict[str, Any] = {
+                "root_purl": dependency_graph.root_purl,
+                "root_project_group": dependency_graph.root_project_group,
+                "root_project_name": dependency_graph.root_project_name,
+                "root_version": dependency_graph.root_version,
+                "unlinked_count": dependency_graph.unlinked_count,
+                "has_dependency_graph": dependency_graph.has_dependency_graph,
+            }
+            for field, value in graph_fields.items():
+                if value is not None:
+                    params[field] = value
+                    # field is one of the literal keys above.
+                    opt_sets.append(f"n.{field} = ${field}")
 
         extra = ", " + ", ".join(opt_sets) if opt_sets else ""
         query = f"""
@@ -1973,16 +3052,26 @@ class Persistence:
                 n.source = $source{extra}
         """
 
-        logger.info("Creating SBOMRecord record_id=%s format=%s", record_id, format)
+        logger.info(
+            "Creating SBOMRecord record_id=%s format=%s", record_id, sbom_format
+        )
         self.run_query(query=cast(LiteralString, query), params=params)
 
     def link_version_to_sbom_record(self, purl: str, record_id: str) -> None:
         """Create a PRODUCED_BY_SBOM edge from Version to SBOMRecord.
 
+        Links **every** Version with this purl, whatever its group (review M1,
+        2026-12-31). Ingest must not use it: an SBOM produced one occurrence,
+        so ingest links by the whole identity with
+        :meth:`link_version_to_sbom_record_by_name` and ``package_url=``.
+
         Args:
             purl: The package URL of the version.
             record_id: The SBOM record identifier.
         """
+        # The stored forms of the keys (identity_text, review D3, decision F2).
+        purl = _key_text(purl)
+        record_id = _key_text(record_id)
         if not purl or not record_id:
             logger.warning(
                 "Cannot create PRODUCED_BY_SBOM edge: purl=%s record_id=%s",
@@ -2007,51 +3096,270 @@ class Persistence:
         project_group: str | None,
         version_name: str,
         record_id: str,
+        *,
+        package_url: str | None = None,
     ) -> None:
         """Create a PRODUCED_BY_SBOM edge using version identity fields.
 
-        Useful during SBOM ingestion when the purl may not yet be set.
+        Ingest calls this for a component without a purl
+        (:meth:`link_version_to_sbom_record` takes the others). The Version
+        is matched on its whole identity (decision F1, 2026-12-31): without a
+        ``package_url``, only a node that has no purl matches.
 
         Args:
             project_name: The project name.
             project_group: The project group (may be None).
             version_name: The version string.
             record_id: The SBOM record identifier.
+            package_url: The component's purl, or ``None`` when it has none.
         """
+        record_id = _key_text(record_id)  # stored form (decision F2)
         if not record_id:
             return
 
-        params: dict[str, Any] = {
-            "project_name": project_name,
-            "version_name": version_name,
-            "record_id": record_id,
-        }
-
-        if project_group is not None:
-            query = """
-                MATCH (v:Version {
-                    name: $version_name,
-                    project_name: $project_name,
-                    project_group: $project_group
-                })
-                MATCH (s:SBOMRecord {record_id: $record_id})
-                MERGE (v)-[:PRODUCED_BY_SBOM]->(s)
-            """
-            params["project_group"] = project_group
-        else:
-            query = """
-                MATCH (v:Version {name: $version_name, project_name: $project_name})
-                MATCH (s:SBOMRecord {record_id: $record_id})
+        found = self._version_match_by_name(
+            project_name, project_group, version_name, package_url
+        )
+        if found is None:
+            return
+        version_match, params = found
+        params["record_id"] = record_id
+        # Safety: version_match is a hardcoded pattern with parameterised
+        # values (_version_match_by_name).
+        query = f"""
+                MATCH {version_match}
+                MATCH (s:SBOMRecord {{record_id: $record_id}})
                 MERGE (v)-[:PRODUCED_BY_SBOM]->(s)
             """
 
         logger.info(
             "Creating PRODUCED_BY_SBOM edge %s/%s -> record=%s",
-            project_name,
-            version_name,
+            params["project_name"],
+            params.get("version_name"),
             record_id,
         )
-        self.run_query(query=query, params=params)
+        self.run_query(query=cast(LiteralString, query), params=params)
+
+    # ------------------------------------------------------------------
+    # Latest / latest-minor version flags
+    # (docs/design/version-scope-filtering.md)
+    # ------------------------------------------------------------------
+
+    #: Projects per read/write batch. One batch reads one row per version
+    #: string (four short columns), so 500 projects with a few dozen versions
+    #: each stays well under a megabyte (threat model D4).
+    VERSION_FLAG_BATCH = 500
+
+    @staticmethod
+    def project_keys_from_processed(
+        projects: dict[str, tuple[Any, Any]],
+    ) -> list[tuple[str, str]]:
+        """Return the distinct ``(project_group, project_name)`` keys of an ingest.
+
+        Args:
+            projects: The ``{key: (Project, Version)}`` mapping returned by the
+                CycloneDX and SPDX processors.
+
+        Returns:
+            Sorted list of ``(group or "", name)`` pairs.
+        """
+        keys: set[tuple[str, str]] = set()
+        for project, _version in projects.values():
+            name = getattr(project, "name", None)
+            group = getattr(project, "group", None)
+            # Only string identities are graph keys; anything else cannot match
+            # a Version node's project_name, so it is skipped.
+            if isinstance(name, str) and name:
+                keys.add((group if isinstance(group, str) else "", name))
+        return sorted(keys)
+
+    @staticmethod
+    def version_keys_from_processed(
+        projects: dict[str, tuple[Any, Any]],
+    ) -> list[tuple[str, str, str]]:
+        """Return the distinct ``(group, name, version)`` keys of an ingest.
+
+        The consumer-flag refresh starts its walk from these nodes only:
+        every new dependency edge leaves one of them (review finding 5).
+
+        Args:
+            projects: The ``{key: (Project, Version)}`` mapping returned by the
+                CycloneDX and SPDX processors.
+
+        Returns:
+            Sorted list of ``(group or "", name, version)`` triples.
+        """
+        keys: set[tuple[str, str, str]] = set()
+        for project, version in projects.values():
+            name = getattr(project, "name", None)
+            group = getattr(project, "group", None)
+            ver = getattr(version, "version", None)
+            if isinstance(name, str) and name and isinstance(ver, str) and ver:
+                keys.add((group if isinstance(group, str) else "", name, ver))
+        return sorted(keys)
+
+    def _flag_rows(self, query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        """Run a flag query (constant text from the flag modules) and return rows.
+
+        Raises:
+            version_flags.ResultCapReached: the result has
+                :attr:`result_cap` rows (``FALKORDB_RESULTSET_CAP``) and may have been cut
+                by FalkorDB; callers fail (and mark the flags stale) rather
+                than write from it (review finding HIGH 1).
+        """
+        rows = self.run_query(cast(LiteralString, query), params).result_set
+        if len(rows) >= self.result_cap:
+            raise version_flags.ResultCapReached(
+                "flag query reached the result-set cap"
+            )
+        return rows
+
+    def refresh_version_flags(self, project_keys: list[tuple[str, str]]) -> int:
+        """Recompute ``is_latest`` / ``is_latest_minor`` for the given projects.
+
+        Delegates to :func:`sbom_graph_model.version_flags.refresh_version_flags`
+        (batched reads and writes, parameters only).
+
+        Args:
+            project_keys: ``(project_group or "", project_name)`` pairs.
+
+        Returns:
+            Number of version strings whose flags were written.
+        """
+        return version_flags.refresh_version_flags(
+            self._flag_rows, project_keys, batch=self.VERSION_FLAG_BATCH
+        )
+
+    @staticmethod
+    def _internal_label() -> str:
+        """The INTERNAL label the API filters on (``FALKORDB_INTERNAL_LABEL``)."""
+        return os.environ.get("FALKORDB_INTERNAL_LABEL") or "INTERNAL"
+
+    def refresh_consumer_flags(
+        self,
+        project_keys: list[tuple[str, str]],
+        version_keys: list[tuple[str, str, str]] | None = None,
+    ) -> int:
+        """Ingest-time, safe-direction refresh of the consumer flags.
+
+        See :func:`sbom_graph_model.consumer_flags.refresh_consumer_flags`.
+        Run after :meth:`refresh_version_flags` for the same projects.
+        """
+        return consumer_flags.refresh_consumer_flags(
+            self._flag_rows,
+            project_keys,
+            internal_label=self._internal_label(),
+            version_keys=version_keys,
+        )
+
+    def refresh_direct_flags(
+        self,
+        project_keys: list[tuple[str, str]],
+        version_keys: list[tuple[str, str, str]] | None = None,
+    ) -> int:
+        """Ingest-time, exact refresh of the direct-dependant counts.
+
+        See :func:`sbom_graph_model.direct_flags.refresh_direct_flags`.
+        Run after :meth:`refresh_version_flags` for the same projects.
+        """
+        return direct_flags.refresh_direct_flags(
+            self._flag_rows,
+            project_keys,
+            internal_label=self._internal_label(),
+            version_keys=version_keys,
+        )
+
+    def refresh_version_flags_safely(
+        self,
+        project_keys: list[tuple[str, str]],
+        version_keys: list[tuple[str, str, str]] | None = None,
+    ) -> None:
+        """Refresh version and consumer flags, logging instead of raising.
+
+        Used by the ingest paths: a failure here must not fail an ingest whose
+        graph writes already succeeded. A missing version flag makes the
+        ``latest`` view show *more* rows, not fewer (design §5). A failed
+        consumer refresh could leave a stale zero count, so it marks the flags
+        stale (the API then reports ``version_flags_complete: false``) and the
+        daily reconcile repairs them.
+
+        Args:
+            project_keys: ``(group or "", name)`` of the ingested projects.
+            version_keys: ``(group or "", name, version)`` of the ingested
+                versions (:meth:`version_keys_from_processed`). Optional: it
+                narrows the consumer refresh to the ingested nodes.
+        """
+        try:
+            self.refresh_version_flags(project_keys)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception(
+                "Version flag refresh failed for %d projects; the daily reconcile "
+                "will repair it",
+                len(project_keys),
+            )
+        try:
+            if version_keys is None:
+                self.refresh_consumer_flags(project_keys)
+            else:
+                self.refresh_consumer_flags(project_keys, version_keys)
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception(
+                "Consumer flag refresh failed for %d projects; marking stale",
+                len(project_keys),
+            )
+            try:
+                consumer_flags.mark_consumers_stale(self._flag_rows)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Could not mark consumer flags stale")
+        try:
+            self.refresh_direct_flags(project_keys, version_keys)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # A stale count could hide a CVE's direct dependant: say so.
+            logger.exception(
+                "Direct-dependant flag refresh failed for %d projects; marking stale",
+                len(project_keys),
+            )
+            try:
+                consumer_flags.mark_consumers_stale(self._flag_rows)
+            except Exception:  # pylint: disable=broad-exception-caught
+                logger.exception("Could not mark consumer flags stale")
+
+    def refresh_all_version_flags(self) -> dict[str, int]:
+        """Backfill / reconcile the version flags for every project in the graph.
+
+        Delegates to :func:`sbom_graph_model.version_flags.refresh_all_version_flags`,
+        which pages through the project keys and then writes the
+        ``(:GraphMeta {key: 'version_flags'})`` marker the API reports as
+        ``version_flags_complete``.
+
+        The exact consumer-flag and direct-dependant backfills
+        (:func:`sbom_graph_model.consumer_flags.refresh_all_consumer_flags`,
+        :func:`sbom_graph_model.direct_flags.refresh_all_direct_flags`)
+        run after the version flags and before the marker, which also clears
+        ``consumers_stale``.
+
+        Returns:
+            ``{"projects": n, "versions": m, "consumers": k}``.
+        """
+        return version_flags.refresh_all_version_flags(
+            self._flag_rows,
+            batch=self.VERSION_FLAG_BATCH,
+            before_marker=self._backfill_consumer_and_direct_flags,
+        )
+
+    def _backfill_consumer_and_direct_flags(self) -> int:
+        """Exact consumer and direct-dependant backfills (before the marker).
+
+        Returns:
+            Version nodes written by the consumer backfill.
+        """
+        written = consumer_flags.refresh_all_consumer_flags(
+            self._flag_rows, internal_label=self._internal_label()
+        )
+        direct_flags.refresh_all_direct_flags(
+            self._flag_rows, internal_label=self._internal_label()
+        )
+        return written
 
     def get_sbom_inventory(self) -> list[dict[str, Any]]:
         """Return all SBOMRecord nodes with metadata and linked version count.
@@ -2106,7 +3414,7 @@ class Persistence:
             Dict with total_projects, with_recent_sbom, with_stale_sbom,
             with_no_sbom.
         """
-        cutoff = (datetime.now(timezone.utc) - timedelta(days=recent_days)).strftime(
+        cutoff = (datetime.now(UTC) - timedelta(days=recent_days)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
 
@@ -2170,6 +3478,7 @@ class Persistence:
         Returns:
             Dict with record metadata and purls list, or None if not found.
         """
+        record_id = _key_text(record_id)  # stored form (decision F2)
         if not record_id:
             return None
 
@@ -2218,6 +3527,9 @@ class Persistence:
             repo_url: The repository URL.
             purl: The package URL of the TrustScore.
         """
+        # The stored forms of the keys (decision F2).
+        repo_url = _key_text(repo_url)
+        purl = _key_text(purl)
         if not repo_url or not purl:
             logger.warning(
                 "Cannot create SourceRepository HAS_TRUST_SCORE edge: "
@@ -2241,11 +3553,28 @@ class Persistence:
 
     # Index management
 
-    def create_indexes(self) -> None:
-        """Create indexes for query performance.
+    def create_indexes(self) -> dict[str, int]:
+        """Create the indexes the queries rely on; safe to call at every start.
 
-        Creates indexes on commonly queried fields. Logs warnings for
-        indexes that already exist rather than silently catching exceptions.
+        The API (``create_app``) and every enrichment and ingest worker
+        process (``worker_process_init``) call this at start-up. Before
+        2026-12-30 nothing in production did, so a deployed graph had no
+        indexes and every ``Version`` match scanned all nodes.
+
+        FalkorDB v4.24.1 has no ``IF NOT EXISTS``: a second ``CREATE INDEX``
+        fails with ``Attribute '<p>' is already indexed``, which counts as
+        existing. Any other failure (connection, ACL, out of memory) is
+        logged at ERROR with its traceback the first time and counted, and
+        the remaining indexes are still tried; it is not raised, because the
+        indexes affect speed, not correctness. A new index on a populated
+        graph is built in the background by FalkorDB.
+
+        ``Version.package_url`` is the match key of most queries (ingest's
+        MERGE, the enrichment lookups by purl). Its effect on ingest is
+        measured in ``tests/test_ingest_cost_falkordb.py``.
+
+        Returns:
+            ``{"created": n, "existing": n, "failed": n}``.
         """
         logger.info("Creating indexes...")
 
@@ -2253,6 +3582,14 @@ class Persistence:
             ("Version", "project_name"),
             ("Version", "project_group"),
             ("Version", "name"),
+            ("Version", "package_url"),
+            # Version-scope filtering (docs/design/version-scope-filtering.md).
+            ("Version", "is_latest"),
+            ("Version", "is_latest_minor"),
+            # Upstream (deps.dev) freshness: the task pages by package
+            # (docs/design/dependency-freshness-upstream.md §4.1).
+            ("Version", "upstream_key"),
+            ("GraphMeta", "key"),
             ("Defect", "id"),
             ("License", "spdx_id"),
             ("PolicyAnnotation", "annotation_id"),
@@ -2266,16 +3603,30 @@ class Persistence:
             ("SBOMRecord", "record_id"),
         ]
 
+        summary = {"created": 0, "existing": 0, "failed": 0}
         for label, property_name in index_definitions:
             # Safety: label and property_name come from the hardcoded
             # index_definitions list above — no external input.
             query = f"CREATE INDEX FOR (n:{label}) ON (n.{property_name})"
             try:
                 self.run_query(cast(LiteralString, query))
-                logger.info("Created index on %s.%s", label, property_name)
-            except Exception:  # noqa: BLE001  # pylint: disable=broad-exception-caught
-                logger.debug(
-                    "Index on %s.%s already exists or could not be created",
-                    label,
-                    property_name,
-                )
+            except Exception as exc:  # pylint: disable=broad-exception-caught
+                if "already indexed" in str(exc) or "already exists" in str(exc):
+                    summary["existing"] += 1
+                    logger.debug("Index on %s.%s exists", label, property_name)
+                    continue
+                summary["failed"] += 1
+                if summary["failed"] == 1:
+                    logger.exception(
+                        "Could not create index on %s.%s", label, property_name
+                    )
+                continue
+            summary["created"] += 1
+            logger.info("Created index on %s.%s", label, property_name)
+        if summary["failed"]:
+            logger.warning(
+                "%d of %d indexes could not be created",
+                summary["failed"],
+                len(index_definitions),
+            )
+        return summary

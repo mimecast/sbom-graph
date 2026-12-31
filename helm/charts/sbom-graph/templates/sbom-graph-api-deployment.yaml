@@ -1,4 +1,11 @@
 {{- if .Values.sbomGraphApi.enabled }}
+{{- /* The token store (API tokens and login sessions) is SQLite on one pod's
+       volume: a second replica would not see a logout or a revocation made on
+       the first (threat model S7, RR2). Refuse to render until it moves to a
+       shared store. */}}
+{{- if gt (int .Values.sbomGraphApi.replicas) 1 }}
+{{- fail "sbomGraphApi.replicas > 1 is not supported while the token store is SQLite: sign-outs and revocations would not reach the other pods (threat model S7, RR2)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -14,6 +21,7 @@ spec:
     metadata:
       labels:
         {{- include "sbom-graph.sbomGraphApi.selectorLabels" . | nindent 8 }}
+      {{- include "sbom-graph.tls.podAnnotations" . | nindent 6 }}
     spec:
       {{- $sd := .Values.sbomGraphApi.secrets.delivery | default "env" }}
       {{- $sm := .Values.sbomGraphApi.secrets.mountPath | default "/etc/sbom-graph-api/secrets" }}
@@ -36,7 +44,7 @@ spec:
       # works when service links are off.
       enableServiceLinks: false
       initContainers:
-        {{- include "sbom-graph.falkordb.waitContainer" (dict "ctx" . "tlsVolume" "tls") | nindent 8 }}
+        {{- include "sbom-graph.falkordb.waitContainer" (dict "ctx" . "tlsVolume" "tls" "component" "api") | nindent 8 }}
       containers:
         - name: sbom-graph-api
           {{- $auth := .Values.sbomGraphApi.auth | default dict }}
@@ -59,18 +67,21 @@ spec:
               value: "60.0"
             - name: FALKORDB_CONNECT_TIMEOUT
               value: "30.0"
+            {{- include "sbom-graph.falkordb.resultsetCapEnv" . | nindent 12 }}
             - name: FALKORDB_INTERNAL_LABEL
               value: {{ .Values.sbomGraphApi.falkordbInternalLabel | default "INTERNAL" | quote }}
+            # Same TTL as the enrichment worker: the freshness report calls stored
+            # upstream data stale after three TTLs (scripts/ci/check-shared-env.py).
+            - name: UPSTREAM_LATEST_TTL
+              value: {{ .Values.enrichment.upstreamLatest.ttl | quote }}
+            - name: FRESHNESS_PRECOMPUTED_MAX_AGE
+              value: {{ include "sbom-graph.freshnessPrecomputedMaxAge" . | quote }}{{ include "sbom-graph.freshnessRows.check" . }}
             {{- $internalPrefixes := include "sbom-graph.internalPrefixesValue" . | trim }}
             {{- if ne $internalPrefixes "" }}
             - name: INTERNAL_PREFIXES
               value: {{ $internalPrefixes | quote }}
             {{- end }}
-            - name: FALKORDB_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "sbom-graph.falkordb.secretName" . }}
-                  key: password
+            {{- include "sbom-graph.falkordb.credentialsEnv" (dict "ctx" . "component" "api") | nindent 12 }}
             {{- if eq $sd "env" }}
             - name: FLASK_SECRET_KEY
               valueFrom:
@@ -108,6 +119,8 @@ spec:
               value: {{ ($auth.jwt | default dict).accessTokenExpiresHours | default "1" | quote }}
             - name: JWT_REFRESH_TOKEN_EXPIRES_DAYS
               value: {{ ($auth.jwt | default dict).refreshTokenExpiresDays | default "30" | quote }}
+            - name: SESSION_MAX_HOURS
+              value: {{ $auth.sessionMaxHours | default "12" | quote }}
             {{- end }}
             - name: LDAP_ENABLED
               value: {{ $ldapOn | quote }}
@@ -136,6 +149,10 @@ spec:
             - name: LDAP_USER_GROUPS
               value: {{ $ldap.userGroups | quote }}
             {{- end }}
+            {{- if $ldap.vexAuthorGroups }}
+            - name: LDAP_VEX_AUTHOR_GROUPS
+              value: {{ $ldap.vexAuthorGroups | quote }}
+            {{- end }}
             {{- if $ldap.allowedGroups }}
             - name: LDAP_ALLOWED_GROUPS
               value: {{ $ldap.allowedGroups | quote }}
@@ -146,6 +163,25 @@ spec:
             {{- end }}
             - name: LDAP_REQUIRE_GROUP_MEMBERSHIP
               value: {{ $ldap.requireGroupMembership | default false | quote }}
+            - name: LDAP_CONNECT_TIMEOUT
+              value: {{ $ldap.connectTimeoutSeconds | default "3" | quote }}
+            - name: LDAP_RECEIVE_TIMEOUT
+              value: {{ $ldap.receiveTimeoutSeconds | default "3" | quote }}
+            - name: LDAP_STATUS_STALE_SECONDS
+              value: {{ $ldap.statusStaleSeconds | default "300" | quote }}
+            {{- $bindSecret := $ldap.bindPasswordSecret | default dict }}
+            {{- if and $ldap.bindDn (not $bindSecret.name) }}
+            {{- fail "sbomGraphApi.auth.ldap.bindDn needs bindPasswordSecret.name (an existing Secret holding the bind password)" }}
+            {{- end }}
+            {{- if $ldap.bindDn }}
+            - name: LDAP_BIND_DN
+              value: {{ $ldap.bindDn | quote }}
+            - name: LDAP_BIND_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $bindSecret.name | quote }}
+                  key: {{ $bindSecret.key | default "password" | quote }}
+            {{- end }}
             {{- end }}
             - name: TLS_ENABLED
               value: {{ .Values.falkordb.tls.enabled | quote }}
@@ -158,10 +194,11 @@ spec:
               value: /tls/client.crt
             - name: FALKORDB_CLIENT_KEY
               value: /tls/client.key
+            # The API's own HTTPS pair, named for its Service (not FalkorDB's).
             - name: TLS_CERT_FILE
-              value: /tls/tls.crt
+              value: /tls/api.crt
             - name: TLS_KEY_FILE
-              value: /tls/tls.key
+              value: /tls/api.key
             {{- end }}
           # Probe tuning rationale (see docs/sbom-graph-api-troubleshooting.md §9):
           #   /health is a static jsonify, but its response depends on a free
@@ -248,19 +285,6 @@ spec:
           emptyDir: {}
           {{- end }}
         {{- if .Values.falkordb.tls.enabled }}
-        - name: tls
-          secret:
-            secretName: {{ include "sbom-graph.tls.secretName" . }}
-            items:
-              - key: ca.crt
-                path: ca.crt
-              - key: tls.crt
-                path: tls.crt
-              - key: tls.key
-                path: tls.key
-              - key: client.crt
-                path: client.crt
-              - key: client.key
-                path: client.key
+        {{- include "sbom-graph.tls.volume" (dict "ctx" . "name" "tls" "keys" (list "ca.crt" "client.crt" "client.key" "api.crt" "api.key")) | trim | nindent 8 }}
         {{- end }}
 {{- end }}

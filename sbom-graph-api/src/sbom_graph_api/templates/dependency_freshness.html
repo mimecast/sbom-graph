@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+{# /reports/dependency-freshness, latest scopes
+   (docs/design/dependency-freshness-upstream.md section 4.5).
+   Every cell is plain text and autoescaped. Nothing from upstream is linked:
+   the latest version is what deps.dev reports, not an upgrade instruction
+   (design section 6, dependency confusion). #}
+<html>
+<head>
+    <title>{{ title }}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/common.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/report.css') }}">
+</head>
+<body>
+    <h1>{{ title }}</h1>
+
+    <form class="controls" method="get" action="{{ base_url }}">
+        <div class="toggle-container">
+            <label for="scopeSelect" class="toggle-label">Consumers:</label>
+            <select id="scopeSelect" name="scope" class="filter-select">
+                <option value="latest" {{ 'selected' if filters.scope == 'latest' else '' }}>Latest release per project</option>
+                <option value="latest_minor" {{ 'selected' if filters.scope == 'latest_minor' else '' }}>Latest release per minor line</option>
+                <option value="all">All versions (fleet view)</option>
+            </select>
+            <select id="consumerTypeSelect" name="consumer_type" class="filter-select" aria-label="Consumer type">
+                <option value="any" {{ 'selected' if filters.consumer_type == 'any' else '' }}>Applications and internal libraries</option>
+                <option value="application" {{ 'selected' if filters.consumer_type == 'application' else '' }}>Applications only</option>
+            </select>
+        </div>
+        <div class="toggle-container">
+            <label for="libraryInput" class="toggle-label">Library:</label>
+            <input type="text" id="libraryInput" name="library" class="name-search-input"
+                   placeholder="name, * wildcards" value="{{ filters.library or '' }}" maxlength="200">
+            <select id="statusSelect" name="status" class="filter-select" aria-label="Status">
+                <option value="" {{ 'selected' if not filters.status else '' }}>Any status</option>
+                {% for value, label in [('behind', 'Behind'), ('on_latest', 'On latest'), ('ahead', 'Ahead'), ('deprecated', 'Deprecated'), ('unknown', 'Unknown')] %}
+                <option value="{{ value }}" {{ 'selected' if filters.status == value else '' }}>{{ label }}</option>
+                {% endfor %}
+            </select>
+            <select id="gapSelect" name="gap" class="filter-select" aria-label="Gap">
+                <option value="" {{ 'selected' if not filters.gap else '' }}>Any gap</option>
+                {% for value in ['major', 'minor', 'patch'] %}
+                <option value="{{ value }}" {{ 'selected' if filters.gap == value else '' }}>{{ value }} behind</option>
+                {% endfor %}
+            </select>
+            <input type="hidden" name="page_size" value="{{ pagination.page_size if pagination else 100 }}">
+            <button type="submit" class="download-link secondary">Apply</button>
+        </div>
+
+        <div class="download-links">
+            <a href="{{ excel_url }}" class="download-link" id="excelLink">Download as Excel</a>
+            <a href="{{ json_url }}" class="download-link" id="jsonLink">Download as JSON</a>
+            <a href="{{ schema_url }}" class="download-link secondary">View JSON Schema</a>
+        </div>
+    </form>
+
+    <div class="scope-warning" role="note">
+        "Latest" is what deps.dev reports as the registry's default version
+        (for internal libraries, the latest ingested release). It is shown for
+        information only and is never shown for a version that is not listed
+        upstream. Exports list rows in node-id order, not furthest-behind first.
+        {% if source_note %}<p class="freshness-source">{{ source_note }}</p>{% endif %}
+        <ul>
+            {% for item in limitations %}
+            <li>{{ item }}</li>
+            {% endfor %}
+        </ul>
+    </div>
+
+    {% if stats %}
+    <div class="stats">
+        {% for key, value in stats.items() %}
+        <span>{{ key }}: {{ value }}</span>
+        {% endfor %}
+    </div>
+    {% endif %}
+
+    <h2>Summary by library</h2>
+    {% if summary_rows %}
+    <div class="table-container">
+        <table>
+            <thead>
+                <tr>
+                    {% for header in summary_headers %}
+                    <th>{{ header }}</th>
+                    {% endfor %}
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in summary_rows %}
+                <tr>
+                    {% for value in row %}
+                    <td>{{ value }}</td>
+                    {% endfor %}
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if summary_pagination %}
+    <nav class="pagination" aria-label="Summary pages">
+        {% if summary_pagination.prev_url %}
+        <a class="page-link" href="{{ summary_pagination.prev_url }}">&laquo; Prev</a>
+        {% endif %}
+        <span class="page-status">Summary page {{ summary_pagination.page }} of {{ summary_pagination.pages }} ({{ summary_pagination.total }} libraries)</span>
+        {% if summary_pagination.next_url %}
+        <a class="page-link" href="{{ summary_pagination.next_url }}">Next &raquo;</a>
+        {% endif %}
+    </nav>
+    {% endif %}
+    {% else %}
+    <div class="empty-message">No libraries</div>
+    {% endif %}
+
+    <h2>Consumers and direct dependencies (furthest behind first)</h2>
+    {% if data %}
+    <div class="table-container">
+        <table>
+            <thead>
+                <tr>
+                    {% for header in headers %}
+                    <th>{{ header }}</th>
+                    {% endfor %}
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in data %}
+                <tr>
+                    {% for value in row %}
+                    <td>{{ value }}</td>
+                    {% endfor %}
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="empty-message">No data found</div>
+    {% endif %}
+
+    {% include '_pagination.html' %}
+</body>
+</html>

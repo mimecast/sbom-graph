@@ -16,6 +16,7 @@ spec:
     metadata:
       labels:
         {{- include "sbom-graph.falkordb.selectorLabels" . | nindent 8 }}
+      {{- include "sbom-graph.tls.podAnnotations" . | nindent 6 }}
     spec:
       {{- with .Values.falkordb.podSecurityContext }}
       securityContext:
@@ -62,9 +63,13 @@ spec:
               fi
               echo "Data dir ownership:"
               ls -la /data
+          {{- /* Deliberately root, with CHOWN as its only capability: it repairs
+                 root-owned RDB files left on volumes from older releases (see
+                 falkordb.fixDataPermissions in values.yaml). It writes only to
+                 /data, so its root filesystem is read-only. */}}
           securityContext:
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: false
+            readOnlyRootFilesystem: true
             runAsNonRoot: false
             runAsUser: 0
             capabilities:
@@ -89,32 +94,72 @@ spec:
                  fork()/BGSAVE deadlock observed when GraphBLAS/OpenMP worker threads
                  hold internal mutexes at fork().  See docs/falkordb-backup-and-restore.md §5. */}}
           {{- $mod := $srv.module | default dict }}
+          {{- $acl := include "sbom-graph.falkordb.aclEnabled" . }}
+          {{- $aclComponents := splitList " " (include "sbom-graph.falkordb.aclComponents" .) }}
           command: ["sh", "-c"]
           args:
             - |
               set -e
+              # redis-server is given each password's SHA-256, never the
+              # password (I4).  Fail closed on a missing or malformed hash
+              # rather than start with a user that cannot log in or, worse,
+              # an empty password.
+              check_hash() {
+                case "$2" in
+                  *[!0-9a-f]*|"") echo "FalkorDB ACL: $1 missing or invalid" >&2; exit 1 ;;
+                esac
+                [ "${#2}" -eq 64 ] || { echo "FalkorDB ACL: $1 has wrong length" >&2; exit 1; }
+              }
+              {{- if $acl }}
+              # One Redis ACL user per component (docs/design/e4-s2-falkordb-acl-users.md).
+              {{- range $c := $aclComponents }}
+              {{- $v := include "sbom-graph.falkordb.aclHashEnv" $c }}
+              check_hash {{ $v }} "${ {{- $v -}} :-}"
+              {{- end }}
+              {{- else }}
+              check_hash FALKORDB_PASSWORD_SHA256 "${FALKORDB_PASSWORD_SHA256:-}"
+              {{- end }}
+              {{- if include "sbom-graph.tls.certManager" . }}
+              # The tls-reloader ACL user may run CONFIG SET and nothing else:
+              # no keys, no channels, no other command.  Fail closed if the
+              # hash is missing rather than start with a user that has an
+              # empty or malformed password.
+              case "${FALKORDB_RELOADER_PASSWORD_SHA256:-}" in
+                *[!0-9a-f]*|"") echo "reloader password hash missing or invalid" >&2; exit 1 ;;
+              esac
+              [ "${#FALKORDB_RELOADER_PASSWORD_SHA256}" -eq 64 ] || { echo "reloader password hash has wrong length" >&2; exit 1; }
+              {{- end }}
               exec /usr/local/bin/docker-entrypoint.sh redis-server \
-                --loadmodule /var/lib/falkordb/bin/falkordb.so{{ if $mod.threadCount }} THREAD_COUNT {{ $mod.threadCount }}{{ end }}{{ if $mod.ompThreadCount }} OMP_THREAD_COUNT {{ $mod.ompThreadCount }}{{ end }} \
+                --loadmodule /var/lib/falkordb/bin/falkordb.so{{ if $mod.threadCount }} THREAD_COUNT {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.module.threadCount" $mod.threadCount) }}{{ end }}{{ if $mod.ompThreadCount }} OMP_THREAD_COUNT {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.module.ompThreadCount" $mod.ompThreadCount) }}{{ end }}{{ include "sbom-graph.falkordb.queryLimitArgs" . }} \
                 --dir /data \
-                --requirepass "${FALKORDB_PASSWORD}" \
-                --maxmemory {{ $srv.maxmemory | default "3gb" }} \
-                --maxmemory-policy {{ $srv.maxmemoryPolicy | default "noeviction" }} \
-                --save "{{ $srv.save | default "900 1 300 100 60 10000" }}" \
-                --stop-writes-on-bgsave-error {{ $srv.stopWritesOnBgsaveError | default "no" }} \
-                --rdbcompression {{ $srv.rdbCompression | default "yes" }} \
-                --rdbchecksum {{ $srv.rdbChecksum | default "yes" }} \
-                --activedefrag {{ $srv.activeDefrag | default "yes" }} \
-                --active-defrag-ignore-bytes {{ $srv.activeDefragIgnoreBytes | default "100mb" }} \
-                --active-defrag-threshold-lower {{ $srv.activeDefragThresholdLower | default "10" }} \
-                --active-defrag-threshold-upper {{ $srv.activeDefragThresholdUpper | default "100" }} \
-                --timeout {{ $srv.timeout | default "0" }} \
-                --tcp-keepalive {{ $srv.tcpKeepalive | default "60" }} \
-                --client-output-buffer-limit "normal {{ $srv.clientOutputBufferLimitNormal | default "0 0 0" }}" \
-                --client-output-buffer-limit "replica {{ $srv.clientOutputBufferLimitReplica | default "0 0 0" }}" \
-                --appendonly {{ $srv.appendonly | default "no" }}{{ if .Values.falkordb.tls.enabled }} \
+                {{- if $acl }}
+                --user default off resetpass resetkeys resetchannels -@all \
+                {{- range $c := $aclComponents }}
+                --user {{ include "sbom-graph.falkordb.aclUsername" (dict "ctx" $ "component" $c) }} on "#${ {{- include "sbom-graph.falkordb.aclHashEnv" $c -}} }" {{ include "sbom-graph.falkordb.aclRules" (dict "ctx" $ "component" $c) }} \
+                {{- end }}
+                {{- else }}
+                --user default on resetpass "#${FALKORDB_PASSWORD_SHA256}" '~*' '&*' '+@all' \
+                {{- end }}
+                --maxmemory {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.maxmemory" ($srv.maxmemory | default "3gb")) }} \
+                --maxmemory-policy {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.maxmemoryPolicy" ($srv.maxmemoryPolicy | default "noeviction")) }} \
+                --save "{{ include "sbom-graph.falkordb.safeWords" (list "falkordb.server.save" ($srv.save | default "900 1 300 100 60 10000")) }}" \
+                --stop-writes-on-bgsave-error {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.stopWritesOnBgsaveError" ($srv.stopWritesOnBgsaveError | default "no")) }} \
+                --rdbcompression {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.rdbCompression" ($srv.rdbCompression | default "yes")) }} \
+                --rdbchecksum {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.rdbChecksum" ($srv.rdbChecksum | default "yes")) }} \
+                --activedefrag {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.activeDefrag" ($srv.activeDefrag | default "yes")) }} \
+                --active-defrag-ignore-bytes {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.activeDefragIgnoreBytes" ($srv.activeDefragIgnoreBytes | default "100mb")) }} \
+                --active-defrag-threshold-lower {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.activeDefragThresholdLower" ($srv.activeDefragThresholdLower | default "10")) }} \
+                --active-defrag-threshold-upper {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.activeDefragThresholdUpper" ($srv.activeDefragThresholdUpper | default "100")) }} \
+                --timeout {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.timeout" ($srv.timeout | default "0")) }} \
+                --tcp-keepalive {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.tcpKeepalive" ($srv.tcpKeepalive | default "60")) }} \
+                --client-output-buffer-limit "normal {{ include "sbom-graph.falkordb.safeWords" (list "falkordb.server.clientOutputBufferLimitNormal" ($srv.clientOutputBufferLimitNormal | default "0 0 0")) }}" \
+                --client-output-buffer-limit "replica {{ include "sbom-graph.falkordb.safeWords" (list "falkordb.server.clientOutputBufferLimitReplica" ($srv.clientOutputBufferLimitReplica | default "0 0 0")) }}" \
+                --appendonly {{ include "sbom-graph.falkordb.safeWord" (list "falkordb.server.appendonly" ($srv.appendonly | default "no")) }}{{ if .Values.falkordb.tls.enabled }} \
                 --tls-port 6379 --port 0 \
                 --tls-cert-file /tls/tls.crt --tls-key-file /tls/tls.key --tls-ca-cert-file /tls/ca.crt \
-                --tls-auth-clients {{ if .Values.falkordb.tls.requireClientAuth }}yes{{ else }}no{{ end }}{{ end }}
+                --tls-auth-clients {{ if .Values.falkordb.tls.requireClientAuth }}yes{{ else }}no{{ end }}{{ end }}{{ if include "sbom-graph.tls.certManager" . }} \
+                --unixsocket /run/falkordb/falkordb.sock --unixsocketperm 700 \
+                --user tls-reloader on "#${FALKORDB_RELOADER_PASSWORD_SHA256}" resetchannels -@all "+config|set"{{ end }}
           env:
             {{- if $fixPerms.enabled }}
             # Init container already chowns /data; skip entrypoint logic that aborts
@@ -122,11 +167,51 @@ spec:
             - name: SKIP_FIX_PERMS
               value: "1"
             {{- end }}
-            - name: FALKORDB_PASSWORD
+            {{- if $acl }}
+            {{- range $c := $aclComponents }}
+            - name: {{ include "sbom-graph.falkordb.aclHashEnv" $c }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sbom-graph.falkordb.secretName" $ }}
+                  key: {{ $c }}-password-sha256
+            {{- end }}
+            {{- /* Plaintext only for the two users whose clients run in
+                   this container: the probes (PING only) and operators'
+                   kubectl exec for backups (docs/falkordb-backup-and-restore.md).
+                   REDISCLI_AUTH is what redis-cli reads, so operators run
+                   "redis-cli --user admin ..." with no password in argv
+                   (I4).  This container already holds the whole dataset, so
+                   the admin password adds no reach. */}}
+            - name: FALKORDB_PROBE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sbom-graph.falkordb.secretName" . }}
+                  key: probe-password
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sbom-graph.falkordb.secretName" . }}
+                  key: admin-password
+            {{- else }}
+            - name: FALKORDB_PASSWORD_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sbom-graph.falkordb.secretName" . }}
+                  key: password-sha256
+            {{- /* For the probes and operators' redis-cli (I4: not argv). */}}
+            - name: REDISCLI_AUTH
               valueFrom:
                 secretKeyRef:
                   name: {{ include "sbom-graph.falkordb.secretName" . }}
                   key: password
+            {{- end }}
+            {{- if include "sbom-graph.tls.certManager" . }}
+            - name: FALKORDB_RELOADER_PASSWORD_SHA256
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sbom-graph.falkordb.secretName" . }}
+                  key: reloader-password-sha256
+            {{- end }}
           {{- /* TCP probes break TLS-only Redis (6379): kubelet never completes TLS */}}
           {{- $probes := .Values.falkordb.probes | default dict }}
           {{- $rp := $probes.readiness | default dict }}
@@ -137,7 +222,14 @@ spec:
               command:
                 - /bin/sh
                 - -ec
-                - redis-cli --tls --cacert /tls/ca.crt{{- if .Values.falkordb.tls.requireClientAuth }} --cert /tls/client.crt --key /tls/client.key{{- end }} -h 127.0.0.1 -p 6379 -a "${FALKORDB_PASSWORD}" ping | grep -qx PONG
+                {{- /* The password goes through REDISCLI_AUTH (set by the shell
+                       for the probe user, or from the container env), so it
+                       is not in redis-cli's argv (I4). */}}
+                {{- if $acl }}
+                - REDISCLI_AUTH="${FALKORDB_PROBE_PASSWORD}" redis-cli --tls --cacert /tls/ca.crt{{- if .Values.falkordb.tls.requireClientAuth }} --cert /tls/client.crt --key /tls/client.key{{- end }} -h 127.0.0.1 -p 6379 --user probe ping | grep -qx PONG
+                {{- else }}
+                - redis-cli --tls --cacert /tls/ca.crt{{- if .Values.falkordb.tls.requireClientAuth }} --cert /tls/client.crt --key /tls/client.key{{- end }} -h 127.0.0.1 -p 6379 ping | grep -qx PONG
+                {{- end }}
             {{- else }}
             tcpSocket:
               port: redis
@@ -152,7 +244,14 @@ spec:
               command:
                 - /bin/sh
                 - -ec
-                - redis-cli --tls --cacert /tls/ca.crt{{- if .Values.falkordb.tls.requireClientAuth }} --cert /tls/client.crt --key /tls/client.key{{- end }} -h 127.0.0.1 -p 6379 -a "${FALKORDB_PASSWORD}" ping | grep -qx PONG
+                {{- /* The password goes through REDISCLI_AUTH (set by the shell
+                       for the probe user, or from the container env), so it
+                       is not in redis-cli's argv (I4). */}}
+                {{- if $acl }}
+                - REDISCLI_AUTH="${FALKORDB_PROBE_PASSWORD}" redis-cli --tls --cacert /tls/ca.crt{{- if .Values.falkordb.tls.requireClientAuth }} --cert /tls/client.crt --key /tls/client.key{{- end }} -h 127.0.0.1 -p 6379 --user probe ping | grep -qx PONG
+                {{- else }}
+                - redis-cli --tls --cacert /tls/ca.crt{{- if .Values.falkordb.tls.requireClientAuth }} --cert /tls/client.crt --key /tls/client.key{{- end }} -h 127.0.0.1 -p 6379 ping | grep -qx PONG
+                {{- end }}
             {{- else }}
             tcpSocket:
               port: redis
@@ -163,9 +262,13 @@ spec:
             failureThreshold: {{ $lp.failureThreshold | default 5 }}
           resources:
             {{- toYaml .Values.falkordb.resources | nindent 12 }}
+          {{- /* Read-only root filesystem: redis-server writes only to /data
+                 (RDB/AOF, the PVC) and /tmp (an emptyDir). Verified with
+                 falkordb-server v4.18.11 and v4.24.1: starts, serves queries,
+                 BGSAVEs and reloads its data after a restart. */}}
           securityContext:
             allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: false
+            readOnlyRootFilesystem: true
             runAsNonRoot: true
             runAsUser: 999
             runAsGroup: 999
@@ -175,11 +278,81 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /data
+            - name: tmp
+              mountPath: /tmp
             {{- if .Values.falkordb.tls.enabled }}
             - name: tls
               mountPath: /tls
               readOnly: true
             {{- end }}
+            {{- if include "sbom-graph.tls.certManager" . }}
+            - name: control-socket
+              mountPath: /run/falkordb
+            {{- end }}
+        {{- if include "sbom-graph.tls.certManager" . }}
+        {{- $rl := .Values.falkordb.tls.certManager.reloader }}
+        {{- /* cert-manager rewrites the projected files on renewal, but
+               redis-server loads its TLS material once.  Redis 7+ marks
+               tls-* settings VOLATILE_CONFIG, so CONFIG SET with the same
+               path re-reads the files and applies them to new connections
+               without a restart.  The kubelet's atomic writer swaps the
+               ..data symlink on every update, so its target is a cheap and
+               reliable change signal.
+               The reload goes over a Unix socket shared only by these two
+               containers (emptyDir, mode 700, uid 999), not over TLS.  Over
+               TLS a renewal that changes the CA deadlocks: the reloader
+               holds the new CA, redis-server still presents the old
+               certificate, so the reloader can never connect to tell it to
+               reload.  The sidecar authenticates as the "tls-reloader" ACL
+               user, which may run CONFIG SET and nothing else, and it never
+               holds the default user's password. */}}
+        - name: tls-reloader
+          image: "{{ .Values.falkordb.image.repository }}:{{ .Values.falkordb.image.tag }}"
+          imagePullPolicy: {{ .Values.falkordb.image.pullPolicy | default "IfNotPresent" }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              set -u
+              # Empty, so the first pass reloads once: closes the window in
+              # which a renewal lands between redis-server start and here.
+              applied=""
+              while true; do
+                sleep {{ $rl.intervalSeconds | int }}
+                current="$(readlink /tls/..data)"
+                [ "$current" = "$applied" ] && continue
+                if redis-cli -s /run/falkordb/falkordb.sock --user tls-reloader \
+                    CONFIG SET tls-cert-file /tls/tls.crt tls-key-file /tls/tls.key tls-ca-cert-file /tls/ca.crt \
+                    | grep -qx OK; then
+                  echo "tls-reloader: applied certificates from $current"
+                  applied="$current"
+                else
+                  echo "tls-reloader: reload failed, retrying in {{ $rl.intervalSeconds | int }}s" >&2
+                fi
+              done
+          env:
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sbom-graph.falkordb.secretName" . }}
+                  key: reloader-password
+          resources:
+            {{- toYaml $rl.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            - name: control-socket
+              mountPath: /run/falkordb
+        {{- end }}
       volumes:
         - name: data
           {{- if .Values.falkordb.persistence.enabled }}
@@ -188,9 +361,16 @@ spec:
           {{- else }}
           emptyDir: {}
           {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
         {{- if .Values.falkordb.tls.enabled }}
-        - name: tls
-          secret:
-            secretName: {{ include "sbom-graph.tls.secretName" . }}
+        {{- include "sbom-graph.tls.volume" (dict "ctx" . "name" "tls" "keys" (list "ca.crt" "tls.crt" "tls.key" "client.crt" "client.key")) | trim | nindent 8 }}
+        {{- end }}
+        {{- if include "sbom-graph.tls.certManager" . }}
+        - name: control-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
         {{- end }}
 {{- end }}

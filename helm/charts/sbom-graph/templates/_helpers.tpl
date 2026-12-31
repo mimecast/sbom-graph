@@ -142,10 +142,15 @@ global.internalPrefixes only.
 {{- end }}
 
 {{/*
-Name of the Secret holding the FalkorDB password.
+Name of the Secret holding the FalkorDB passwords: falkordb.existingSecret
+when set (the chart then renders none), otherwise the chart's own.
 */}}
 {{- define "sbom-graph.falkordb.secretName" -}}
+{{- if .Values.falkordb.existingSecret }}
+{{- .Values.falkordb.existingSecret }}
+{{- else }}
 {{- printf "%s-falkordb" (include "sbom-graph.fullname" .) }}
+{{- end }}
 {{- end }}
 
 {{/*
@@ -217,7 +222,234 @@ Determine whether self-signed certs are being used.
 Returns "true" when TLS is enabled but no key/cert values are provided.
 */}}
 {{- define "sbom-graph.tls.selfSigned" -}}
-{{- if and .Values.falkordb.tls.enabled (not (include "sbom-graph.tls.isProvided" .)) }}true{{- end }}
+{{- if and .Values.falkordb.tls.enabled (not (include "sbom-graph.tls.isProvided" .)) (not (include "sbom-graph.tls.certManager" .)) }}true{{- end }}
+{{- end }}
+
+{{/*
+"true" when cert-manager issues the FalkorDB certificates
+(falkordb.tls.certManager.enabled).  Fails the render on a contradictory
+configuration rather than silently preferring one source.
+*/}}
+{{- define "sbom-graph.tls.certManager" -}}
+{{- $cm := .Values.falkordb.tls.certManager | default dict }}
+{{- if and .Values.falkordb.tls.enabled $cm.enabled }}
+{{- if include "sbom-graph.tls.isProvided" . }}
+{{- fail "falkordb.tls.certManager.enabled cannot be combined with falkordb.tls.key/cert: choose one certificate source" }}
+{{- end }}
+{{- if not (.Capabilities.APIVersions.Has "cert-manager.io/v1") }}
+{{- fail "falkordb.tls.certManager.enabled requires cert-manager (API cert-manager.io/v1) in the cluster; with `helm template`, pass --api-versions cert-manager.io/v1" }}
+{{- end }}
+{{- true }}
+{{- end }}
+{{- end }}
+
+{{/*
+Secret holding the client certificate when cert-manager issues it.
+cert-manager writes one key pair per Secret, so the client pair lives in its
+own Secret and is projected into pods as client.crt / client.key.
+*/}}
+{{- define "sbom-graph.tls.clientSecretName" -}}
+{{- printf "%s-tls-client" (include "sbom-graph.fullname" .) }}
+{{- end }}
+
+{{/*
+Secret holding the SBOM Graph API's HTTPS certificate when cert-manager
+issues it (tls.crt, tls.key, ca.crt).  Projected into the API pod as
+api.crt / api.key.
+*/}}
+{{- define "sbom-graph.tls.apiSecretName" -}}
+{{- printf "%s-tls-api" (include "sbom-graph.fullname" .) }}
+{{- end }}
+
+{{/*
+Secret Traefik reads the CA from to verify the API (key ca.crt).  The chart
+CA-only Secret in the self-signed and user-provided modes, so Traefik is
+never pointed at private keys; the API Certificate's Secret under
+cert-manager, whose ca.crt the issuer keeps current.
+*/}}
+{{- define "sbom-graph.tls.caSecretName" -}}
+{{- if include "sbom-graph.tls.certManager" . }}
+{{- include "sbom-graph.tls.apiSecretName" . }}
+{{- else }}
+{{- printf "%s-tls-ca" (include "sbom-graph.fullname" .) }}
+{{- end }}
+{{- end }}
+
+{{/*
+DNS names the API's HTTPS certificate carries.  Traefik verifies against
+the first in-namespace FQDN (sbom-graph.sbomGraphApi.serverName).
+*/}}
+{{- define "sbom-graph.sbomGraphApi.serverName" -}}
+{{- printf "%s.%s.svc" (include "sbom-graph.sbomGraphApi.fullname" .) .Release.Namespace }}
+{{- end }}
+{{- define "sbom-graph.sbomGraphApi.dnsNames" -}}
+{{- $short := include "sbom-graph.sbomGraphApi.fullname" . }}
+{{- $svc := include "sbom-graph.sbomGraphApi.serverName" . }}
+{{- list $short $svc (printf "%s.cluster.local" $svc) | toJson }}
+{{- end }}
+
+{{/*
+"true" when the user-provided mode has a dedicated API certificate.
+*/}}
+{{- define "sbom-graph.tls.apiProvided" -}}
+{{- if and .Values.falkordb.tls.apiKey .Values.falkordb.tls.apiCert }}true{{- end }}
+{{- end }}
+
+{{/*
+Pod volume carrying FalkorDB TLS material at the same file names in every
+mode, so containers need no mode-specific paths.
+Parameters:
+  ctx:  the Helm rendering context (.)
+  name: volume name
+  keys: file names to expose, from ca.crt, tls.crt, tls.key, client.crt,
+        client.key, api.crt, api.key
+Chart-generated or user-provided: one Secret holds every key.
+cert-manager: ca.crt / tls.crt / tls.key come from the server Certificate's
+Secret, client.* and api.* from the tls.crt / tls.key of the client and API
+Certificates' Secrets.  A projected volume (not subPath) so renewals reach
+running pods.
+Only FalkorDB mounts tls.key: the API serves HTTPS with its own api.* pair,
+so a compromised API cannot present FalkorDB's identity.
+*/}}
+{{- define "sbom-graph.tls.volume" -}}
+{{- $ctx := .ctx }}
+{{- $server := list }}
+{{- $client := list }}
+{{- $api := list }}
+{{- range .keys }}
+{{- if hasPrefix "client." . }}{{ $client = append $client . }}{{ else if hasPrefix "api." . }}{{ $api = append $api . }}{{ else }}{{ $server = append $server . }}{{ end }}
+{{- end }}
+- name: {{ .name }}
+{{- if include "sbom-graph.tls.certManager" $ctx }}
+  projected:
+    sources:
+      {{- if $server }}
+      - secret:
+          name: {{ include "sbom-graph.tls.secretName" $ctx }}
+          items:
+            {{- range $server }}
+            - key: {{ . }}
+              path: {{ . }}
+            {{- end }}
+      {{- end }}
+      {{- if $client }}
+      - secret:
+          name: {{ include "sbom-graph.tls.clientSecretName" $ctx }}
+          items:
+            {{- range $client }}
+            - key: {{ trimPrefix "client." . | printf "tls.%s" }}
+              path: {{ . }}
+            {{- end }}
+      {{- end }}
+      {{- if $api }}
+      - secret:
+          name: {{ include "sbom-graph.tls.apiSecretName" $ctx }}
+          items:
+            {{- range $api }}
+            - key: {{ trimPrefix "api." . | printf "tls.%s" }}
+              path: {{ . }}
+            {{- end }}
+      {{- end }}
+{{- else }}
+  secret:
+    secretName: {{ include "sbom-graph.tls.secretName" $ctx }}
+    items:
+      {{- range .keys }}
+      - key: {{ . }}
+        path: {{ . }}
+      {{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+---- Self-signed TLS lifecycle ----
+
+The chart-generated CA, server and client certificates expire after
+falkordb.tls.selfSigned.validityDays.  Helm cannot parse an X.509
+certificate, so the Secret records the expiry it was generated with in the
+annotation sbom-graph.io/tls-not-after (Unix seconds).  On every install or
+upgrade the existing certificates are reused only while more than
+renewBeforeDays remain; otherwise (or when the annotation is missing, e.g. a
+Secret created by an older chart) the whole set is regenerated.  The CA key
+is never stored, so the CA is regenerated together with the leaf certs.
+
+Every Deployment that mounts the Secret carries the pod annotation
+checksum/falkordb-tls = sbom-graph.tls.generation, so a rotation rolls all
+of them and no process keeps serving or trusting the old chain.
+
+The helpers below are evaluated several times per render and must agree.
+generation uses .Release.Revision, which is fixed for the render; the
+reuse test compares against "now", and the calls run milliseconds apart,
+so they can only disagree if a render straddles the exact renewal second.
+*/}}
+
+{{/*
+"true" when the existing chart-generated Secret can be kept as is.
+*/}}
+{{- define "sbom-graph.tls.reuseExisting" -}}
+{{- if include "sbom-graph.tls.selfSigned" . }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (include "sbom-graph.tls.secretName" .) }}
+{{- /* api.key arrived in chart 0.1.16: an older Secret regenerates once. */}}
+{{- if and $existing (index ($existing.data | default dict) "tls.key") (index ($existing.data | default dict) "client.key") (index ($existing.data | default dict) "api.key") }}
+{{- $notAfter := index ($existing.metadata.annotations | default dict) "sbom-graph.io/tls-not-after" | default "" }}
+{{- if $notAfter }}
+{{- $renewBefore := mul (int .Values.falkordb.tls.selfSigned.renewBeforeDays) 86400 }}
+{{- $remaining := sub (atoi $notAfter) (now | unixEpoch | atoi) }}
+{{- if gt $remaining $renewBefore }}true{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Expiry (Unix seconds) of the self-signed certificates this render will
+serve: the recorded value when reused, now + validityDays when generated.
+*/}}
+{{- define "sbom-graph.tls.notAfter" -}}
+{{- if include "sbom-graph.tls.reuseExisting" . }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (include "sbom-graph.tls.secretName" .) }}
+{{- index $existing.metadata.annotations "sbom-graph.io/tls-not-after" }}
+{{- else }}
+{{- add (now | unixEpoch | atoi) (mul (int .Values.falkordb.tls.selfSigned.validityDays) 86400) }}
+{{- end }}
+{{- end }}
+
+{{/*
+Identifier of the certificate set in use; changes exactly when the
+certificates change, and is put on every pod that mounts them.
+*/}}
+{{- define "sbom-graph.tls.generation" -}}
+{{- if include "sbom-graph.tls.certManager" . }}
+{{- /* cert-manager renews in place; FalkorDB reloads via its tls-reloader
+       sidecar and clients read the files on each new connection, so pods
+       must not roll on renewal. */}}
+{{- print "cert-manager" }}
+{{- else if include "sbom-graph.tls.isProvided" . }}
+{{- $v := .Values.falkordb.tls }}
+{{- printf "%s%s%s%s" $v.cert ($v.caCert | default "") ($v.clientCert | default "") ($v.apiCert | default "") | sha256sum | trunc 16 }}
+{{- else if include "sbom-graph.tls.reuseExisting" . }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (include "sbom-graph.tls.secretName" .) }}
+{{- index $existing.metadata.annotations "sbom-graph.io/tls-generation" | default (index $existing.data "tls.crt" | sha256sum | trunc 16) }}
+{{- else }}
+{{- printf "rev-%d" (int .Release.Revision) }}
+{{- end }}
+{{- end }}
+
+{{/*
+Pod-template annotations that restart a workload when the FalkorDB
+credentials change (always) or the TLS Secret's certificates change (when
+TLS is enabled).
+Usage, under spec.template.metadata:
+  {{- include "sbom-graph.tls.podAnnotations" . | nindent 6 }}
+*/}}
+{{- define "sbom-graph.tls.podAnnotations" -}}
+annotations:
+  {{- /* Rolls FalkorDB and every client together when the FalkorDB
+         credentials change (_falkordb-acl.tpl). */}}
+  checksum/falkordb-credentials: {{ include "sbom-graph.falkordb.credentialsChecksum" . | quote }}
+{{- if .Values.falkordb.tls.enabled }}
+  checksum/falkordb-tls: {{ include "sbom-graph.tls.generation" . | quote }}
+{{- end }}
 {{- end }}
 
 {{/* ---- Enrichment Worker helpers ---- */}}
@@ -241,6 +473,45 @@ app.kubernetes.io/component: enrichment
 Shared environment variables used by both the enrichment worker and beat
 Deployments.  Include via: {{- include "sbom-graph.enrichment.env" . | nindent N }}
 */}}
+{{/*
+Precomputed freshness rows (design §15.9): a rebuild interval at or above the
+API's FRESHNESS_PRECOMPUTED_MAX_AGE would make every report fall back to the
+slow live query between runs. Refuse that combination; "0" turns the
+precomputed rows off in the API, which needs no check.
+*/}}
+{{/*
+FRESHNESS_PRECOMPUTED_MAX_AGE as a string. `default` would turn a numeric 0
+(`--set ...=0`, the documented way to turn the precomputed rows off) into the
+default, so only a missing or empty value gets it.
+*/}}
+{{- define "sbom-graph.freshnessPrecomputedMaxAge" -}}
+{{- $v := .Values.sbomGraphApi.freshnessPrecomputedMaxAge -}}
+{{- if or (kindIs "invalid" $v) (eq (toString $v) "") -}}21600{{- else -}}{{ $v | toString }}{{- end -}}
+{{- end -}}
+
+{{- define "sbom-graph.freshnessRows.check" -}}
+{{- $rows := .Values.enrichment.freshnessRows | default dict -}}
+{{- $maxAgeRaw := include "sbom-graph.freshnessPrecomputedMaxAge" . -}}
+{{- /* The services read these as integers and quietly fall back or clamp on
+       anything else ("abc" gives the default, "-5" turns the rows off), so
+       refuse it here where the operator sees it. */ -}}
+{{- if not (regexMatch "^[0-9]+$" $maxAgeRaw) -}}
+{{- fail (printf "sbomGraphApi.freshnessPrecomputedMaxAge %q must be a whole number of seconds, 0 or more (0 turns the precomputed rows off)" $maxAgeRaw) -}}
+{{- end -}}
+{{- range $key, $default := dict "interval" "600" "runSeconds" "600" "batch" "100" -}}
+{{- $raw := get $rows $key -}}
+{{- $v := ternary $default (toString $raw) (or (kindIs "invalid" $raw) (eq (toString $raw) "")) -}}
+{{- if or (not (regexMatch "^[0-9]+$" $v)) (eq (atoi $v) 0) -}}
+{{- fail (printf "enrichment.freshnessRows.%s %q must be a whole number, 1 or more" $key $v) -}}
+{{- end -}}
+{{- end -}}
+{{- $maxAge := $maxAgeRaw | atoi -}}
+{{- $interval := $rows.interval | default "600" | toString | atoi -}}
+{{- if and (ne ($rows.enabled | toString) "false") (gt $maxAge 0) (ge $interval $maxAge) -}}
+{{- fail (printf "enrichment.freshnessRows.interval (%d s) must be below sbomGraphApi.freshnessPrecomputedMaxAge (%d s), or the report runs live between rebuilds" $interval $maxAge) -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "sbom-graph.enrichment.env" -}}
 - name: FALKORDB_HOST
   value: {{ include "sbom-graph.falkordb.connectHost" . | quote }}
@@ -248,11 +519,11 @@ Deployments.  Include via: {{- include "sbom-graph.enrichment.env" . | nindent N
   value: "6379"
 - name: FALKORDB_GRAPH_NAME
   value: {{ .Values.graphName | quote }}
-- name: FALKORDB_PASSWORD
-  valueFrom:
-    secretKeyRef:
-      name: {{ include "sbom-graph.falkordb.secretName" . }}
-      key: password
+{{- /*
+FALKORDB_USERNAME / FALKORDB_PASSWORD are not here: each Deployment that
+includes this helper adds its own ACL user's credentials with
+sbom-graph.falkordb.credentialsEnv (worker, ingest or beat).
+*/}}
 {{- /*
 Socket/connect timeouts mirror the API deployment so a wedged or restarting
 FalkorDB cannot pin a Celery worker thread indefinitely on a half-open TLS
@@ -262,6 +533,7 @@ connection (observed during FalkorDB OOMKill / restart windows).
   value: "60.0"
 - name: FALKORDB_CONNECT_TIMEOUT
   value: "30.0"
+{{ include "sbom-graph.falkordb.resultsetCapEnv" . }}
 - name: CELERY_BROKER_DB
   value: {{ .Values.enrichment.celeryBrokerDb | quote }}
 - name: CELERY_RESULT_DB
@@ -276,6 +548,33 @@ connection (observed during FalkorDB OOMKill / restart windows).
   value: {{ .Values.enrichment.centralityRefresh.enabled | quote }}
 - name: CENTRALITY_REFRESH_INTERVAL
   value: {{ .Values.enrichment.centralityRefresh.interval | quote }}
+{{- with .Values.enrichment.upstreamLatest }}
+- name: UPSTREAM_LATEST_ENABLED
+  value: {{ .enabled | toString | quote }}
+- name: UPSTREAM_LATEST_INTERVAL
+  value: {{ .interval | quote }}
+- name: UPSTREAM_LATEST_TTL
+  value: {{ .ttl | quote }}
+- name: UPSTREAM_LATEST_BATCH
+  value: {{ .batch | quote }}
+- name: UPSTREAM_LATEST_RUN_SECONDS
+  value: {{ .runSeconds | quote }}
+- name: UPSTREAM_LATEST_RATE
+  value: {{ .rate | quote }}
+- name: UPSTREAM_LATEST_INTERNAL_BATCH
+  value: {{ .internalBatch | quote }}
+{{- end }}
+{{- include "sbom-graph.freshnessRows.check" . }}
+{{- with .Values.enrichment.freshnessRows }}
+- name: FRESHNESS_ROWS_ENABLED
+  value: {{ .enabled | toString | quote }}
+- name: FRESHNESS_ROWS_INTERVAL
+  value: {{ .interval | quote }}
+- name: FRESHNESS_ROWS_RUN_SECONDS
+  value: {{ .runSeconds | quote }}
+- name: FRESHNESS_ROWS_BATCH
+  value: {{ .batch | quote }}
+{{- end }}
 {{- $internalPrefixes := include "sbom-graph.internalPrefixesValue" . | trim }}
 {{- if ne $internalPrefixes "" }}
 - name: INTERNAL_PREFIXES
@@ -339,6 +638,12 @@ version and does not depend on the API image Python stack.
 Parameters:
   ctx:       The Helm rendering context (.)
   tlsVolume: Name of the pod volume that contains TLS material (default: "tls-ca")
+  component: The FalkorDB ACL component whose credentials the PING uses
+             (api, worker, ingest, beat, listener, init), so the wait also
+             proves the pod's own credentials work.
+
+The password reaches redis-cli through REDISCLI_AUTH, never its argv, so it
+does not appear in process listings (finding I4).
 
 Guard with (.Values.falkordb.waitForReady | default true) at the Pod spec:
 omit initContainers entirely when wait is disabled.
@@ -380,7 +685,7 @@ omit initContainers entirely when wait is disabled.
         --cert /tls/client.crt --key /tls/client.key \
 {{- end }}
         --sni "${TLS_NAME}" \
-        -h "${HOST}" -p "${PORT}" -a "${FALKORDB_PASSWORD}" ping | grep -q PONG
+        -h "${HOST}" -p "${PORT}" ${FALKORDB_USERNAME:+--user "$FALKORDB_USERNAME"} ping | grep -q PONG
       do
         echo "  Not ready (last ping below), retrying in 2s..."
         redis-cli --tls --cacert /tls/ca.crt \
@@ -388,24 +693,29 @@ omit initContainers entirely when wait is disabled.
           --cert /tls/client.crt --key /tls/client.key \
 {{- end }}
           --sni "${TLS_NAME}" \
-          -h "${HOST}" -p "${PORT}" -a "${FALKORDB_PASSWORD}" ping || true
+          -h "${HOST}" -p "${PORT}" ${FALKORDB_USERNAME:+--user "$FALKORDB_USERNAME"} ping || true
         sleep 2
       done
 {{- else }}
-      until redis-cli -h "${HOST}" -p "${PORT}" -a "${FALKORDB_PASSWORD}" ping | grep -q PONG
+      until redis-cli -h "${HOST}" -p "${PORT}" ${FALKORDB_USERNAME:+--user "$FALKORDB_USERNAME"} ping | grep -q PONG
       do
         echo "  Not ready (last ping below), retrying in 2s..."
-        redis-cli -h "${HOST}" -p "${PORT}" -a "${FALKORDB_PASSWORD}" ping || true
+        redis-cli -h "${HOST}" -p "${PORT}" ${FALKORDB_USERNAME:+--user "$FALKORDB_USERNAME"} ping || true
         sleep 2
       done
 {{- end }}
       echo "FalkorDB ready."
   env:
-    - name: FALKORDB_PASSWORD
+    {{- $who := dict "ctx" $ctx "component" (required "sbom-graph.falkordb.waitContainer needs a component" .component) }}
+    {{- if include "sbom-graph.falkordb.aclEnabled" $ctx }}
+    - name: FALKORDB_USERNAME
+      value: {{ include "sbom-graph.falkordb.aclUsername" $who | quote }}
+    {{- end }}
+    - name: REDISCLI_AUTH
       valueFrom:
         secretKeyRef:
           name: {{ include "sbom-graph.falkordb.secretName" $ctx }}
-          key: password
+          key: {{ include "sbom-graph.falkordb.passwordKey" $who }}
   resources:
     limits:
       cpu: 100m
@@ -413,12 +723,16 @@ omit initContainers entirely when wait is disabled.
     requests:
       cpu: 50m
       memory: 64Mi
-  {{- /* FalkorDB image expects root/redis user; override pod runAsNonRoot for this init only */}}
+  {{- /* Only redis-cli ping runs here, so no root: the image's redis user
+         (999) with a read-only root filesystem. The TLS files come from a
+         projected volume (mode 0644), so 999 can read them. Verified with
+         falkordb-server v4.18.11 and v4.24.1. */}}
   securityContext:
     allowPrivilegeEscalation: false
-    readOnlyRootFilesystem: false
-    runAsNonRoot: false
-    runAsUser: 0
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 999
+    runAsGroup: 999
     capabilities:
       drop:
         - ALL

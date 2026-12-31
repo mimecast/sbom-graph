@@ -10,12 +10,19 @@ from datetime import UTC, datetime
 
 from flask import Blueprint, Response, jsonify, request
 from sbom_graph_model import Persistence
+from sbom_graph_model.identity_text import normalise_identity
 
 from sbom_graph_api.config import get_config
-from sbom_graph_api.routes.auth import api_admin_required, auth_required
+from sbom_graph_api.logging_setup import current_request_id
+from sbom_graph_api.routes.auth import (
+    api_admin_required,
+    audit_principal_fields,
+    auth_required,
+    caller_is_admin,
+    get_current_user,
+)
 from sbom_graph_api.schemas.inbound import (
     CONTACT_CREATE_SCHEMA,
-    ENRICHMENT_REQUEST_SCHEMA,
     INTERNAL_APPLY_INTERNAL_LABEL_SCHEMA,
     INTERNAL_PREFIX_OVERLAY_EXTEND_SCHEMA,
     INTERNAL_PREFIX_OVERLAY_PUT_SCHEMA,
@@ -25,12 +32,18 @@ from sbom_graph_api.schemas.inbound import (
 )
 from sbom_graph_api.services.falkordb_service import get_falkordb_service
 from sbom_graph_api.services.ingestion_persistence import create_ingestion_persistence
+from sbom_graph_api.services.internal_packages import get_internal_guard
 from sbom_graph_api.utils.api_helpers import (
     api_response,
     make_pagination,
     paginate_params,
 )
+from sbom_graph_api.utils.audit import audit
 from sbom_graph_api.utils.validation import (
+    VERSION_SCOPE_ALL,
+    VERSION_SCOPE_LATEST,
+    normalise_identity_fields,
+    parse_tristate_boolean,
     validate_annotation_id,
     validate_boolean,
     validate_defect_id,
@@ -41,12 +54,17 @@ from sbom_graph_api.utils.validation import (
     validate_record_id,
     validate_sort_param,
     validate_url,
+    validate_version_scope,
 )
+from sbom_graph_api.utils.version_scope import ScopeArgs, parse_scope_args
 
 bp = Blueprint("api_v1", __name__, url_prefix="/api/v1")
 
 
 logger = logging.getLogger(__name__)
+
+# Recorded as the actor when AUTH_ENABLED=false and nobody is signed in.
+ANONYMOUS_ACTOR = "anonymous"
 
 
 def _purl_error(purl: str) -> tuple[Response, int] | None:
@@ -88,6 +106,11 @@ def package_vulnerabilities(purl: str) -> tuple[Response, int]:
 
     Query params:
         include_dependencies: "true" to include transitive dep vulns.
+
+    A purl names one version, so there is no version filter here; instead
+    each direct vulnerability carries ``latest_status`` (is the package's
+    latest release still affected?) and the response carries
+    ``latest_version`` / ``is_latest`` (todo.md section 18.3).
     """
     err = _purl_error(purl)
     if err:
@@ -96,43 +119,34 @@ def package_vulnerabilities(purl: str) -> tuple[Response, int]:
     include_deps = validate_boolean(request.args.get("include_dependencies"))
     service = get_falkordb_service()
     result = service.get_package_vulnerabilities(purl, include_dependencies=include_deps)
+    result = service.annotate_package_vulns_latest_status(result)
 
     return jsonify(result), 200
 
 
-@bp.route("/enrich/vulnerabilities", methods=["POST"])
-@auth_required
-def trigger_enrichment() -> tuple[Response, int]:
-    """Trigger on-demand vulnerability enrichment.
+# POST /enrich/vulnerabilities was removed on 2026-12-30 (maintainer decision,
+# threat model L11): it never worked under Helm, and making it work would have
+# given the API write access to the enrichment queue. Beat schedules enrichment.
 
-    Accepts optional JSON body: ``{"purls": ["pkg:maven/..."]}``.
-    Dispatches Celery tasks and returns 202 Accepted.
+
+def _normalise_expiry(value: object) -> str | None:
+    """A future ISO 8601 date-time with a time zone, as UTC ``+00:00``; else ``None``.
+
+    Normalising makes stored expiries compare as strings in time order, which
+    the policy readers rely on (``FalkorDBService._ACTIVE_ANNOTATION``, L2).
     """
+    if not isinstance(value, str) or "T" not in value:
+        return None
     try:
-        from sbom_graph_enrichment.tasks import (  # type: ignore[import-not-found]
-            enrich_all_packages,
-            enrich_package,
-        )
-    except ImportError:
-        return jsonify({"error": "Enrichment pipeline not available"}), 503
-
-    body = request.get_json(silent=True) or {}
-    if not isinstance(body, dict):
-        return jsonify({"error": "Request body must be a JSON object"}), 400
-
-    errors = validate_json_body(body, ENRICHMENT_REQUEST_SCHEMA)
-    if errors:
-        return jsonify({"error": "Validation failed", "details": errors}), 400
-
-    purls = body.get("purls")
-
-    if purls:
-        for p in purls:
-            enrich_package.delay(p)
-        return jsonify({"status": "accepted", "dispatched": len(purls)}), 202
-
-    task = enrich_all_packages.delay()
-    return jsonify({"status": "accepted", "task_id": str(task.id)}), 202
+        when = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    when = when.astimezone(UTC)
+    if when <= datetime.now(UTC):
+        return None
+    return when.isoformat()
 
 
 @bp.route("/policy/annotate", methods=["POST"])
@@ -146,6 +160,7 @@ def create_policy_annotation() -> tuple[Response, int]:
     if not isinstance(body, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
 
+    body = normalise_identity_fields(body)
     errors = validate_json_body(body, POLICY_ANNOTATION_SCHEMA)
     if errors:
         return jsonify({"error": "Validation failed", "details": errors}), 400
@@ -153,10 +168,22 @@ def create_policy_annotation() -> tuple[Response, int]:
     purl = body["purl"]
     policy_type = body["type"]
     justification = body["justification"]
-    expires_at = body.get("expires_at")
+    expires_at = None
+    if "expires_at" in body:
+        expires_at = _normalise_expiry(body["expires_at"])
+        if expires_at is None:
+            return jsonify(
+                {
+                    "error": "expires_at must be a future ISO 8601 date-time with a time zone",
+                    "request_id": current_request_id() or "-",
+                }
+            ), 400
 
     annotation_id = str(uuid.uuid4())
     created_at = datetime.now(UTC).isoformat()
+    # The real identity, not a constant: deletion rights (E2) and the audit
+    # trail (R1) both depend on it.
+    created_by = get_current_user() or ANONYMOUS_ACTOR
 
     service = get_falkordb_service()
     version_exists = service.execute_query(
@@ -182,7 +209,7 @@ def create_policy_annotation() -> tuple[Response, int]:
             "annotation_id": annotation_id,
             "policy_type": policy_type,
             "justification": justification,
-            "created_by": "api",
+            "created_by": created_by,
             "created_at": created_at,
         },
     )
@@ -201,6 +228,13 @@ def create_policy_annotation() -> tuple[Response, int]:
         {"purl": purl, "annotation_id": annotation_id},
     )
 
+    audit(
+        "policy_annotation_created",
+        actor=created_by,
+        annotation_id=annotation_id,
+        purl=purl,
+        type=policy_type,
+    )
     return jsonify(
         {
             "annotation_id": annotation_id,
@@ -214,26 +248,45 @@ def create_policy_annotation() -> tuple[Response, int]:
 @bp.route("/policy/annotate/<annotation_id>", methods=["DELETE"])
 @auth_required
 def delete_policy_annotation(annotation_id: str) -> tuple[Response, int]:
-    """Revoke a policy annotation by ID."""
+    """Delete a policy annotation by ID.
+
+    Only the annotation's creator or an admin may delete it (finding E2):
+    otherwise anyone blocked by a ``bad`` annotation could delete it and pass
+    the policy gate.  Deletion is a soft delete that keeps a tombstone and
+    writes an audit record (finding R1).
+
+    Returns:
+        200 when deleted, 400 for a malformed ID, 403 when the caller is
+        neither the creator nor an admin, 404 when no live annotation has
+        this ID.
+    """
     if not validate_annotation_id(annotation_id):
         return jsonify({"error": "Invalid annotation_id (expected UUID)"}), 400
 
+    actor = get_current_user() or ANONYMOUS_ACTOR
+    is_admin = caller_is_admin()
     service = get_falkordb_service()
-    result = service.execute_write(
-        """
-        MATCH (a:PolicyAnnotation {annotation_id: $annotation_id})
-        WITH count(a) AS to_delete
-        MATCH (a2:PolicyAnnotation {annotation_id: $annotation_id})
-        DETACH DELETE a2
-        RETURN to_delete AS deleted
-        """,
-        {"annotation_id": annotation_id},
-    )
-    deleted = result[0][0] if result else 0
 
+    owner = service.get_policy_annotation_owner(annotation_id)
+    if owner is None:
+        return jsonify({"error": "Annotation not found"}), 404
+    if not is_admin and owner != actor:
+        audit(
+            "policy_annotation_delete_denied",
+            level=logging.WARNING,
+            actor=actor,
+            annotation_id=annotation_id,
+            created_by=owner,
+        )
+        return jsonify({"error": "Only the annotation's creator or an admin can delete it"}), 403
+
+    deleted = service.delete_policy_annotation(annotation_id, actor, is_admin)
     if not deleted:
+        # Deleted or changed between the two queries.
         return jsonify({"error": "Annotation not found"}), 404
 
+    for row in deleted:
+        audit("policy_annotation_deleted", actor=actor, is_admin=is_admin, **row)
     return jsonify({"status": "deleted", "annotation_id": annotation_id}), 200
 
 
@@ -244,7 +297,10 @@ def get_patch_plan(defect_id: str) -> tuple[Response, int]:
 
     Query params:
         max_depth: Maximum BFS depth (default 10, max 50).
-        internal_only: "true" to restrict to internal packages.
+        internal_only: "true" (default) to restrict to internal packages;
+            "false" for all.
+        version_scope: "latest" (default), "latest_minor" or "all". Selects
+            the listed packages at levels 1..N; level 0 is always listed.
     """
     if not validate_defect_id(defect_id):
         return jsonify({"error": "Invalid defect_id"}), 400
@@ -255,19 +311,62 @@ def get_patch_plan(defect_id: str) -> tuple[Response, int]:
         min_val=1,
         max_val=50,
     )
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args)
+    if not isinstance(scope, ScopeArgs):
+        return scope
 
     service = get_falkordb_service()
     result = service.compute_patch_plan(
         defect_id=defect_id,
         max_depth=max_depth,
-        internal_only=internal_only,
+        internal_only=scope.internal_only,
+        version_scope=scope.version_scope,
     )
 
     if result.get("defect") is None:
         return jsonify({"error": "Vulnerability not found"}), 404
 
+    result.update(scope.meta(bool(service.version_flags_complete())))
     return jsonify(result), 200
+
+
+@bp.route("/vulnerability/<defect_id>/impact")
+@auth_required
+def get_vulnerability_impact(defect_id: str) -> tuple[Response, int]:
+    """CVE impact: direct dependants and affected applications (design §9, R4).
+
+    Query params:
+        version_scope: "latest" (default), "latest_minor" or "all"; filters
+            the reported endpoints, not the paths.
+        internal_only: "true" (default) or "false".
+        max_depth: Walk depth bound (default 25, max 100). A cut-off sets
+            ``stats.truncated`` and makes statuses ``unknown``.
+
+    Returns:
+        JSON with ``affected_versions``, ``direct_dependants``,
+        ``affected_applications``, ``stats`` and the scope metadata; 400 for
+        an invalid id, 404 when the defect is unknown.
+    """
+    if not validate_defect_id(defect_id):
+        return jsonify({"error": "Invalid defect_id"}), 400
+    max_depth = validate_int_param(
+        request.args.get("max_depth"), default=25, min_val=1, max_val=100
+    )
+    scope = parse_scope_args(request.args)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    service = get_falkordb_service()
+    impact = service.get_cve_impact(
+        defect_id,
+        version_scope=scope.version_scope,
+        internal_only=scope.internal_only,
+        max_depth=max_depth,
+    )
+    if impact is None:
+        return jsonify({"error": "Vulnerability not found"}), 404
+    return jsonify(
+        {"defect_id": defect_id, **scope.meta(bool(service.version_flags_complete())), **impact}
+    ), 200
 
 
 @bp.route("/blast-radius/<path:purl>")
@@ -277,7 +376,10 @@ def get_blast_radius(purl: str) -> tuple[Response, int]:
 
     Query params:
         max_depth: Maximum BFS depth (default 10).
-        internal_only: "true" to restrict to internal packages.
+        internal_only: "true" (default) to restrict to internal packages;
+            "false" for all.
+        version_scope: "latest" (default), "latest_minor" or "all". Selects
+            the listed dependants; every version is walked.
     """
     err = _purl_error(purl)
     if err:
@@ -289,14 +391,18 @@ def get_blast_radius(purl: str) -> tuple[Response, int]:
         min_val=1,
         max_val=50,
     )
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args)
+    if not isinstance(scope, ScopeArgs):
+        return scope
 
     service = get_falkordb_service()
     result = service.compute_blast_radius(
         purl=purl,
         max_depth=max_depth,
-        internal_only=internal_only,
+        internal_only=scope.internal_only,
+        version_scope=scope.version_scope,
     )
+    result.update(scope.meta(bool(service.version_flags_complete())))
 
     return jsonify(result), 200
 
@@ -312,6 +418,7 @@ def create_contact() -> tuple[Response, int]:
     if not isinstance(body, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
 
+    body = normalise_identity_fields(body)
     errors = validate_json_body(body, CONTACT_CREATE_SCHEMA)
     if errors:
         return jsonify({"error": "Validation failed", "details": errors}), 400
@@ -379,7 +486,12 @@ def package_vex(purl: str) -> tuple[Response, int]:
 @bp.route("/package/<path:purl>/dependencies")
 @auth_required
 def package_dependencies(purl: str) -> tuple[Response, int]:
-    """Return dependency tree for a package (direct + transitive)."""
+    """Return dependency tree for a package (direct + transitive).
+
+    Response ``data``: ``purl``, ``dependencies`` (one page of purl strings)
+    and ``truncated`` (the walk stopped at ``max_depth`` or the node cap, so
+    the list may be incomplete).
+    """
     err = _purl_error(purl)
     if err:
         return err
@@ -388,13 +500,13 @@ def package_dependencies(purl: str) -> tuple[Response, int]:
     offset, limit = paginate_params(request.args.get("offset"), request.args.get("limit"))
 
     service = get_falkordb_service()
-    deps = service.get_transitive_dependency_purls(purl, max_depth=max_depth)
+    deps, truncated = service.walk_transitive_dependency_purls(purl, max_depth=max_depth)
 
     total = len(deps)
     page = deps[offset : offset + limit]
 
     return api_response(
-        {"purl": purl, "dependencies": page},
+        {"purl": purl, "dependencies": page, "truncated": truncated},
         pagination=make_pagination(offset, limit, total),
     )
 
@@ -402,22 +514,50 @@ def package_dependencies(purl: str) -> tuple[Response, int]:
 @bp.route("/package/<path:purl>/dependants")
 @auth_required
 def package_dependants(purl: str) -> tuple[Response, int]:
-    """Return reverse dependency tree (packages that depend on this one)."""
+    """Return reverse dependency tree (packages that depend on this one).
+
+    Query params:
+        max_depth: Maximum depth (default 10, max 50).
+        offset, limit: Pagination over the dependant list.
+        internal_only: "true" (default) walks internal packages only;
+            "false" walks all.
+        version_scope: "latest" (default), "latest_minor" or "all". Selects
+            the listed dependants after the walk; ``pagination.total``
+            counts the selected ones.
+
+    Response ``data``: ``dependants`` (purl strings, as before) and
+    ``dependant_details`` (the same page with project, version, version
+    flags and ``latest_status``), plus ``version_scope`` and
+    ``internal_only``.
+    """
     err = _purl_error(purl)
     if err:
         return err
 
     max_depth = validate_int_param(request.args.get("max_depth"), default=10, min_val=1, max_val=50)
     offset, limit = paginate_params(request.args.get("offset"), request.args.get("limit"))
+    scope = parse_scope_args(request.args)
+    if not isinstance(scope, ScopeArgs):
+        return scope
 
     service = get_falkordb_service()
-    dependants = service.get_transitive_dependant_purls(purl, max_depth=max_depth)
+    details = service.get_transitive_dependants_scoped(
+        purl,
+        max_depth=max_depth,
+        internal_only=scope.internal_only,
+        version_scope=scope.version_scope,
+    )
 
-    total = len(dependants)
-    page = dependants[offset : offset + limit]
+    total = len(details)
+    page = details[offset : offset + limit]
 
     return api_response(
-        {"purl": purl, "dependants": page},
+        {
+            "purl": purl,
+            "dependants": [d["purl"] for d in page],
+            "dependant_details": page,
+            **scope.meta(bool(service.version_flags_complete())),
+        },
         pagination=make_pagination(offset, limit, total),
     )
 
@@ -445,21 +585,41 @@ def check_package_policy(purl: str) -> tuple[Response, int]:
 @bp.route("/source/packages")
 @auth_required
 def source_repo_packages() -> tuple[Response, int]:
-    """Return all packages sourced from a given repository URL.
+    """Return the package versions built from a given repository URL.
 
     Query Parameters:
         repo_url (str): Required. The source repository URL (http/https).
+        version_scope: "all" (default): every version. "latest": only each
+            project's latest release; "latest_minor": the latest of each
+            minor line (maintainer decision 2026-12-30).
+        latest_only: "true"/"false", an alias for version_scope=latest/all;
+            an explicit version_scope wins.
+
+    Each package carries ``is_latest`` and ``is_latest_minor`` (null until
+    the version flags are computed). An invalid scope is a fixed-message 400.
     """
-    repo_url = validate_url(request.args.get("repo_url", "").strip())
+    # SourceRepository.url is an identity key: the model's rule (decision F3).
+    repo_url = validate_url(normalise_identity(request.args.get("repo_url", "")) or "")
     if not repo_url:
         return jsonify({"error": "Missing or invalid repo_url (must be http/https URL)"}), 400
+    # The endpoint has no internal_only, so the scope is parsed here rather
+    # than with parse_scope_args (which would also validate internal_only).
+    raw_scope = request.args.get("version_scope")
+    if raw_scope is None or not raw_scope.strip():
+        alias = parse_tristate_boolean(request.args.get("latest_only"), default=None)
+        if alias is not None:
+            raw_scope = VERSION_SCOPE_LATEST if alias else VERSION_SCOPE_ALL
+    version_scope = validate_version_scope(raw_scope, default=VERSION_SCOPE_ALL)
+    if version_scope is None:
+        return jsonify({"error": "Invalid version_scope; use all, latest or latest_minor"}), 400
 
     service = get_falkordb_service()
-    packages = service.get_packages_by_source_repo(repo_url)
+    packages = service.get_packages_by_source_repo(repo_url, version_scope=version_scope)
 
     return jsonify(
         {
             "repo_url": repo_url,
+            "version_scope": version_scope,
             "packages": packages,
             "count": len(packages),
         }
@@ -473,19 +633,34 @@ def source_repo_vulnerabilities() -> tuple[Response, int]:
 
     Query Parameters:
         repo_url (str): Required. The source repository URL (http/https).
+        internal_only: "true" (default) for internal packages only.
+        version_scope: "latest" (default), "latest_minor" or "all"; applied
+            to what uses an affected version (consuming applications or
+            direct dependants in scope; design §9, R3), not to the version
+            itself.
+
+    Each vulnerability carries ``latest_status`` (is the project's latest
+    release affected?).
     """
-    repo_url = validate_url(request.args.get("repo_url", "").strip())
+    # SourceRepository.url is an identity key: the model's rule (decision F3).
+    repo_url = validate_url(normalise_identity(request.args.get("repo_url", "")) or "")
     if not repo_url:
         return jsonify({"error": "Missing or invalid repo_url (must be http/https URL)"}), 400
+    scope = parse_scope_args(request.args)
+    if not isinstance(scope, ScopeArgs):
+        return scope
 
     service = get_falkordb_service()
-    vulns = service.get_vulnerabilities_by_source_repo(repo_url)
+    vulns = service.get_vulnerabilities_by_source_repo(
+        repo_url, internal_only=scope.internal_only, version_scope=scope.version_scope
+    )
 
     return jsonify(
         {
             "repo_url": repo_url,
             "vulnerabilities": vulns,
             "count": len(vulns),
+            **scope.meta(bool(service.version_flags_complete())),
         }
     ), 200
 
@@ -659,15 +834,24 @@ def remediation_priorities() -> tuple[Response, int]:
 
     Query params:
         limit: Maximum packages to return (default 20, max 100).
+        internal_only: "true" (default) counts internal dependants only.
+        version_scope: "latest" (default), "latest_minor" or "all"; counts
+            only dependants in scope (applied in the query).
     """
     limit = validate_int_param(request.args.get("limit"), default=20, min_val=1, max_val=100)
+    scope = parse_scope_args(request.args)
+    if not isinstance(scope, ScopeArgs):
+        return scope
     service = get_falkordb_service()
-    priorities = service.get_remediation_priorities(limit=limit)
+    priorities = service.get_remediation_priorities(
+        limit=limit, internal_only=scope.internal_only, version_scope=scope.version_scope
+    )
 
     return jsonify(
         {
             "priorities": priorities,
             "count": len(priorities),
+            **scope.meta(bool(service.version_flags_complete())),
         }
     ), 200
 
@@ -684,7 +868,7 @@ def risk_propagation_impact() -> tuple[Response, int]:
     Returns:
         JSON: list of {purl, current_effective, simulated_effective, impact}.
     """
-    purl = request.args.get("purl", "").strip()
+    purl = normalise_identity(request.args.get("purl", "")) or ""
     err = _purl_error(purl)
     if err:
         return err
@@ -740,6 +924,7 @@ def evaluate_patch_plan() -> tuple[Response, int]:
     if not isinstance(body, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
 
+    body = normalise_identity_fields(body)
     errors = validate_json_body(body, PATCH_PLAN_EVALUATE_SCHEMA)
     if errors:
         return jsonify({"error": "Validation failed", "details": errors}), 400
@@ -769,6 +954,7 @@ def vex_auto_stub() -> tuple[Response, int]:
     if not isinstance(body, dict):
         return jsonify({"error": "Request body must be a JSON object"}), 400
 
+    body = normalise_identity_fields(body)
     errors = validate_json_body(body, VEX_AUTO_STUB_SCHEMA)
     if errors:
         return jsonify({"error": "Validation failed", "details": errors}), 400
@@ -785,6 +971,15 @@ def vex_auto_stub() -> tuple[Response, int]:
         return jsonify({"error": "Package not found in graph"}), 404
 
     created = service.generate_vex_auto_stubs(purl, justification)
+    # VEX role and token scope are enforced before this view runs
+    # (routes.auth.enforce_request_authorisation, threat model T7/IA1).
+    audit(
+        "vex_auto_stub_created",
+        actor=get_current_user() or "anonymous",
+        **audit_principal_fields(),
+        purl=purl,
+        not_affected=len(created),
+    )
 
     return jsonify(
         {
@@ -803,9 +998,31 @@ def package_trust_check(purl: str) -> tuple[Response, int]:
     Query params:
         min_score: Minimum effective_score (default 5.0).
         min_confidence: Minimum confidence (default 0.25).
+        min_path_score: Minimum score on the weakest dependency path
+            (default 4.0, the enrichment alert threshold; 0 turns it off).
+        allow_internal: ``true`` lets an internal package pass (default
+            ``false``).
+
+    Internal packages are never sent to an external enrichment service, so
+    nothing scores them. The gate reports them as ``"internal": true`` with
+    a reason, ignores any stored score (one written before 2026-12-30 came
+    from looking up the public name, which may be a squatted package) and
+    passes them only with ``allow_internal=true``. "Internal" is decided by
+    the same guard the workers use (``services/internal_packages.py``); if
+    its rules cannot be read, the package fails whatever ``allow_internal``
+    says, so an outage never lets a package through.
+
+    ``effective_score`` averages the dependencies, so one very weak
+    dependency among healthy ones is diluted (99 healthy plus one at 0 still
+    gives 8.95). ``min_path_score`` is the lowest score on any path below the
+    package, so it fails the gate whatever the average. A score written
+    before propagation ran has no ``min_path_score``; the package's own
+    ``direct_score`` stands in, which is its value for a package with no
+    scored dependencies.
 
     Returns:
-        JSON: {pass: bool, effective_score, confidence, reason}.
+        JSON: {pass: bool, purl, internal, reason}, plus effective_score,
+        direct_score, min_path_score and confidence for an external package.
     """
     err = _purl_error(purl)
     if err:
@@ -817,6 +1034,32 @@ def package_trust_check(purl: str) -> tuple[Response, int]:
     min_confidence = validate_float_param(
         request.args.get("min_confidence"), default=0.25, min_val=0.0, max_val=1.0
     )
+    min_path_threshold = validate_float_param(
+        request.args.get("min_path_score"), default=4.0, min_val=0.0, max_val=10.0
+    )
+    allow_internal = validate_boolean(request.args.get("allow_internal"))
+
+    guard = get_internal_guard()
+    if not guard.ready():
+        return jsonify(
+            {
+                # "pass" is the gate verdict field, not a password (B105 false positive).
+                "pass": False,  # nosec B105
+                "purl": purl,
+                "internal": None,
+                "reason": "Could not determine whether the package is internal",
+            }
+        ), 200
+    if guard.refuses(purl):
+        reason = "Internal package: not scored by external services"
+        return jsonify(
+            {
+                "pass": allow_internal,
+                "purl": purl,
+                "internal": True,
+                "reason": f"{reason}; allowed by allow_internal" if allow_internal else reason,
+            }
+        ), 200
 
     service = get_falkordb_service()
     score = service.get_trust_score_for_purl(purl)
@@ -824,16 +1067,23 @@ def package_trust_check(purl: str) -> tuple[Response, int]:
     if score is None:
         return jsonify(
             {
-                "pass": False,
+                # "pass" is the gate verdict field, not a password (B105 false positive).
+                "pass": False,  # nosec B105
                 "purl": purl,
+                "internal": False,
                 "reason": "No trust score available",
             }
         ), 200
 
     effective = score.get("effective_score") or score.get("direct_score") or 0
     confidence = score.get("confidence") or 0
+    min_path = score.get("min_path_score")
+    if min_path is None:
+        min_path = score.get("direct_score") or 0
 
-    passed = effective >= min_score and confidence >= min_confidence
+    passed = (
+        effective >= min_score and confidence >= min_confidence and min_path >= min_path_threshold
+    )
     if passed:
         reason = "OK"
     else:
@@ -842,14 +1092,18 @@ def package_trust_check(purl: str) -> tuple[Response, int]:
             reason_parts.append(f"effective_score {effective:.1f} < {min_score:.1f}")
         if confidence < min_confidence:
             reason_parts.append(f"confidence {confidence:.2f} < {min_confidence:.2f}")
+        if min_path < min_path_threshold:
+            reason_parts.append(f"min_path_score {min_path:.1f} < {min_path_threshold:.1f}")
         reason = "; ".join(reason_parts)
 
     return jsonify(
         {
             "pass": passed,
             "purl": purl,
+            "internal": False,
             "effective_score": effective,
             "direct_score": score.get("direct_score"),
+            "min_path_score": min_path,
             "confidence": confidence,
             "reason": reason,
         }
@@ -1260,6 +1514,12 @@ def _build_openapi_paths() -> dict:
                         "name": "min_confidence",
                         "in": "query",
                         "schema": {"type": "number", "default": 0.25},
+                    },
+                    {
+                        "name": "min_path_score",
+                        "in": "query",
+                        "description": "Minimum score on the weakest dependency path; 0 turns it off",
+                        "schema": {"type": "number", "default": 4.0},
                     },
                 ],
                 "responses": {"200": {"description": "Trust check result"}},

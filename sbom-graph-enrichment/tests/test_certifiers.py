@@ -8,16 +8,22 @@ import httpx
 import pytest
 
 from sbom_graph_enrichment.certifiers.base import FindingKind
-from sbom_graph_enrichment.certifiers.osv import (
-    OSVCertifier,
-    _extract_severity,
-    _cvss_vector_to_severity,
-)
 from sbom_graph_enrichment.certifiers.license import (
     LicenseCertifier,
-    classify_license,
     _purl_to_coordinates,
+    classify_license,
 )
+from sbom_graph_enrichment.certifiers.osv import (
+    OSVCertifier,
+    _cvss_vector_to_severity,
+    _extract_severity,
+)
+
+# Requirement change 2026-12-30 (certifier review, item 1): requests are made
+# only for packages the internal-package guard allows, and the guard fails
+# closed without a graph; these tests are about external packages. See
+# conftest.external_packages_only and tests/test_internal_never_sent.py.
+pytestmark = pytest.mark.usefixtures("external_packages_only")
 
 
 def _mock_response(status_code: int, json_data: dict | None = None) -> httpx.Response:
@@ -97,9 +103,7 @@ class TestOsvExtractSeverity:
     def test_extract_severity_no_severity_uses_database_specific(
         self,
     ) -> None:
-        result = _extract_severity(
-            {"database_specific": {"severity": "HIGH"}}
-        )
+        result = _extract_severity({"database_specific": {"severity": "HIGH"}})
         assert result["severity"] == "high"
 
     def test_cvss_vector_to_severity_empty_returns_unknown(self) -> None:
@@ -184,29 +188,39 @@ class TestPurlToCoordinates:
     """Tests for purl-to-ClearlyDefined coordinate conversion."""
 
     def test_maven(self) -> None:
-        assert _purl_to_coordinates("pkg:maven/org.apache/commons-lang3@3.12.0") == \
-            "maven/mavencentral/org.apache/commons-lang3/3.12.0"
+        assert (
+            _purl_to_coordinates("pkg:maven/org.apache/commons-lang3@3.12.0")
+            == "maven/mavencentral/org.apache/commons-lang3/3.12.0"
+        )
 
     def test_npm_scoped(self) -> None:
-        assert _purl_to_coordinates("pkg:npm/%40angular/core@16.0.0") == \
-            "npm/npmjs/%40angular/core/16.0.0"
+        assert (
+            _purl_to_coordinates("pkg:npm/%40angular/core@16.0.0")
+            == "npm/npmjs/%40angular/core/16.0.0"
+        )
 
     def test_pypi(self) -> None:
-        assert _purl_to_coordinates("pkg:pypi/-/requests@2.31.0") == \
-            "pypi/pypi/-/requests/2.31.0"
+        assert (
+            _purl_to_coordinates("pkg:pypi/-/requests@2.31.0")
+            == "pypi/pypi/-/requests/2.31.0"
+        )
 
     def test_golang_simple(self) -> None:
-        assert _purl_to_coordinates("pkg:golang/github.com/gorilla/context@v1.0.0") == \
-            "go/golang/github.com%2Fgorilla/context/v1.0.0"
+        assert (
+            _purl_to_coordinates("pkg:golang/github.com/gorilla/context@v1.0.0")
+            == "go/golang/github.com%2Fgorilla/context/v1.0.0"
+        )
 
     def test_golang_deep_path(self) -> None:
-        assert _purl_to_coordinates(
-            "pkg:golang/github.com/aws/aws-sdk-go-v2/service/secretsmanager@v1.35"
-        ) == "go/golang/github.com%2Faws%2Faws-sdk-go-v2%2Fservice/secretsmanager/v1.35"
+        assert (
+            _purl_to_coordinates(
+                "pkg:golang/github.com/aws/aws-sdk-go-v2/service/secretsmanager@v1.35"
+            )
+            == "go/golang/github.com%2Faws%2Faws-sdk-go-v2%2Fservice/secretsmanager/v1.35"
+        )
 
     def test_golang_single_segment(self) -> None:
-        assert _purl_to_coordinates("pkg:golang/foo@v1.0.0") == \
-            "go/golang/-/foo/v1.0.0"
+        assert _purl_to_coordinates("pkg:golang/foo@v1.0.0") == "go/golang/-/foo/v1.0.0"
 
     def test_unsupported_type(self) -> None:
         assert _purl_to_coordinates("pkg:deb/debian/curl@7.88.1") is None
@@ -226,22 +240,27 @@ class TestPurlToCoordinates:
 
     def test_already_encoded_scope_not_double_encoded(self) -> None:
         # decode-then-encode must not turn %40 into %2540
-        assert _purl_to_coordinates("pkg:npm/%40angular/core@16.0.0") == \
-            "npm/npmjs/%40angular/core/16.0.0"
+        assert (
+            _purl_to_coordinates("pkg:npm/%40angular/core@16.0.0")
+            == "npm/npmjs/%40angular/core/16.0.0"
+        )
 
 
 class TestClassifyLicense:
     """Tests for SPDX-to-risk-category classification."""
 
-    @pytest.mark.parametrize("spdx_id,expected", [
-        ("MIT", "permissive"),
-        ("Apache-2.0", "permissive"),
-        ("LGPL-3.0-only", "weak_copyleft"),
-        ("MPL-2.0", "weak_copyleft"),
-        ("GPL-3.0-only", "strong_copyleft"),
-        ("AGPL-3.0-only", "strong_copyleft"),
-        ("SSPL-1.0", "strong_copyleft"),
-        ("CustomLicense-1.0", "unknown"),
-    ])
+    @pytest.mark.parametrize(
+        "spdx_id,expected",
+        [
+            ("MIT", "permissive"),
+            ("Apache-2.0", "permissive"),
+            ("LGPL-3.0-only", "weak_copyleft"),
+            ("MPL-2.0", "weak_copyleft"),
+            ("GPL-3.0-only", "strong_copyleft"),
+            ("AGPL-3.0-only", "strong_copyleft"),
+            ("SSPL-1.0", "strong_copyleft"),
+            ("CustomLicense-1.0", "unknown"),
+        ],
+    )
     def test_classify(self, spdx_id: str, expected: str) -> None:
         assert classify_license(spdx_id) == expected

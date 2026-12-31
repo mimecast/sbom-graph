@@ -5,12 +5,19 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 
 from sbom_graph_enrichment.certifiers.base import FindingKind
 from sbom_graph_enrichment.certifiers.scorecard import (
     ScorecardCertifier,
     extract_github_owner_repo,
 )
+
+# Requirement change 2026-12-30 (certifier review, item 1): requests are made
+# only for packages the internal-package guard allows, and the guard fails
+# closed without a graph; these tests are about external packages. See
+# conftest.external_packages_only and tests/test_internal_never_sent.py.
+pytestmark = pytest.mark.usefixtures("external_packages_only")
 
 
 def _mock_response(status_code: int, json_data: dict | None = None) -> httpx.Response:
@@ -22,24 +29,28 @@ class TestExtractGithubOwnerRepo:
     """Tests for GitHub URL parsing."""
 
     def test_standard_url(self) -> None:
-        assert extract_github_owner_repo(
-            "https://github.com/org/repo"
-        ) == ("org", "repo")
+        assert extract_github_owner_repo("https://github.com/org/repo") == (
+            "org",
+            "repo",
+        )
 
     def test_url_with_git_suffix(self) -> None:
-        assert extract_github_owner_repo(
-            "https://github.com/org/repo.git"
-        ) == ("org", "repo")
+        assert extract_github_owner_repo("https://github.com/org/repo.git") == (
+            "org",
+            "repo",
+        )
 
     def test_url_with_path(self) -> None:
-        assert extract_github_owner_repo(
-            "https://github.com/org/repo/tree/main"
-        ) == ("org", "repo")
+        assert extract_github_owner_repo("https://github.com/org/repo/tree/main") == (
+            "org",
+            "repo",
+        )
 
     def test_http_url(self) -> None:
-        assert extract_github_owner_repo(
-            "http://github.com/org/repo"
-        ) == ("org", "repo")
+        assert extract_github_owner_repo("http://github.com/org/repo") == (
+            "org",
+            "repo",
+        )
 
     def test_non_github_url(self) -> None:
         assert extract_github_owner_repo("https://gitlab.com/org/repo") is None

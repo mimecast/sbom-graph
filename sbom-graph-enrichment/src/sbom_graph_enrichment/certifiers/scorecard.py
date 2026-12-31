@@ -1,8 +1,10 @@
 """OpenSSF Scorecard certifier -- queries api.scorecard.dev for project health.
 
-Extracts a GitHub repository URL from the graph (via the SourceRepository
-node or Version.repo property) and fetches security check scores from the
-OpenSSF Scorecard API.
+Fetches security check scores from the OpenSSF Scorecard API for a GitHub
+repository. ``enrich_package`` supplies the repository URL from deps.dev only
+(the ``source_repo`` certifier's finding in the same run, or a ``FROM_REPO``
+edge from an earlier run), never from the SBOM's own VCS claim; see
+``tasks._scorecard_repo_url``.
 
 Rate-limits to 30 req/min (conservative -- the API has no published quota).
 """
@@ -14,9 +16,11 @@ import re
 import threading
 import time
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
+from . import outbound
 from .base import Certifier, Finding, FindingKind
 
 logger = logging.getLogger(__name__)
@@ -84,6 +88,14 @@ class ScorecardCertifier(Certifier):
         self._repo_url = repo_url
 
     def enrich(self, purl: str, *, client: httpx.Client) -> list[Finding]:
+        # Never name an internal package to Scorecard; fails closed. Checked
+        # before the purl is parsed or logged: it may be the internal name.
+        if outbound.refuses_internal(purl):
+            logger.info(
+                "Scorecard lookup skipped: internal package or rules unavailable"
+            )
+            return []
+
         parsed = extract_github_owner_repo(self._repo_url)
         if parsed is None:
             logger.debug("No GitHub repo for %s -- skipping Scorecard", purl)
@@ -92,7 +104,9 @@ class ScorecardCertifier(Certifier):
         owner, repo = parsed
         _bucket.acquire()
 
-        url = f"{SCORECARD_API_URL}/{owner}/{repo}"
+        # Path-encode both parts: the owner pattern accepts any character but
+        # "/", so a "?" or "#" must not become a query string or fragment.
+        url = f"{SCORECARD_API_URL}/{quote(owner, safe='')}/{quote(repo, safe='')}"
         resp = client.get(url)
 
         if resp.status_code == 404:

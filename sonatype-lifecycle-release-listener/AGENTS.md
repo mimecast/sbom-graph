@@ -1,22 +1,42 @@
-# AGENTS.md - AI Agent Guidelines for Release Listener
+# AGENTS.md — sonatype-lifecycle-release-listener
 
-This document provides guidance for AI agents working on this codebase.
+Technical context for the release listener. The working agreements, workflow
+and quality gates are in the [root `AGENTS.md`](../AGENTS.md); everything there
+applies here.
+
+## Threat model
+
+There is one threat model for the whole repository:
+[`../threat-model.md`](../threat-model.md), assembled from
+`../threat-model.parts/`. This sub-project's `threat-model.md` is only a
+pointer to it. Findings that concern this component: S2, S3, T3, T10, T11, T12, T13, T14, R2, R5, I2, I3, I8, E4, D6, D7, D8, O6, C4, C5. Open items found
+when the component model was folded in: T13, T14, D7, D8 (T12, R5 and D6 were fixed on 2026-12-30).
+
+When a change affects a finding or a trust boundary, update the finding in
+`../threat-model.parts/`, reassemble, and run the checks listed in the root
+`AGENTS.md` ("Quality gates"). Cite findings by ID in code comments, for
+example `# threat model S1`.
 
 ## Project Overview
 
-**Release Listener** is a Flask microservice that receives webhook events from
-SonaType Lifecycle and processes release scans by ingesting dependency trees
-into FalkorDB.
+**Release Listener** is a Flask microservice that receives release-scan
+webhooks from Sonatype Lifecycle, fetches the application's CycloneDX SBOM (and,
+best-effort, its VEX document) from Sonatype, and enqueues them onto the
+`ingest` Celery queue. `sbom-graph-enrichment`'s ingest workers parse and
+persist them. The listener has no FalkorDB graph access and does not depend on
+`sbom-graph-model`; it uses only the broker and result Redis databases.
 
 ### Core Workflow
 
-1. Receive webhook POST at `/webhook`
+1. Receive webhook POST at `/webhook` and verify its HMAC-SHA1 signature
+   (`WEBHOOK_SECRET`; Sonatype signs with SHA-1, so the algorithm is fixed)
 2. Validate it's a release scan
    (`applicationEvaluation.stage == "release"`)
-3. Extract `application.id` and `application.publicId`
-4. Use `CycloneDXHelper` and `SonaTypeClient` to fetch and ingest CycloneDX SBOM data
-5. Optionally fetch and process VEX documents via `VexHelper` (best-effort, non-blocking)
-6. Store dependency graph, vulnerabilities, and VEX statements in FalkorDB
+3. Extract and validate `application.id` and `application.publicId`
+4. `CycloneDXHelper` fetches the SBOM through `SonaTypeClient` and sends
+   `sbom_graph_enrichment.ingest_tasks.ingest_cyclonedx`
+5. `VexHelper` does the same for VEX (`ingest_vex`); a VEX failure is logged
+   and never fails the webhook
 
 ## Project Structure
 
@@ -43,21 +63,15 @@ sonatype-lifecycle-release-listener/
 
 | Dependency | Purpose |
 | ------------ | --------- |
-| `sbom-graph-model` | SonaType API and FalkorDB persistence |
-| `flask` | Web framework for webhook handling |
+| `flask` | Webhook endpoint |
 | `gunicorn` | Production WSGI server |
-| `falkordb` | Graph database client (used by sbom-graph-model) |
+| `requests` | Sonatype API client |
+| `celery`, `redis` | Enqueue ingest tasks on the shared broker |
 
-### sbom-graph-model Library
-
-The `sbom-graph-model` library is a local dependency. Key classes:
-
-- **`CycloneDXProcessor`**: Processes CycloneDX SBOM JSON and persists to FalkorDB
-- **`VexProcessor`**: Parses OpenVEX documents and persists VEX statements
-- **`Persistence`**: Handles FalkorDB operations
-  - Connects via `FALKORDB_HOST`/`FALKORDB_PORT` (default port 6379)
-  - Graph: `FALKORDB_GRAPH_NAME` (default `acme-corp`);
-    optional `FALKORDB_PASSWORD` and `FALKORDB_CACERTS`
+`log_redaction.py` is a byte-identical copy of
+`sbom_graph_model/log_redaction.py` (the listener deliberately does not depend
+on the model library). `tests/test_log_redaction_copy.py` fails if they drift:
+change the original and copy it across.
 
 ## Development Commands
 
@@ -135,11 +149,18 @@ Tests are organized in `tests/test_app.py` with these test classes:
 - `TestWebhookEndpoint` - Webhook validation and routing tests
 - `TestProcessReleaseScan` - Unit tests for the processing function (SBOM + VEX)
 - `TestIntegrationWithMockedSonatype` - End-to-end flow with mocked services
+- `TestSbomRecordIdempotency` - Replayed webhooks reuse one SBOM record
+- `TestResourceCleanup` - HTTP sessions are released per request
 - `TestSonaTypeClient` - SonaType API client (CycloneDX and VEX endpoints)
-- `TestVexHelper` - VEX document fetch and processing
-- `TestCycloneDXHelper` - CycloneDX SBOM processing
-- `TestFalkorDBIntegration` - Integration tests; FalkorDB at localhost:6379
+- `TestVexHelper` - VEX document fetch and enqueue
+- `TestCycloneDXHelper` - CycloneDX SBOM fetch and enqueue
 - `TestEdgeCases` - Edge case and error handling tests
+- `TestVerifyHmac` - Webhook signature verification
+- `TestProcessCycloneSbom` - SBOM enqueue path
+
+`tests/test_dev_server.py` covers the development entry point (loopback by
+default; the Werkzeug debugger refuses a non-loopback host), and
+`tests/test_log_redaction_copy.py` the vendored redaction module.
 
 ### Mocking Patterns
 
@@ -157,15 +178,6 @@ def test_example(self, mock_helper_class):
     )
 ```
 
-For FalkorDB integration tests, mock `SonaTypeClient.get_cyclonedx_sbom`:
-
-```python
-@patch('sonatype_lifecycle_release_listener.app.SonaTypeClient.get_cyclonedx_sbom')
-def test_integration(self, mock_get_sbom, example_cyclonedx):
-    mock_get_sbom.return_value = example_cyclonedx
-    # ... test code
-```
-
 ## Configuration
 
 ### Environment Variables
@@ -175,19 +187,28 @@ def test_integration(self, mock_get_sbom, example_cyclonedx):
 | `SONATYPE_USERNAME` | Yes | - | SonaType API username |
 | `SONATYPE_PASSWORD` | Yes | - | SonaType API password |
 | `SONATYPE_HOST` | No | (empty) | SonaType API base URL |
-| `SONATYPE_CACERTS` | No | `certs/ca_bundle.pem` | CA certificates path |
-| `FALKORDB_HOST` | No | (empty) | FalkorDB host |
-| `FALKORDB_PORT` | No | `6379` | FalkorDB port |
-| `FALKORDB_GRAPH_NAME` | No | `acme-corp` | FalkorDB graph name |
-| `FALKORDB_PASSWORD` | No | (empty) | FalkorDB password (optional) |
-| `FALKORDB_CACERTS` | No | `certs/ca_bundle.pem` | FalkorDB CA path |
-| `INTERNAL_PREFIXES` | No | (empty) | Comma-separated `field:prefix` pairs for INTERNAL label (e.g., `"group:com.acme,name:acme-"`). Helm: `config.internalPrefixes` |
-| `FLASK_DEBUG` | No | `false` | Enable debug mode |
+| `SONATYPE_CACERTS` | No | `certs/ca_bundle.pem` | CA bundle used to verify Sonatype's certificate. An empty value is refused (`RuntimeError`): `requests` would otherwise skip verification. Sonatype calls time out after 10 s (connect) / 60 s (read), `SONATYPE_TIMEOUT` |
+| `WEBHOOK_SECRET` | Yes | (empty) | HMAC key Sonatype signs webhooks with; the webhook returns 503 until it is set |
+| `FALKORDB_HOST` | No | `localhost` | Redis host for the Celery broker and result backend (FalkorDB's Redis) |
+| `FALKORDB_PORT` | No | `6379` | Redis port |
+| `FALKORDB_PASSWORD` | No | (empty) | Redis password |
+| `FALKORDB_USERNAME` | No | (empty) | Redis ACL user; the chart's `sbom-listener` may only enqueue on `ingest` (no graph commands, [design](../docs/design/e4-s2-falkordb-acl-users.md)) |
+| `CELERY_BROKER_DB` / `CELERY_RESULT_DB` | No | `1` / `2` | Redis database numbers for the broker and results |
+| `FALKORDB_SSL` (or `CELERY_REDIS_SSL`) | No | `false` | TLS to Redis |
+| `FALKORDB_CA_FILE` (or `FALKORDB_CACERTS`), `FALKORDB_CLIENT_CERT`, `FALKORDB_CLIENT_KEY` | No | (unset) | CA bundle and client certificate for Redis TLS |
+| `FLASK_DEBUG` | No | `false` | Development server only: enable the Werkzeug debugger (loopback hosts only) |
+| `FLASK_RUN_HOST` | No | `127.0.0.1` | Development server only: bind address |
 
 ### Logging
 
-Logging is configured via `logging.conf`. The app falls back to basic
-logging if the config file is not found (useful for testing).
+`_configure_logging()` first installs secret redaction (`log_redaction.py`:
+every record of every logger has passwords, tokens and URL credentials masked),
+then loads `logging.conf`, falling back to basic INFO logging if the file is
+not found. Both use `log_context.ContextFormatter`, which appends
+`request_id` (the `reference` returned to callers), `webhook_id`, `public_id`
+and `error` when a record carries them as `extra=`, with control characters
+escaped and values truncated. Pass correlation data as `extra=` with one of
+those names; add a name to `CONTEXT_FIELDS` if you need a new one.
 
 ## API Contracts
 
@@ -227,27 +248,30 @@ logging if the config file is not found (useful for testing).
 
 The main processing logic is in `process_release_scan()`. This function:
 
-1. Creates a `CycloneDXHelper` and processes the CycloneDX SBOM
-2. Optionally creates a `VexHelper` and processes VEX data (best-effort)
+1. Creates a `CycloneDXHelper`, fetches the CycloneDX SBOM and enqueues it
+2. Optionally creates a `VexHelper` and enqueues VEX data (best-effort)
 3. Returns success/failure status (VEX failures do not block success)
 
-### Running Security Scans
+### Running the gates
 
-Before completing significant changes, run Snyk security scan:
+From the repository root, exactly as CI runs them:
 
 ```bash
-# Via Snyk CLI or MCP tool
-snyk code test /path/to/sonatype-lifecycle-release-listener
+scripts/ci/check-project.sh sonatype-lifecycle-release-listener
 ```
 
 ## Gotchas and Notes
 
-1. **FalkorDB Connection**: Configured via `FALKORDB_HOST`, `FALKORDB_PORT`,
-   `FALKORDB_GRAPH_NAME` (default `acme-corp`), and optionally
-   `FALKORDB_PASSWORD` and `FALKORDB_CACERTS`
+1. **Redis, not the graph**: `FALKORDB_HOST`/`FALKORDB_PORT`/`FALKORDB_PASSWORD`
+   reach FalkorDB's Redis for the Celery broker (DB 1) and results (DB 2) only;
+   the listener never runs a graph query. In the Helm chart this is enforced:
+   it logs in as the broker-only ACL user `sbom-listener` (`FALKORDB_USERNAME`),
+   which FalkorDB refuses every `GRAPH.*` command, the graph key, `KEYS`,
+   `FLUSH*` and `CONFIG`. Any new Redis command the listener needs must be
+   added to its rules in `helm/charts/sbom-graph/templates/_falkordb-acl.tpl`
 
-2. **MERGE Operations**: DB uses MERGE (idempotent); same data won't
-   create duplicates
+2. **Idempotent replays**: a replayed webhook reuses one SBOM record ID, and
+   the ingest worker's MERGE operations do not create duplicates
 
 3. **Logging Config**: Tests may fail if `logging.conf` is missing. The app
    falls back to basic logging gracefully
@@ -255,21 +279,18 @@ snyk code test /path/to/sonatype-lifecycle-release-listener
 4. **Stage Matching**: Stage comparison is case-insensitive
    (`"RELEASE"`, `"release"`, `"Release"` all match)
 
-5. **Empty gitlab_url**: Per requirements, `process_cyclonedx_sbom()` is always
-   called with `gitlab_project_url=""` (via CycloneDXProcessor)
-
-6. **VEX best-effort**: VEX processing is non-blocking; webhook succeeds even if
+5. **VEX best-effort**: VEX processing is non-blocking; webhook succeeds even if
    VEX fetch or processing fails
 
-7. **Distroless Container**: The Docker image has no shell - cannot `exec` in.
+6. **Distroless Container**: The Docker image has no shell - cannot `exec` in.
    Use `kubectl logs` or a debug sidecar if needed
 
-8. **Read-Only Filesystem**: Deployment mounts `/tmp` and `/app/data` as
+7. **Read-Only Filesystem**: Deployment mounts `/tmp` and `/app/data` as
    emptyDir; container root filesystem is read-only
 
-9. **VEX API**: Sonatype IQ VEX endpoint is
+8. **VEX API**: Sonatype IQ VEX endpoint is
    `vulnerabilities/vex/{app_id}/stages/{stage_id}`; returns 404 when no VEX
    data is available
 
-10. **Helm Secrets**: Never commit credentials in `values.yaml`. Use `--set`,
+9. **Helm Secrets**: Never commit credentials in `values.yaml`. Use `--set`,
    external secrets, or `existingSecret` reference

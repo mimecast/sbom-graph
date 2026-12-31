@@ -1,0 +1,86 @@
+{
+ "_comment": "Hand-made fixture: written by hand from knowledge of the real release history, in the shape of a deps.dev v3 GetPackage response. It is NOT a network capture; the list is abridged and publish dates are approximate.",
+ "packageKey": {
+  "system": "NPM",
+  "name": "lodash"
+ },
+ "versions": [
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "lodash",
+    "version": "3.10.1"
+   },
+   "publishedAt": "2015-08-04T10:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "lodash",
+    "version": "4.0.0"
+   },
+   "publishedAt": "2016-01-12T10:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "lodash",
+    "version": "4.17.4"
+   },
+   "publishedAt": "2016-12-31T10:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "lodash",
+    "version": "4.17.15"
+   },
+   "publishedAt": "2019-07-19T10:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "lodash",
+    "version": "4.17.19"
+   },
+   "publishedAt": "2020-07-08T10:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "lodash",
+    "version": "4.17.20"
+   },
+   "publishedAt": "2020-08-13T10:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "NPM",
+    "name": "lodash",
+    "version": "4.17.21"
+   },
+   "publishedAt": "2021-02-20T10:00:00Z",
+   "isDefault": true,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  }
+ ]
+}

@@ -11,9 +11,7 @@ from sbom_graph_cli.cli import main
 
 def test_policy_annotate_bad() -> None:
     """policy annotate --type bad creates annotation."""
-    with patch(
-        "sbom_graph_cli.commands.policy.SBOMGraphClient"
-    ) as mock_cls:
+    with patch("sbom_graph_cli.commands.policy.SBOMGraphClient") as mock_cls:
         mock_client = MagicMock()
         mock_client.annotate_policy.return_value = {
             "annotation_id": "uuid",
@@ -51,9 +49,13 @@ def test_policy_annotate_invalid_purl() -> None:
     result = runner.invoke(
         main,
         [
-            "policy", "annotate", "invalid",
-            "--type", "bad",
-            "--justification", "x",
+            "policy",
+            "annotate",
+            "invalid",
+            "--type",
+            "bad",
+            "--justification",
+            "x",
         ],
     )
     assert result.exit_code == 2
@@ -65,9 +67,11 @@ def test_policy_annotate_missing_type() -> None:
     result = runner.invoke(
         main,
         [
-            "policy", "annotate",
+            "policy",
+            "annotate",
             "pkg:maven/org/foo@1.0",
-            "--justification", "x",
+            "--justification",
+            "x",
         ],
     )
     assert result.exit_code == 2
@@ -75,9 +79,7 @@ def test_policy_annotate_missing_type() -> None:
 
 def test_policy_annotate_json_output() -> None:
     """policy annotate --output json prints JSON."""
-    with patch(
-        "sbom_graph_cli.commands.policy.SBOMGraphClient"
-    ) as mock_cls:
+    with patch("sbom_graph_cli.commands.policy.SBOMGraphClient") as mock_cls:
         mock_client = MagicMock()
         mock_client.annotate_policy.return_value = {
             "annotation_id": "uuid",

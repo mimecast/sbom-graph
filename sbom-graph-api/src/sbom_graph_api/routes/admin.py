@@ -10,9 +10,11 @@ from flask import (
     url_for,
 )
 from flask.typing import ResponseReturnValue
+from sbom_graph_model.identity_text import normalise_identity
 
 from sbom_graph_api.routes.auth import admin_required, get_current_user
 from sbom_graph_api.services.falkordb_service import get_falkordb_service
+from sbom_graph_api.utils.audit import audit
 from sbom_graph_api.utils.validation import validate_purl, validate_search_term
 
 # UI-friendly annotation types; map to internal types (bad/good/hold)
@@ -75,7 +77,7 @@ def policy_admin_page() -> ResponseReturnValue:
 @admin_required
 def add_policy_annotation() -> ResponseReturnValue:
     """Add a new policy annotation (form POST with CSRF)."""
-    purl = (request.form.get("purl") or "").strip()
+    purl = normalise_identity(request.form.get("purl") or "") or ""
     annotation_type = (request.form.get("annotation_type") or "").strip().lower()
     justification = (request.form.get("justification") or "").strip()
 
@@ -107,6 +109,13 @@ def add_policy_annotation() -> ResponseReturnValue:
 
     if result is None:
         return _policy_error("Package not found in graph. Ingest an SBOM first."), 404
+    audit(
+        "policy_annotation_created",
+        actor=created_by,
+        annotation_id=result["annotation_id"],
+        purl=purl,
+        type=internal_type,
+    )
 
     # Redirect back to admin page with success
     return redirect(url_for("admin.policy_admin_page", _anchor="annotations") + "?added=1")
@@ -116,17 +125,24 @@ def add_policy_annotation() -> ResponseReturnValue:
 @admin_required
 def remove_policy_annotation(purl: str) -> ResponseReturnValue:
     """Remove a policy annotation by PURL (AJAX)."""
-    purl_decoded = purl.strip()
-    if not purl_decoded:
+    # The path argument is already normalised by the app-wide preprocessor
+    # (decision F3); use the value validate_purl returns.
+    if not purl:
         return jsonify({"error": "PURL is required"}), 400
-    if not validate_purl(purl_decoded):
+    purl_decoded = validate_purl(purl)
+    if not purl_decoded:
         return jsonify({"error": "Invalid PURL format"}), 400
 
+    actor = get_current_user() or "unknown"
     service = get_falkordb_service()
-    removed = service.remove_policy_annotation(purl_decoded)
+    # Soft delete: tombstones keep the record (finding R1).
+    removed = service.remove_policy_annotation(purl_decoded, actor)
 
     if not removed:
         return jsonify({"error": "No annotation found for this package"}), 404
+
+    for row in removed:
+        audit("policy_annotation_deleted", actor=actor, is_admin=True, **row)
 
     return jsonify({"status": "removed", "purl": purl_decoded}), 200
 

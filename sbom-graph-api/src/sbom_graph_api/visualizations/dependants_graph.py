@@ -81,7 +81,10 @@ def create_dependants_graph_visualization(
     if _truncated:
         logger.warning(
             "Dependants graph for %s@%s truncated at %d nodes (%d dropped)",
-            project_name, version_name, MAX_VIZ_NODES, _dropped,
+            project_name,
+            version_name,
+            MAX_VIZ_NODES,
+            _dropped,
         )
 
     # Build NetworkX graph for layout calculation

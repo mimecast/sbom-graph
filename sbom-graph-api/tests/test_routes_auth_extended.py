@@ -16,8 +16,9 @@ from sbom_graph_api.config import (
 )
 from sbom_graph_api.services.falkordb_service import reset_service
 from sbom_graph_api.services.ldap_service import LDAPAuthenticationError, LDAPUser
-from sbom_graph_api.services.token_storage import reset_token_storage
+from sbom_graph_api.services.token_storage import get_token_storage, reset_token_storage
 from sbom_graph_api.services.user_storage import reset_user_storage
+from tests._auth_app import sign_in
 
 
 @pytest.fixture
@@ -160,7 +161,13 @@ class TestLDAPLogin:
 
 
 class TestLDAPAdminRestrictions:
-    """Test that local-only admin endpoints are blocked when LDAP is enabled."""
+    """Test that local-only admin endpoints are blocked when LDAP is enabled.
+
+    Requirement change (threat model S7, design §8 test 8 and §11 issue 2):
+    a session counts only if its ``sid`` names an active login session, so
+    tests that wrote the session keys by hand now use ``sign_in``, which
+    records one.
+    """
 
     def _login_ldap_admin(self, client):
         ldap_user = LDAPUser(username="admin", dn="uid=admin", is_admin=True, groups=["admins"])
@@ -180,57 +187,44 @@ class TestLDAPAdminRestrictions:
         assert response.status_code == 400
 
     def test_change_password_blocked_with_ldap(self, ldap_client):
-        with ldap_client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-            sess["is_admin"] = True
-            sess["auth_method"] = "ldap"
+        # S7 (design §8 test 8): a session must name a login-session row.
+        sign_in(ldap_client, "admin", is_admin=True)
         response = ldap_client.get("/auth/change-password")
         assert response.status_code == 400
 
     def test_admin_create_user_blocked_with_ldap(self, ldap_client):
-        with ldap_client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-            sess["is_admin"] = True
+        # S7 (design §8 test 8): a session must name a login-session row.
+        sign_in(ldap_client, "admin", is_admin=True)
         response = ldap_client.get("/auth/admin/users/create")
         assert response.status_code == 400
 
     def test_toggle_admin_blocked_with_ldap(self, ldap_client):
-        with ldap_client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-            sess["is_admin"] = True
+        # S7 (design §8 test 8): a session must name a login-session row.
+        sign_in(ldap_client, "admin", is_admin=True)
         response = ldap_client.post(
             "/auth/admin/users/someone/toggle-admin", content_type="application/json"
         )
         assert response.status_code == 400
 
     def test_toggle_active_blocked_with_ldap(self, ldap_client):
-        with ldap_client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-            sess["is_admin"] = True
+        # S7 (design §8 test 8): a session must name a login-session row.
+        sign_in(ldap_client, "admin", is_admin=True)
         response = ldap_client.post(
             "/auth/admin/users/someone/toggle-active", content_type="application/json"
         )
         assert response.status_code == 400
 
     def test_reset_password_blocked_with_ldap(self, ldap_client):
-        with ldap_client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-            sess["is_admin"] = True
+        # S7 (design §8 test 8): a session must name a login-session row.
+        sign_in(ldap_client, "admin", is_admin=True)
         response = ldap_client.post(
             "/auth/admin/users/someone/reset-password", content_type="application/json"
         )
         assert response.status_code == 400
 
     def test_delete_user_blocked_with_ldap(self, ldap_client):
-        with ldap_client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-            sess["is_admin"] = True
+        # S7 (design §8 test 8): a session must name a login-session row.
+        sign_in(ldap_client, "admin", is_admin=True)
         response = ldap_client.post(
             "/auth/admin/users/someone/delete", content_type="application/json"
         )
@@ -557,8 +551,9 @@ class TestTokenCreateFlow:
         with client.session_transaction() as sess:
             sess["authenticated"] = True
             sess["username"] = "admin"
-        with patch("sbom_graph_api.routes.auth.get_token_storage") as m:
-            m.return_value.store_token.side_effect = Exception("db error")
+        # S7: the session check reads the real token store, so only
+        # store_token is replaced (the whole store used to be mocked).
+        with patch.object(get_token_storage(), "store_token", side_effect=Exception("db error")):
             response = client.post(
                 "/auth/tokens/create",
                 data={"token_name": "Test", "expires_days": "30"},
@@ -587,14 +582,13 @@ class TestTokenCreateFlow:
         with client.session_transaction() as sess:
             sess["authenticated"] = True
             sess["username"] = "admin"
-        with patch(
-            "sbom_graph_api.routes.auth.get_token_storage"
-        ) as mock_storage:
-            mock_storage.return_value.get_token.return_value = {
-                "id": 1,
-                "token_name": "Test",
-                "created_at": "2024-01-01T00:00:00",
-            }
+        # S7: the session check reads the real token store, so only
+        # get_token is replaced (the whole store used to be mocked).
+        with patch.object(
+            get_token_storage(),
+            "get_token",
+            return_value={"id": 1, "token_name": "Test", "created_at": "2024-01-01T00:00:00"},
+        ):
             response = client.get("/auth/tokens/1")
         assert response.status_code == 200
         data = response.get_json()
@@ -603,13 +597,10 @@ class TestTokenCreateFlow:
     def test_revoke_token_success(self, auth_app):
         """Revoke token returns success when token exists."""
         client = auth_app.test_client()
-        with client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-        with patch(
-            "sbom_graph_api.routes.auth.get_token_storage"
-        ) as mock_storage:
-            mock_storage.return_value.revoke_token.return_value = True
+        # S7 (design §8 test 8): sign in for real, so the session names a
+        # login session; and replace only revoke_token, not the whole store.
+        client.post("/auth/login", data={"username": "admin", "password": "adminpass"})
+        with patch.object(get_token_storage(), "revoke_token", return_value=True):
             response = client.post(
                 "/auth/tokens/1/revoke",
                 content_type="application/json",
@@ -619,13 +610,9 @@ class TestTokenCreateFlow:
     def test_delete_token_success(self, auth_app):
         """Delete token returns success when token exists."""
         client = auth_app.test_client()
-        with client.session_transaction() as sess:
-            sess["authenticated"] = True
-            sess["username"] = "admin"
-        with patch(
-            "sbom_graph_api.routes.auth.get_token_storage"
-        ) as mock_storage:
-            mock_storage.return_value.delete_token.return_value = True
+        # S7: as in test_revoke_token_success.
+        client.post("/auth/login", data={"username": "admin", "password": "adminpass"})
+        with patch.object(get_token_storage(), "delete_token", return_value=True):
             response = client.post(
                 "/auth/tokens/1/delete",
                 content_type="application/json",
@@ -647,7 +634,13 @@ class TestTokenCreateFlow:
         assert data["username"] == "admin"
 
     def test_refresh_token_with_cookies(self, auth_app):
-        """Refresh endpoint returns new access token when refresh cookie present."""
+        """Browser login sets no refresh cookie, so /auth/refresh has nothing to use.
+
+        Requirement change (threat model S7, design §11 answer 3): browser
+        login stops issuing a refresh cookie.  This test used to accept 200
+        from a refresh with the login's cookie; now there is none, so the
+        refresh is refused (redirect for a browser, 401 for JSON).
+        """
         client = auth_app.test_client()
         login_resp = client.post(
             "/auth/login",
@@ -661,8 +654,9 @@ class TestTokenCreateFlow:
             data={"username": "admin", "password": "adminpass"},
             follow_redirects=True,
         )
+        assert client.get_cookie("refresh_token_cookie") is None
         response = client.post("/auth/refresh")
-        assert response.status_code in (200, 401)
+        assert response.status_code in (302, 401)
 
     def test_auth_status_jwt_authenticated(self, auth_app):
         """Auth status shows jwt auth_method when JWT present."""

@@ -7,10 +7,18 @@ to the graph database using the same persistence layer as CycloneDX.
 """
 
 import logging
-from typing import Optional
 from urllib.parse import urlparse
 
-from ..model import Defect, License, Project, ProjectType, Version, VersionDefect
+from ..identity_text import IdentityTypeError, coerce_identity, normalise_identity
+from ..model import (
+    Defect,
+    License,
+    Project,
+    ProjectType,
+    SbomDependencyGraph,
+    Version,
+    VersionDefect,
+)
 from ..persistence import Persistence
 from ..vcs import is_known_git_host, parse_repo_url
 
@@ -36,19 +44,26 @@ class SPDXProcessor:
     """
 
     SPDX_FORMAT = "spdx"
-    DEPENDENCY_RELATIONSHIPS = frozenset({
-        "DEPENDS_ON",
-        "HAS_PREREQUISITE",
-        "CONTAINS",
-    })
-    INVERSE_DEPENDENCY_RELATIONSHIPS = frozenset({
-        "DEPENDENCY_OF",
-        "PREREQUISITE_FOR",
-        "CONTAINED_BY",
-    })
+    DEPENDENCY_RELATIONSHIPS = frozenset(
+        {
+            "DEPENDS_ON",
+            "HAS_PREREQUISITE",
+            "CONTAINS",
+        }
+    )
+    INVERSE_DEPENDENCY_RELATIONSHIPS = frozenset(
+        {
+            "DEPENDENCY_OF",
+            "PREREQUISITE_FOR",
+            "CONTAINED_BY",
+        }
+    )
 
     def __init__(self, persistence: Persistence):
         self.persistence = persistence
+        #: Set by :meth:`process_spdx_json`: whether the document carried a
+        #: dependency graph for its root, for the SBOMRecord.
+        self.dependency_graph: SbomDependencyGraph | None = None
 
     @staticmethod
     def _validate_spdx_structure(json_data: dict) -> None:
@@ -83,9 +98,7 @@ class SPDXProcessor:
             ("relationships", list),
         ]:
             present = section in json_data
-            wrong_type = present and not isinstance(
-                json_data[section], expected_type
-            )
+            wrong_type = present and not isinstance(json_data[section], expected_type)
             if wrong_type:
                 raise SPDXValidationError(
                     f"'{section}' must be a {expected_type.__name__}"
@@ -101,9 +114,7 @@ class SPDXProcessor:
         if "packages" in json_data:
             for i, pkg in enumerate(json_data["packages"]):
                 if not isinstance(pkg, dict):
-                    raise SPDXValidationError(
-                        f"packages[{i}] must be a JSON object"
-                    )
+                    raise SPDXValidationError(f"packages[{i}] must be a JSON object")
                 if "SPDXID" not in pkg:
                     raise SPDXValidationError(
                         f"packages[{i}] missing required field: 'SPDXID'"
@@ -114,7 +125,7 @@ class SPDXProcessor:
                     )
 
     @staticmethod
-    def _extract_purl_from_package(package: dict) -> Optional[str]:
+    def _extract_purl_from_package(package: dict) -> str | None:
         """Extract a purl from an SPDX package via externalRefs or externalReferences.
 
         Checks both ``externalRefs`` (SPDX 2.2+) and ``externalReferences``
@@ -135,8 +146,17 @@ class SPDXProcessor:
         return package.get("packageUrl")
 
     @staticmethod
-    def _extract_vcs_url_from_package(package: dict) -> Optional[str]:
-        """Extract a VCS repository URL from SPDX externalRefs."""
+    def _extract_vcs_url_from_package(package: dict) -> str | None:
+        """Extract a VCS repository URL from SPDX externalRefs.
+
+        Returns it in its stored form (``normalise_identity``, decision F2),
+        since it becomes the ``SourceRepository.url`` key.
+        """
+        return normalise_identity(SPDXProcessor._find_vcs_url(package))
+
+    @staticmethod
+    def _find_vcs_url(package: dict) -> str | None:
+        """The raw VCS URL of an SPDX package, or ``None``."""
         for key in ("externalRefs", "externalReferences"):
             refs = package.get(key, [])
             if not isinstance(refs, list):
@@ -156,7 +176,7 @@ class SPDXProcessor:
                     if parsed.scheme and host and parsed.path.endswith(".git"):
                         return locator
 
-        download = package.get("downloadLocation", "")
+        download = normalise_identity(package.get("downloadLocation", ""))
         if isinstance(download, str) and download not in ("NOASSERTION", "NONE", ""):
             parsed = urlparse(download)
             if parsed.scheme in ("https", "http", "git") and parsed.netloc:
@@ -186,7 +206,7 @@ class SPDXProcessor:
         return licenses
 
     @staticmethod
-    def _parse_repo_url(url: str) -> dict[str, Optional[str]]:
+    def _parse_repo_url(url: str) -> dict[str, str | None]:
         """Parse a repository URL into namespace, name, and vcs_type."""
         return parse_repo_url(url)
 
@@ -194,7 +214,7 @@ class SPDXProcessor:
         self,
         json_data: dict,
         packages_by_spdx_id: dict[str, dict],
-    ) -> Optional[str]:
+    ) -> str | None:
         """Find the SPDXID of the root/described package.
 
         The root package is the one linked via a ``DESCRIBES``
@@ -218,9 +238,9 @@ class SPDXProcessor:
         package: dict,
         scan_id: str,
         is_root: bool = False,
-        app_id: Optional[str] = None,
-        public_app_id: Optional[str] = None,
-        project_url: Optional[str] = None,
+        app_id: str | None = None,
+        public_app_id: str | None = None,
+        project_url: str | None = None,
     ) -> tuple[Project, Version]:
         """Parse an SPDX package into a Project and Version.
 
@@ -234,14 +254,22 @@ class SPDXProcessor:
 
         Returns:
             Tuple of (Project, Version).
+
+        Raises:
+            IdentityTypeError: the name, purl or version is not text or a
+                number (review M2).
         """
         project = Project()
-        project.name = package.get("name")
-        project.purl = self._extract_purl_from_package(package)
+        # Identity text in its stored form (identity_text): a blank supplier
+        # organisation is no group, and padding is stripped.
+        # coerce_identity (review M2): a number is its text; another type
+        # raises IdentityTypeError, and the caller skips the package.
+        project.name = coerce_identity(package.get("name"))
+        project.purl = coerce_identity(self._extract_purl_from_package(package))
 
         supplier = package.get("supplier", "")
         if isinstance(supplier, str) and supplier.startswith("Organization: "):
-            project.group = supplier.replace("Organization: ", "")
+            project.group = normalise_identity(supplier.replace("Organization: ", ""))
 
         if project.purl and not project.group:
             group = _extract_group_from_purl(project.purl)
@@ -263,7 +291,9 @@ class SPDXProcessor:
 
         version = Version()
         version.project = project
-        version.version = package.get("versionInfo", "UNKNOWN")
+        # A blank version is a missing one.
+        version_info = coerce_identity(package.get("versionInfo"))
+        version.version = "UNKNOWN" if version_info is None else version_info
         version.scan_id = scan_id
         version.sbom_format = self.SPDX_FORMAT
 
@@ -273,7 +303,7 @@ class SPDXProcessor:
         self,
         app_id: str,
         public_app_id: str,
-        project_url: Optional[str],
+        project_url: str | None,
         json_data: dict,
     ) -> tuple[
         dict[str, tuple[Project, Version]],
@@ -309,18 +339,30 @@ class SPDXProcessor:
         packages: dict[str, tuple[Project, Version]] = {}
         for spdx_id, pkg in packages_raw.items():
             is_root = spdx_id == root_spdx_id
-            project, version = self.parse_package(
-                package=pkg,
-                scan_id=scan_id,
-                is_root=is_root,
-                app_id=app_id if is_root else None,
-                public_app_id=public_app_id if is_root else None,
-                project_url=project_url if is_root else None,
-            )
+            try:
+                project, version = self.parse_package(
+                    package=pkg,
+                    scan_id=scan_id,
+                    is_root=is_root,
+                    app_id=app_id if is_root else None,
+                    public_app_id=public_app_id if is_root else None,
+                    project_url=project_url if is_root else None,
+                )
+            except IdentityTypeError as exc:
+                # Review M2: the type only, never the value (CWE-209).
+                if is_root:
+                    raise SPDXValidationError(
+                        f"the root package has an identity value of an {exc}"
+                    ) from None
+                logger.warning("Skipping SPDX package: %s", exc)
+                continue
             packages[spdx_id] = (project, version)
 
         dependency_versions = self._build_dependency_map(json_data, packages)
         defects = self._parse_vulnerabilities(json_data)
+        self.dependency_graph = self._describe_dependency_graph(
+            json_data, packages, root_spdx_id
+        )
 
         self._persist_projects(packages)
         self._persist_source_repos(packages)
@@ -328,6 +370,46 @@ class SPDXProcessor:
         self._persist_defects(json_data, defects, packages)
 
         return packages, dependency_versions, defects
+
+    @staticmethod
+    def _describe_dependency_graph(
+        json_data: dict,
+        packages: dict[str, tuple[Project, Version]],
+        root_spdx_id: str | None,
+    ) -> SbomDependencyGraph:
+        """Say whether the document carries a dependency graph for its root.
+
+        ``docs/design/dependency-freshness-upstream.md`` §4.5: every document
+        has ``DESCRIBES``, and ``CONTAINS`` is persisted as a dependency, so a
+        flat (syft-style) document makes every package look direct. Only a
+        ``DEPENDS_ON`` from the root to a package in the document counts.
+        SPDX ingest attaches nothing to the root, so ``unlinked_count`` is 0.
+        """
+        if root_spdx_id is None or root_spdx_id not in packages:
+            return SbomDependencyGraph(
+                root_purl=None,
+                root_project_group="",
+                root_project_name=None,
+                root_version=None,
+                unlinked_count=0,
+                has_dependency_graph=False,
+            )
+        root_project, root_version = packages[root_spdx_id]
+        depends_on = any(
+            isinstance(rel, dict)
+            and rel.get("relationshipType") == "DEPENDS_ON"
+            and rel.get("spdxElementId") == root_spdx_id
+            and rel.get("relatedSpdxElement") in packages
+            for rel in json_data.get("relationships", [])
+        )
+        return SbomDependencyGraph(
+            root_purl=root_project.purl or None,
+            root_project_group=root_project.group or "",
+            root_project_name=root_project.name,
+            root_version=root_version.version,
+            unlinked_count=0,
+            has_dependency_graph=depends_on,
+        )
 
     def _build_dependency_map(
         self,
@@ -364,7 +446,12 @@ class SPDXProcessor:
         for vuln in json_data.get("vulnerabilities", []):
             if not isinstance(vuln, dict):
                 continue
-            vuln_id = vuln.get("id")
+            # The stored form of the Defect key (decision F2): blank is none.
+            try:
+                vuln_id = coerce_identity(vuln.get("id"))
+            except IdentityTypeError as exc:
+                logger.warning("Skipping SPDX vulnerability: %s", exc)
+                continue
             if not vuln_id:
                 continue
 
@@ -413,6 +500,7 @@ class SPDXProcessor:
                     project_group=project.group,
                     version_name=version.version or "",
                     spdx_id=lic.spdx_id,
+                    package_url=project.purl,
                 )
 
     def _persist_source_repos(
@@ -437,6 +525,7 @@ class SPDXProcessor:
                 project_group=project.group,
                 version_name=version.version or "",
                 repo_url=repo_url,
+                package_url=project.purl,
             )
 
     def _persist_dependencies(
@@ -479,7 +568,10 @@ class SPDXProcessor:
         for vuln in json_data.get("vulnerabilities", []):
             if not isinstance(vuln, dict):
                 continue
-            vuln_id = vuln.get("id")
+            try:
+                vuln_id = coerce_identity(vuln.get("id"))  # as the keys above
+            except IdentityTypeError:
+                continue  # skipped (and logged) when parsed
             if not vuln_id or vuln_id not in defects:
                 continue
             affected: list[Version] = []
@@ -520,13 +612,13 @@ def _split_spdx_expression(expression: str) -> list[str]:
     cleaned = expression.replace("(", " ").replace(")", " ")
     tokens = cleaned.split()
     return [
-        t for t in tokens
-        if t.upper() not in ("AND", "OR", "WITH")
-        and t not in ("NOASSERTION", "NONE")
+        t
+        for t in tokens
+        if t.upper() not in ("AND", "OR", "WITH") and t not in ("NOASSERTION", "NONE")
     ]
 
 
-def _extract_group_from_purl(purl: str) -> Optional[str]:
+def _extract_group_from_purl(purl: str) -> str | None:
     """Extract the namespace/group from a purl string.
 
     For ``pkg:maven/com.example/artifact@1.0``, returns ``com.example``.
@@ -537,7 +629,7 @@ def _extract_group_from_purl(purl: str) -> Optional[str]:
         parts = without_scheme.split("/", 2)
         if len(parts) >= 3:
             return parts[1]
-    except (IndexError, ValueError):
+    except IndexError, ValueError:
         # Malformed purl; return None to indicate that no group could be extracted.
         logger.debug("Failed to extract group from purl %r", purl, exc_info=True)
     return None

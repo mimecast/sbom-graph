@@ -10,22 +10,31 @@ import logging.config
 import os
 import re
 import uuid
-from typing import Optional
+from collections.abc import Mapping
 from urllib.parse import quote as urlquote
-from flask import Flask, request, jsonify
-from werkzeug.exceptions import BadRequest, NotFound
+
 import requests
+from flask import Flask, jsonify, request
 from requests.auth import HTTPBasicAuth
+from werkzeug.exceptions import BadRequest, NotFound
 
 from sonatype_lifecycle_release_listener.celery_client import get_celery_client
+from sonatype_lifecycle_release_listener.log_context import ContextFormatter
+from sonatype_lifecycle_release_listener.log_redaction import install_redaction
 
 _SONATYPE_ID_RE = re.compile(r"^[a-fA-F0-9]{32}$")
 _PUBLIC_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,256}$")
+# (connect, read) seconds for Sonatype API calls. Each call holds one of the
+# few gunicorn workers, so a stalled server must not hold it until gunicorn's
+# own 120 s worker timeout; an SBOM download can still take up to a minute.
+SONATYPE_TIMEOUT = (10, 60)
 
 
 # Configure logging
 def _configure_logging():
-    """Configure logging from file or fall back to basic config."""
+    """Install secret redaction, then configure from file or fall back to basic config."""
+    # Mask secrets in every record from every logger (AGENTS.md rule 10).
+    install_redaction()
     logging_conf_paths = [
         os.path.join(os.path.dirname(__file__), "..", "..", "logging.conf"),
         os.path.join(os.getcwd(), "logging.conf"),
@@ -37,22 +46,25 @@ def _configure_logging():
             try:
                 logging.config.fileConfig(conf_path, disable_existing_loggers=False)
                 return
-            except (OSError, ValueError):
+            except OSError, ValueError:
                 continue
 
     # Fall back to basic configuration (INFO, not DEBUG — a DEBUG fallback in
     # production would leak request/exception detail to logs).
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(funcName)s - %(levelname)s - %(message)s",
-    )
+    logging.basicConfig(level=logging.INFO)
+    for handler in logging.getLogger().handlers:
+        handler.setFormatter(
+            ContextFormatter(
+                "%(asctime)s - %(name)s - %(funcName)s - %(levelname)s - %(message)s"
+            )
+        )
 
 
 _configure_logging()
 logger = logging.getLogger(__name__)
 
 
-def create_app(config: Optional[dict] = None) -> Flask:
+def create_app(config: dict | None = None) -> Flask:
     """
     Application factory for creating the Flask app.
 
@@ -113,7 +125,9 @@ def create_app(config: Optional[dict] = None) -> Flask:
                     "WEBHOOK_SECRET not configured; rejecting webhook (fail-closed)",
                     extra={"request_id": request_id},
                 )
-                return jsonify({"error": "Webhook authentication is not configured"}), 503
+                return jsonify(
+                    {"error": "Webhook authentication is not configured"}
+                ), 503
             sig_header = request.headers.get("X-Nexus-Webhook-Signature", "")
             if not _verify_hmac(webhook_secret, request.get_data(), sig_header):
                 logger.warning(
@@ -213,7 +227,7 @@ def create_app(config: Optional[dict] = None) -> Flask:
                     }
                 ), 500
 
-        except (NotFound, RuntimeError):
+        except NotFound, RuntimeError:
             logger.exception(
                 "Error processing webhook", extra={"request_id": request_id}
             )
@@ -234,7 +248,9 @@ def _verify_hmac(secret: str, body: bytes, signature_header: str) -> bool:
     if not received_sig:
         return False
     expected_sig = hmac.new(
-        secret.encode("utf-8"), body, hashlib.sha1  # noqa: S324  # nosec B324
+        secret.encode("utf-8"),
+        body,
+        hashlib.sha1,  # nosec B324
     ).hexdigest()
     return hmac.compare_digest(expected_sig, received_sig)
 
@@ -353,7 +369,7 @@ class VexHelper:
         self,
         app_id: str,
         stage_id: str = "release",
-    ) -> Optional[dict[str, str]]:
+    ) -> dict[str, str] | None:
         """Fetch VEX data for an application and enqueue it on the ``ingest`` queue.
 
         Args:
@@ -397,6 +413,13 @@ class SonaTypeClient:
         self.sonatype_username = config.get("SONATYPE_USERNAME", "")
         self.sonatype_password = config.get("SONATYPE_PASSWORD", "")
         self.cacerts = config.get("SONATYPE_CACERTS", "certs/ca_bundle.pem")
+        if not self.cacerts:
+            # requests treats a falsy ``verify`` as "do not verify", which
+            # would send the basic-auth credentials to any server. Refuse.
+            raise RuntimeError(
+                "SONATYPE_CACERTS is empty; set it to the CA bundle that signs "
+                "the Sonatype server's certificate"
+            )
         self.session = requests.Session()
         self.session.verify = self.cacerts
         self.session.auth = HTTPBasicAuth(
@@ -413,8 +436,8 @@ class SonaTypeClient:
         app_id: str,
         version: str = "1.5",
         stage_id: str = "release",
-        headers: Optional[dict] = None,
-    ) -> Optional[dict]:
+        headers: dict | None = None,
+    ) -> dict | None:
         """
         Get the CycloneDX SBOM for the given application ID and public ID.
         """
@@ -430,7 +453,9 @@ class SonaTypeClient:
                 f"/stages/{urlquote(stage_id, safe='')}/"
             )
 
-            response = self.session.get(url, params=None, headers=headers)
+            response = self.session.get(
+                url, params=None, headers=headers, timeout=SONATYPE_TIMEOUT
+            )
             response.raise_for_status()  # Raise exception for non-200 response codes
             return response.json()
         except requests.exceptions.RequestException as e:
@@ -445,8 +470,8 @@ class SonaTypeClient:
         self,
         app_id: str,
         stage_id: str = "release",
-        headers: Optional[dict] = None,
-    ) -> Optional[dict]:
+        headers: dict | None = None,
+    ) -> dict | None:
         """Fetch a VEX document from Sonatype IQ for the given application.
 
         Args:
@@ -469,7 +494,9 @@ class SonaTypeClient:
                 f"/stages/{urlquote(stage_id, safe='')}"
             )
 
-            response = self.session.get(url, params=None, headers=headers)
+            response = self.session.get(
+                url, params=None, headers=headers, timeout=SONATYPE_TIMEOUT
+            )
             if response.status_code == 404:
                 return None
             response.raise_for_status()
@@ -485,7 +512,7 @@ class SonaTypeClient:
                 stage_id,
             )
             return None
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             logger.debug(
                 "Invalid VEX response for app_id=%s stage_id=%s",
                 app_id,
@@ -527,8 +554,13 @@ def process_release_scan(
                     "VEX ingest enqueued: job_id=%s",
                     vex_result.get("job_id"),
                 )
+        # VEX is best-effort: any failure here must not fail the SBOM webhook,
+        # so the catch is deliberately broad. The traceback is logged (the
+        # redaction filter masks credentials) so the failure can be diagnosed.
         except Exception:  # pylint: disable=broad-exception-caught
-            logger.warning("VEX processing failed for %s (non-fatal)", public_id)
+            logger.warning(
+                "VEX processing failed for %s (non-fatal)", public_id, exc_info=True
+            )
         finally:
             # Release the VEX helper's HTTP session so a per-webhook instance
             # does not leak it (these are created fresh per request, not
@@ -537,7 +569,7 @@ def process_release_scan(
                 vex_helper.close()
 
         return {"success": True}
-    except (NotFound, RuntimeError):
+    except NotFound, RuntimeError:
         logger.exception("Error processing release scan for %s", public_id)
         return {"success": False, "error": "SBOM processing failed"}
     finally:
@@ -549,6 +581,33 @@ def process_release_scan(
 app = create_app()
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def run_dev_server(flask_app: Flask, environ: Mapping[str, str]) -> None:
+    """Run the Flask development server; production uses gunicorn instead.
+
+    Binds to loopback unless ``FLASK_RUN_HOST`` says otherwise. When
+    ``FLASK_DEBUG=true`` enables the Werkzeug debugger, which can execute
+    arbitrary code for anyone who reaches it, a non-loopback host is refused.
+
+    Args:
+        flask_app: The application to serve.
+        environ: The environment to read ``FLASK_DEBUG`` and
+            ``FLASK_RUN_HOST`` from (``os.environ`` in normal use).
+
+    Raises:
+        SystemExit: If the debugger is enabled with a non-loopback host.
+    """
+    debug_mode = environ.get("FLASK_DEBUG", "false").lower() == "true"
+    host = environ.get("FLASK_RUN_HOST", "127.0.0.1")
+    if debug_mode and host not in _LOOPBACK_HOSTS:
+        raise SystemExit(
+            "Refusing to start the Werkzeug debugger on a non-loopback host; "
+            "unset FLASK_DEBUG or FLASK_RUN_HOST."
+        )
+    flask_app.run(debug=debug_mode, host=host, port=5000)
+
+
 if __name__ == "__main__":
-    debug_mode = os.environ.get("FLASK_DEBUG", "false").lower() == "true"
-    app.run(debug=debug_mode, host="0.0.0.0", port=5000)
+    run_dev_server(app, os.environ)

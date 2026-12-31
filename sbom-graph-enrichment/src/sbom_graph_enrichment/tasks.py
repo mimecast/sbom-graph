@@ -13,25 +13,34 @@ import json
 import logging
 import os
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Any, LiteralString, cast
 
 import redis
 from celery import shared_task
+from sbom_graph_model import Defect, Project, Version, VersionDefect
+from sbom_graph_model.identity_text import IdentityTypeError, coerce_identity
+from sbom_graph_model.result_cap import PAGE_ROWS
 
-from sbom_graph_model import Defect, VersionDefect, Version, Project
-
-from .celery_app import BROKER_URL
+from . import freshness_rows
+from .bounded_http import ResponseBodyRefused
+from .celery_app import BROKER_URL, app
+from .certifiers import outbound
 from .certifiers.base import Finding, FindingKind
-from .certifiers.osv import OSVCertifier
-from .certifiers.license import LicenseCertifier
-from .certifiers.scorecard import ScorecardCertifier
-from .certifiers.ossindex import OSSIndexCertifier
 from .certifiers.depsdev import DepsDevCertifier
 from .certifiers.eol import EOLCertifier
+from .certifiers.license import LicenseCertifier
+from .certifiers.ossindex import OSSIndexCertifier
+from .certifiers.osv import OSVCertifier
+from .certifiers.scorecard import ScorecardCertifier
 from .certifiers.source_repo import SourceRepoCertifier
 from .certifiers.trust_score import TrustScoreCalculator
-from .persistence_helpers import get_http_client, get_persistence
+from .persistence_helpers import (
+    apply_internal_prefix_overlay,
+    get_http_client,
+    get_persistence,
+)
+from .upstream import refresh as upstream_refresh
 
 logger = logging.getLogger(__name__)
 
@@ -58,27 +67,53 @@ def enrich_package(
             Defaults to all registered certifiers.
 
     Returns:
-        Summary dict with counts per finding kind.
+        Summary dict with counts per finding kind, or
+        ``{"skipped_internal": True}`` for an internal package (no purl:
+        Celery logs task results).
     """
+    # Every certifier sends the purl, or a name derived from it, to a third
+    # party, so an internal package (in any spelling; fails closed) runs
+    # none. Nothing is recorded for it either: no last_enriched_at and no
+    # trust score, which would say it had been checked. Not logged by purl.
+    if outbound.refuses_internal(purl):
+        logger.info("Enrichment skipped: internal package or rules unavailable")
+        return {"skipped_internal": True}
+
     if sources is None:
         sources = list(_CERTIFIERS.keys())
 
     http_client = get_http_client()
+    persistence = get_persistence()
     all_findings: list[Finding] = []
-    for source_name in sources:
+    refused: list[str] = []
+    for source_name in _scorecard_last(sources):
         cls = _CERTIFIERS.get(source_name)
         if cls is None:
             logger.warning("Unknown certifier: %s", source_name)
             continue
-        certifier = cls()
+        if source_name == "scorecard":
+            certifier = cls(
+                repo_url=_scorecard_repo_url(persistence, purl, all_findings)
+            )
+        else:
+            certifier = cls()
         try:
             findings = certifier.enrich(purl, client=http_client)
             all_findings.extend(findings)
+        except ResponseBodyRefused:
+            # Not transient: the same answer would come back on every retry
+            # and every cycle. Record this certifier's outcome, keep the
+            # others' results, and let the staleness interval decide when
+            # to ask again (certifier review residual 2). Internal purls
+            # never reach here (refused above).
+            logger.warning(
+                "Certifier %s: response body refused for %s", source_name, purl
+            )
+            refused.append(source_name)
         except Exception as exc:
             logger.exception("Certifier %s failed for %s", source_name, purl)
             raise self.retry(exc=exc)
 
-    persistence = get_persistence()
     vuln_count = 0
     license_count = 0
     eol_count = 0
@@ -106,19 +141,26 @@ def enrich_package(
     # written when every certifier in `sources` succeeded -- a transient
     # failure raises self.retry above and never reaches this point, so
     # the freshness filter in `enrich_all_packages` will pick the purl
-    # up again on the next beat tick.
+    # up again on the next beat tick. A certifier whose answer was refused
+    # as too large (ResponseBodyRefused) is not a transient failure: it is
+    # listed in enrichment_refused (null when none), and the package is
+    # stamped, so it is asked again after the normal interval.
     persistence.run_query(
-        query=("MATCH (v:Version {package_url: $purl}) SET v.last_enriched_at = $ts"),
+        query=(
+            "MATCH (v:Version {package_url: $purl}) "
+            "SET v.last_enriched_at = $ts, v.enrichment_refused = $refused"
+        ),
         params={
             "purl": purl,
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "ts": datetime.now(UTC).isoformat(),
+            "refused": refused or None,
         },
     )
 
     if _TRUST_SCORE_ENABLED and all_findings:
         compute_trust_score.delay(purl, _serialise_findings(all_findings))
 
-    return {
+    summary: dict[str, Any] = {
         "purl": purl,
         "vulnerabilities": vuln_count,
         "licenses": license_count,
@@ -126,9 +168,70 @@ def enrich_package(
         "source_repo": source_repo_count,
         "depsdev": depsdev_count,
     }
+    if refused:
+        summary["refused"] = refused
+    return summary
+
+
+def _scorecard_last(sources: list[str]) -> list[str]:
+    """Return *sources* with ``scorecard`` moved to the end.
+
+    Scorecard needs the repository URL that ``source_repo`` discovers, so it
+    must run after it whatever order the caller listed them in.
+    """
+    return [s for s in sources if s != "scorecard"] + [
+        s for s in sources if s == "scorecard"
+    ]
+
+
+def _scorecard_repo_url(
+    persistence: Any, purl: str, findings: list[Finding]
+) -> str | None:
+    """Return the repository URL to query OpenSSF Scorecard with, or ``None``.
+
+    Only deps.dev-derived URLs are trusted: a ``SOURCE_REPO`` finding from
+    this run, else a ``FROM_REPO`` edge persisted by an earlier run. The
+    SBOM's own VCS claim (``HAS_SOURCE``) is deliberately not used, because
+    any authenticated user can set it (threat model T5) and it would let a
+    package borrow another project's Scorecard rating.
+    """
+    for finding in findings:
+        if finding.kind == FindingKind.SOURCE_REPO and finding.data.get("repo_url"):
+            return str(finding.data["repo_url"])
+    result = persistence.run_query(
+        query=(
+            "MATCH (:Version {package_url: $purl})-[:FROM_REPO]->"
+            "(r:SourceRepository) RETURN r.url AS url LIMIT 1"
+        ),
+        params={"purl": purl},
+    )
+    for row in result.result_set:
+        if row.get("url"):
+            return str(row["url"])
+    return None
 
 
 _DISPATCH_BATCH_SIZE = 500
+
+#: Every distinct purl, one keyset page (``$after`` / ``$limit`` on the purl).
+_ALL_PURLS_PAGE_QUERY = (
+    "MATCH (v:Version) WHERE v.package_url IS NOT NULL "
+    "WITH DISTINCT v.package_url AS purl "
+    "WHERE purl > $after "
+    "RETURN purl ORDER BY purl LIMIT $limit"
+)
+
+#: Purls not enriched since ``$cutoff`` and not queued since
+#: ``$queued_cutoff``, one keyset page.
+_STALE_PURLS_PAGE_QUERY = (
+    "MATCH (v:Version) "
+    "WHERE v.package_url IS NOT NULL "
+    "AND (v.last_enriched_at IS NULL OR v.last_enriched_at < $cutoff) "
+    "AND (v.enrichment_queued_at IS NULL OR v.enrichment_queued_at < $queued_cutoff) "
+    "WITH DISTINCT v.package_url AS purl "
+    "WHERE purl > $after "
+    "RETURN purl ORDER BY purl LIMIT $limit"
+)
 
 # Use 90% of the configured interval as the freshness cutoff so a beat tick
 # that runs slightly slow does not lag the previous one and accidentally
@@ -169,9 +272,14 @@ def _enrichment_queue_depth() -> int | None:
     Returns ``None`` if the depth can't be determined (broker unreachable,
     etc.) -- callers should treat that as "unknown" and proceed rather than
     blocking dispatch on a diagnostic that itself just failed.
+
+    Connects with the broker's TLS options (:func:`_broker_redis`): without
+    them a TLS broker with a private CA refused the connection, the depth
+    was always unknown and back-pressure never applied (threat model D18).
+    ``_broker_redis`` is defined below; it is looked up at call time.
     """
     try:
-        client = redis.Redis.from_url(BROKER_URL)
+        client = _broker_redis()
         try:
             # redis-py's stubs type `llen` to cover both the sync and async
             # client via a shared generic base, so it reports a union
@@ -212,6 +320,15 @@ def enrich_all_packages(
     skips dispatching entirely rather than adding to a backlog the worker
     pool has already demonstrably fallen behind on.
 
+    Internal packages are never dispatched (``certifiers.outbound``); the
+    result's ``skipped_internal`` counts them. The guard is asked once for
+    all eligible purls, one graph query per 1,000. Benchmark (2026-12-30,
+    FalkorDB v4.24.1 in Docker on a laptop, 20,000 versions, one in ten
+    internal; ``tests/test_dispatch_guard_cost_falkordb.py``, bounds 10 s and
+    60 s): steady state, 500 stale purls, 0.04 s (0.20 s with one query per
+    purl; 0.02 s with no guard); ``force=True`` over 20,000 purls, 0.55 s
+    (6.5 s per purl; 0.17 s with no guard).
+
     Args:
         sources: Optional list of certifier names to run for each
             dispatched task.  ``None`` (the default) runs every
@@ -227,29 +344,32 @@ def enrich_all_packages(
     # which would leak connections/sockets over the worker's lifetime.
     persistence = get_persistence()
 
+    # Keyset-paged by purl (string order) below the result-set cap: one
+    # unpaged read lost every purl past FalkorDB's RESULTSET_SIZE, and
+    # Persistence.run_query now raises at that size (threat model D4,
+    # docs/design/falkordb-query-limits.md). Each page re-reads the
+    # eligible versions, so the cost grows with versions x pages: measured
+    # 2026-12-30 on v4.24.1, 21,000 versions in 5 pages took 0.09 s.
     if force:
-        query = (
-            "MATCH (v:Version) WHERE v.package_url IS NOT NULL "
-            "RETURN DISTINCT v.package_url AS purl"
-        )
+        query = _ALL_PURLS_PAGE_QUERY
         params: dict[str, Any] = {}
     else:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         cutoff_iso = (now - timedelta(seconds=_FRESHNESS_CUTOFF_SECONDS)).isoformat()
-        queued_cutoff_iso = (
-            now - timedelta(seconds=_QUEUED_STALE_SECONDS)
-        ).isoformat()
-        query = (
-            "MATCH (v:Version) "
-            "WHERE v.package_url IS NOT NULL "
-            "AND (v.last_enriched_at IS NULL OR v.last_enriched_at < $cutoff) "
-            "AND (v.enrichment_queued_at IS NULL OR v.enrichment_queued_at < $queued_cutoff) "
-            "RETURN DISTINCT v.package_url AS purl"
-        )
+        queued_cutoff_iso = (now - timedelta(seconds=_QUEUED_STALE_SECONDS)).isoformat()
+        query = _STALE_PURLS_PAGE_QUERY
         params = {"cutoff": cutoff_iso, "queued_cutoff": queued_cutoff_iso}
 
-    result = persistence.run_query(query=query, params=params)
-    purls: list[str] = [row["purl"] for row in result.result_set if row.get("purl")]
+    purls: list[str] = []
+    after = ""
+    while True:
+        page = persistence.run_query(
+            query=query, params={**params, "after": after, "limit": PAGE_ROWS}
+        ).result_set
+        purls.extend(row["purl"] for row in page if row.get("purl"))
+        if len(page) < PAGE_ROWS:
+            break
+        after = page[-1]["purl"]
 
     if not force and purls:
         queue_depth = _enrichment_queue_depth()
@@ -268,13 +388,30 @@ def enrich_all_packages(
                 "queue_depth": queue_depth,
             }
 
+    # No internal purl is dispatched: every certifier would send it to a
+    # third party (enrich_package refuses one again). Not stamped queued,
+    # so a package that stops matching a rule is dispatched next tick.
+    # Counted, never named. The guard reads the graph once per 1,000 purls
+    # not already refused by the rules or the internal-key set (one query
+    # per purl took 6.5 s for 20,000; see the docstring).
+    refused = outbound.refused_internal(purls)
+    external = [purl for purl in purls if purl not in refused]
+    skipped_internal = len(purls) - len(external)
+    purls = external
+    if skipped_internal:
+        logger.info(
+            "Enrichment not dispatched for %d package(s): internal, or the "
+            "internal rules could not be read",
+            skipped_internal,
+        )
+
     logger.info(
         "Dispatching enrichment for %d packages (force=%s) in batches of %d",
         len(purls),
         force,
         _DISPATCH_BATCH_SIZE,
     )
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     for i in range(0, len(purls), _DISPATCH_BATCH_SIZE):
         batch = purls[i : i + _DISPATCH_BATCH_SIZE]
         if not force:
@@ -290,7 +427,11 @@ def enrich_all_packages(
             enrich_package.delay(purl, sources)
         logger.debug("Dispatched batch %d-%d of %d", i, i + len(batch), len(purls))
 
-    return {"dispatched": len(purls), "force": force}
+    summary: dict[str, Any] = {"dispatched": len(purls), "force": force}
+    if skipped_internal:
+        # Only when there were some, so the common result is unchanged.
+        summary["skipped_internal"] = skipped_internal
+    return summary
 
 
 def _persist_vulnerability(persistence: Any, finding: Finding) -> None:
@@ -367,13 +508,22 @@ def _persist_eol(persistence: Any, finding: Finding) -> None:
 
 
 def _persist_source_repo(persistence: Any, finding: Finding) -> None:
-    """Create or link a SourceRepository node."""
+    """Create or link a SourceRepository node.
+
+    The URL and purl are written and matched in their stored form (review
+    L1, decision F2): ``SourceRepository.url`` and ``Version.package_url`` are
+    indexed keys, and FalkorDB's index cannot find a padded string. A blank
+    URL, or one that is not text, is not written.
+    """
     data = finding.data
-    repo_url = data.get("repo_url")
+    try:
+        repo_url = coerce_identity(data.get("repo_url"))
+        purl = coerce_identity(finding.package_url)
+    except IdentityTypeError as exc:
+        logger.warning("Skipping source repository finding: %s", exc)
+        return
     if not repo_url:
         return
-
-    purl = finding.package_url
     persistence.run_query(
         query=(
             "MERGE (r:SourceRepository {url: $repo_url}) "
@@ -519,7 +669,7 @@ def compute_trust_score(  # pylint: disable=unused-argument
         maintenance_health_score=result.maintenance_health_score,
         supply_chain_hygiene_score=result.supply_chain_hygiene_score,
         sources_used=result.sources_used,
-        scored_at=datetime.now(timezone.utc).isoformat(),
+        scored_at=datetime.now(UTC).isoformat(),
         scorecard_raw=result.scorecard_raw,
         depsdev_raw=result.depsdev_raw,
     )
@@ -542,7 +692,7 @@ def compute_trust_score(  # pylint: disable=unused-argument
 def propagate_effective_scores() -> dict[str, Any]:
     """Propagate inherited risk through the dependency graph.
 
-    Performs a bottom-up traversal using reverse topological order to compute
+    Performs a depth-bounded bottom-up propagation (see ``_propagate``) to compute
     ``effective_score``, ``inherited_score``, and ``min_path_score`` for
     every package that has a TrustScore node.
 
@@ -592,37 +742,58 @@ def propagate_effective_scores() -> dict[str, Any]:
     alerts: list[dict[str, Any]] = []
     for purl in effective:
         eff_score = effective[purl]
+        path_score = min_path.get(purl, direct_scores.get(purl, 5.0))
         persistence.update_trust_score_propagation(
             purl=purl,
             effective_score=eff_score,
             inherited_score=inherited.get(purl, 0.0),
-            min_path_score=min_path.get(purl, direct_scores.get(purl, 5.0)),
+            min_path_score=path_score,
             dep_count=dep_counts.get(purl, 0),
         )
         updated += 1
 
-        if eff_score < alert_threshold:
+        # The effective score averages the dependencies, so one very weak
+        # dependency among healthy ones is diluted (99 healthy plus one at 0
+        # gives 8.95). Alert on the weakest path too, as trust-check gates on
+        # it (maintainer decision, 2026-12-30).
+        if eff_score < alert_threshold or path_score < alert_threshold:
             alerts.append(
                 {
                     "purl": purl,
                     "effective_score": eff_score,
+                    "min_path_score": path_score,
                     "direct_score": direct_scores.get(purl, 5.0),
                     "dep_count": dep_counts.get(purl, 0),
                 }
             )
 
+    weakest_path_only = sum(
+        1 for a in alerts if a["effective_score"] >= alert_threshold
+    )
     if alerts:
-        alerts.sort(key=lambda a: a["effective_score"])
+        alerts.sort(
+            key=lambda a: (min(a["effective_score"], a["min_path_score"]), a["purl"])
+        )
         top_alerts = alerts[:20]
         logger.warning(
-            "Trust score alert: %d packages below threshold %.1f. Top concerns: %s",
+            "Trust score alert: %d packages below threshold %.1f (%d only on the"
+            " weakest dependency path). Top concerns: %s",
             len(alerts),
             alert_threshold,
-            ", ".join(f"{a['purl']} ({a['effective_score']:.1f})" for a in top_alerts),
+            weakest_path_only,
+            ", ".join(
+                f"{a['purl']} (effective {a['effective_score']:.1f},"
+                f" weakest path {a['min_path_score']:.1f})"
+                for a in top_alerts
+            ),
         )
 
     logger.info("Propagated effective scores for %d packages", updated)
-    return {"updated": updated, "alerts": len(alerts)}
+    return {
+        "updated": updated,
+        "alerts": len(alerts),
+        "alerts_weakest_path": weakest_path_only,
+    }
 
 
 def _propagate(
@@ -630,9 +801,63 @@ def _propagate(
     children: dict[str, list[str]],
     alpha: float,
     decay: float,
-    max_depth: int,  # noqa: ARG001  # pylint: disable=unused-argument
+    max_depth: int,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, float], dict[str, int]]:
-    """Bottom-up propagation of inherited risk.
+    """Bottom-up propagation of inherited risk, bounded by ``max_depth``.
+
+    For each node ``v`` with scored dependencies ``c``::
+
+        upstream(c)  = direct(c) + decay * (effective(c) - direct(c))
+        inherited(v) = mean(upstream(c) for c in deps(v))
+        effective(v) = alpha * direct(v) + (1 - alpha) * inherited(v)
+
+    Depth attenuation is applied to what each dependency passes *up*: its
+    own direct score counts in full, while the part of its effective score
+    it inherited from deeper levels is scaled by ``decay``. Applied
+    recursively, a dependency at depth ``k`` therefore carries relative
+    weight ``decay ** (k - 1)``. ``decay = 1`` disables attenuation;
+    ``decay = 0`` considers only direct dependencies' own scores.
+
+    Note: attenuation cannot be expressed as a per-dependency weight in the
+    mean, because every dependency of ``v`` is at depth 1 relative to ``v``
+    and a uniform weight cancels out of a normalised mean.
+
+    **Depth bound.** The values are computed in rounds. Before round 1
+    every node holds only its own direct score (depth 0). Round ``d``
+    recomputes each node from its dependencies' round ``d - 1`` values, so
+    after round ``d`` a node reflects dependencies down to depth ``d`` and
+    nothing deeper. Running exactly ``max_depth`` rounds gives the bound
+    ``TRUST_SCORE_MAX_DEPTH`` promises, for ``effective``, ``inherited``,
+    ``min_path`` and ``dep_count`` alike.
+
+    **dep_count** is the number of *distinct* scored packages reachable
+    within ``max_depth`` levels, excluding the package itself (a cycle back
+    to it does not count). Summing children's counts would count paths, not
+    packages: a diamond counts its bottom twice, and on a dense graph the
+    path count grows exponentially and can overflow FalkorDB's 64-bit
+    integers. Each node instead carries its reachable set as a bitset
+    (a Python ``int``, bit ``i`` = package ``i``); a round ORs the children's
+    sets, which runs in C and costs about one machine word per 64 packages.
+
+    Rounds use only the previous round's values (Jacobi, not Gauss-Seidel)
+    so the result does not depend on iteration order. This also makes
+    cycles deterministic: a cycle is unrolled to ``max_depth`` levels
+    instead of being cut at an arbitrary node.
+
+    Cost: a round revisits only the parents of nodes that changed in the
+    previous round. In an acyclic graph a node stops changing once ``d``
+    exceeds its height, so total work is roughly
+    ``sum(min(height(v), max_depth) * outdeg(v))``, and the loop ends early
+    once nothing changes. Reachable sets only grow from round to round, so
+    after round 1 a node merges in only the children whose set grew. Values
+    are kept at full precision between rounds and rounded to two decimals
+    only on output. Measured with ``benchmarks/bench_propagate.py`` at 80k
+    packages: ~8 s and ~420 MiB peak on a realistic graph; ~45 s and
+    ~820 MiB on a dense, deep worst case. The bitsets dominate memory.
+
+    Raises:
+        ValueError: If ``alpha`` or ``decay`` is outside ``[0, 1]``, or
+            ``max_depth`` is less than 1.
 
     Returns four dicts keyed by purl:
     - effective_score
@@ -640,119 +865,115 @@ def _propagate(
     - min_path_score
     - dep_count
     """
-    all_purls = set(direct_scores.keys())
-    effective: dict[str, float] = {}
-    inherited: dict[str, float] = {}
-    min_path: dict[str, float] = {}
-    dep_counts: dict[str, int] = {}
+    if not 0.0 <= alpha <= 1.0:
+        raise ValueError("TRUST_SCORE_ALPHA must be between 0 and 1")
+    if not 0.0 <= decay <= 1.0:
+        raise ValueError("TRUST_SCORE_DECAY must be between 0 and 1")
+    if max_depth < 1:
+        raise ValueError("TRUST_SCORE_MAX_DEPTH must be at least 1")
 
-    topo_order = _reverse_topological_sort(all_purls, children)
+    # Only dependencies that have a TrustScore take part; unscored ones are
+    # ignored exactly as before, so a node with none of them is a leaf.
+    scored_deps: dict[str, list[str]] = {
+        purl: [d for d in children.get(purl, []) if d in direct_scores]
+        for purl in direct_scores
+    }
+    parents: dict[str, list[str]] = defaultdict(list)
+    for purl, deps in scored_deps.items():
+        for dep in deps:
+            parents[dep].append(purl)
 
-    for purl in topo_order:
-        ds = direct_scores.get(purl, 5.0)
-        deps = children.get(purl, [])
-        scored_deps = [d for d in deps if d in direct_scores]
+    # Depth 0: every node knows only itself and reaches nothing.
+    effective: dict[str, float] = dict(direct_scores)
+    inherited: dict[str, float] = dict.fromkeys(direct_scores, 0.0)
+    min_path: dict[str, float] = dict(direct_scores)
 
-        if not scored_deps:
-            effective[purl] = ds
-            inherited[purl] = 0.0
-            min_path[purl] = ds
-            dep_counts[purl] = 0
-            continue
+    # Bit positions, not the bits themselves: ``1 << i`` is ``i`` bits wide,
+    # so a table of 80k prebuilt bits alone would hold ~400 MB.
+    index = {purl: i for i, purl in enumerate(_postorder(scored_deps))}
+    reach: dict[str, int] = dict.fromkeys(direct_scores, 0)
+    reach_changed: set[str] = set()
 
-        weighted_sum = 0.0
-        weight_total = 0.0
-        local_min = ds
-        total_dep_count = 0
+    pending = {purl for purl, deps in scored_deps.items() if deps}
+    for round_no in range(max_depth):
+        if not pending:
+            break
+        updates: dict[str, tuple[float, float, float, int]] = {}
+        first_round = round_no == 0
+        for purl in pending:
+            deps = scored_deps[purl]
+            upstream_sum = 0.0
+            local_min = direct_scores[purl]
+            # Reachable sets only grow from round to round, so after the
+            # first round only children whose set grew need merging in.
+            reachable = reach[purl]
+            for dep in deps:
+                dep_direct = direct_scores[dep]
+                # Attenuate only the dependency's transitive influence.
+                upstream_sum += dep_direct + decay * (effective[dep] - dep_direct)
+                local_min = min(local_min, min_path[dep])
+                if first_round:
+                    reachable |= 1 << index[dep]
+                elif dep in reach_changed:
+                    reachable |= reach[dep]
+            inh = upstream_sum / len(deps)
+            eff = alpha * direct_scores[purl] + (1 - alpha) * inh
+            if reachable >> index[purl] & 1:  # a cycle led back to purl
+                reachable ^= 1 << index[purl]
+            updates[purl] = (eff, inh, local_min, reachable)
 
-        for dep_purl in scored_deps:
-            dep_eff = effective.get(dep_purl, direct_scores.get(dep_purl, 5.0))
-            dep_min = min_path.get(dep_purl, direct_scores.get(dep_purl, 5.0))
-            dep_dep_count = dep_counts.get(dep_purl, 0)
+        changed: set[str] = set()
+        reach_changed = set()
+        for purl, (eff, inh, low, reachable) in updates.items():
+            if reachable != reach[purl]:
+                reach_changed.add(purl)
+                changed.add(purl)
+            elif (eff, low) != (effective[purl], min_path[purl]):
+                changed.add(purl)
+            effective[purl] = eff
+            inherited[purl] = inh
+            min_path[purl] = low
+            reach[purl] = reachable
+        pending = {parent for purl in changed for parent in parents[purl]}
 
-            w = decay
-            weighted_sum += w * dep_eff
-            weight_total += w
-            local_min = min(local_min, dep_min)
-            total_dep_count += 1 + dep_dep_count
-
-        inh = weighted_sum / weight_total if weight_total > 0 else 0.0
-        eff = alpha * ds + (1 - alpha) * inh
-
-        effective[purl] = round(eff, 2)
-        inherited[purl] = round(inh, 2)
-        min_path[purl] = round(local_min, 2)
-        dep_counts[purl] = total_dep_count
-
-    return effective, inherited, min_path, dep_counts
+    dep_counts = {purl: r.bit_count() for purl, r in reach.items()}
+    return (
+        {p: round(v, 2) for p, v in effective.items()},
+        {p: round(v, 2) for p, v in inherited.items()},
+        {p: round(v, 2) for p, v in min_path.items()},
+        dep_counts,
+    )
 
 
-def _reverse_topological_sort(
-    nodes: set[str],
-    children: dict[str, list[str]],
-) -> list[str]:
-    """Compute reverse topological order (leaves first) using Kahn's algorithm.
+def _postorder(graph: dict[str, list[str]]) -> list[str]:
+    """Return every node of ``graph`` in depth-first postorder.
 
-    Handles cycles gracefully by processing remaining nodes in arbitrary
-    order after all acyclic nodes are exhausted.
+    Each node comes after all nodes reachable from it (except along a
+    cycle), so numbering nodes in this order gives every node's descendants
+    lower numbers than the node itself. ``_propagate`` uses that to keep its
+    reachable-set bitsets narrow: a Python ``int`` is only as wide as its
+    highest set bit. Roots and children are visited in sorted order so the
+    numbering, and therefore the result, is reproducible. Iterative, so deep
+    dependency chains cannot hit the recursion limit.
     """
-    in_degree: dict[str, int] = {n: 0 for n in nodes}
-    for parent, deps in children.items():
-        if parent not in nodes:
+    order: list[str] = []
+    seen: set[str] = set()
+    for root in sorted(graph):
+        if root in seen:
             continue
-        for dep in deps:
-            if dep in nodes:
-                in_degree.setdefault(dep, 0)
-                in_degree[parent] = in_degree.get(parent, 0)
-
-    reverse_children: dict[str, list[str]] = defaultdict(list)
-    for parent, deps in children.items():
-        for dep in deps:
-            if dep in nodes and parent in nodes:
-                reverse_children[dep].append(parent)
-
-    in_degree_fwd: dict[str, int] = {n: 0 for n in nodes}
-    for parent in nodes:
-        for dep in children.get(parent, []):
-            if dep in nodes:
-                in_degree_fwd[parent] = in_degree_fwd.get(parent, 0) + 0
-                in_degree_fwd[dep] = in_degree_fwd.get(dep, 0)
-
-    out_degree: dict[str, int] = {n: 0 for n in nodes}
-    for parent in nodes:
-        for dep in children.get(parent, []):
-            if dep in nodes:
-                out_degree[parent] = out_degree.get(parent, 0) + 1
-
-    in_deg: dict[str, int] = {n: 0 for n in nodes}
-    for parent in nodes:
-        for dep in children.get(parent, []):
-            if dep in nodes:
-                in_deg[dep] = in_deg.get(dep, 0) + 1
-
-    queue: list[str] = [n for n in nodes if out_degree.get(n, 0) == 0]
-    result: list[str] = []
-    visited: set[str] = set()
-
-    while queue:
-        node = queue.pop(0)
-        if node in visited:
-            continue
-        visited.add(node)
-        result.append(node)
-
-        for parent in reverse_children.get(node, []):
-            if parent in visited:
-                continue
-            out_degree[parent] = out_degree.get(parent, 1) - 1
-            if out_degree[parent] <= 0:
-                queue.append(parent)
-
-    for n in nodes:
-        if n not in visited:
-            result.append(n)
-
-    return result
+        seen.add(root)
+        stack = [(root, iter(sorted(graph[root])))]
+        while stack:
+            node, it = stack[-1]
+            for child in it:
+                if child not in seen:
+                    seen.add(child)
+                    stack.append((child, iter(sorted(graph[child]))))
+                    break
+            else:
+                stack.pop()
+                order.append(node)
+    return order
 
 
 def _deserialise_findings(data_list: list[dict[str, Any]]) -> list[Finding]:
@@ -803,3 +1024,116 @@ def refresh_internal_centrality() -> dict[str, Any]:
         internal_label,
     )
     return {"internal_label": internal_label, "status": "ok"}
+
+
+@shared_task
+def refresh_version_flags() -> dict[str, Any]:
+    """Backfill / reconcile ``is_latest`` and ``is_latest_minor`` on every Version.
+
+    Ingest refreshes the flags for the projects in each SBOM; this task
+    recomputes them for the whole graph and records completion on the
+    ``GraphMeta`` marker that the API reports as ``version_flags_complete``.
+    Run it once after upgrading (``celery call
+    sbom_graph_enrichment.tasks.refresh_version_flags``); beat also runs it
+    daily (see ``celery_app``). Design: ``docs/design/version-scope-filtering.md``.
+    """
+    persistence = get_persistence()
+    result = persistence.refresh_all_version_flags()
+    logger.info(
+        "Refreshed version flags: projects=%d versions=%d",
+        result["projects"],
+        result["versions"],
+    )
+    return {"status": "ok", **result}
+
+
+def _broker_redis() -> redis.Redis:
+    """A Redis client on the broker database, with the broker's TLS options.
+
+    Used by the upstream lock and by ``_enrichment_queue_depth``: the
+    configured CA and client certificate are passed, with
+    ``CERT_REQUIRED`` and redis-py's hostname check, so it also works
+    against a FalkorDB whose certificate comes from a private CA (D18).
+    """
+    ssl_opts = app.conf.broker_use_ssl or {}
+    return redis.Redis.from_url(BROKER_URL, **ssl_opts)
+
+
+@shared_task(
+    soft_time_limit=upstream_refresh.SOFT_TIME_LIMIT,
+    time_limit=upstream_refresh.TIME_LIMIT,
+)
+def refresh_upstream_latest() -> dict[str, Any]:
+    """Refresh each external dependency's upstream latest release (deps.dev).
+
+    Design: ``docs/design/dependency-freshness-upstream.md`` §4.3; the run is
+    :func:`sbom_graph_enrichment.upstream.refresh.run_locked`. Runs on the
+    enrichment worker only (it is not in the ingest worker's allow-list),
+    scheduled by beat every ``UPSTREAM_LATEST_INTERVAL`` seconds. It takes no
+    arguments, so a forged queue message can only start a run that the lock,
+    the TTL and the budgets already bound (threat model D3, D12); the enable
+    rule is checked inside the run. The soft and hard time limits (270 s,
+    290 s) are below the lock's 300 s expiry.
+
+    The upstream data is informational only (threat model T8): this task
+    never creates a Finding and never schedules ``compute_trust_score``.
+    """
+    persistence = get_persistence()
+
+    def run_query(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        # Query texts are the constants of upstream.refresh (AGENTS.md rule 9).
+        return persistence.run_query(cast(LiteralString, query), params).result_set
+
+    # The internal rules must include the admin overlay, or a package internal
+    # only by the overlay would be sent to deps.dev (L7); if the overlay cannot
+    # be read, the run sends nothing external (fail closed).
+    rules_complete = apply_internal_prefix_overlay(persistence)
+
+    def is_internal(group: str, name: str, purl: str | None) -> bool:
+        project = Project()
+        project.group, project.name, project.purl = group or None, name or None, purl
+        return persistence.is_internal(project)
+
+    client = _broker_redis()
+    try:
+        return upstream_refresh.run_locked(
+            run_query,
+            get_http_client(),
+            client,
+            external_allowed=rules_complete,
+            is_internal=is_internal,
+        )
+    finally:
+        client.close()
+
+
+@shared_task(
+    soft_time_limit=freshness_rows.SOFT_TIME_LIMIT,
+    time_limit=freshness_rows.TIME_LIMIT,
+)
+def refresh_freshness_rows() -> dict[str, Any]:
+    """Rebuild the precomputed rows of the dependency-freshness report.
+
+    Design: ``docs/design/dependency-freshness-upstream.md`` §15; the run is
+    :func:`sbom_graph_enrichment.freshness_rows.run_locked`. Runs on the
+    enrichment worker only (not in the ingest worker's allow-list), scheduled
+    by beat every ``FRESHNESS_ROWS_INTERVAL`` seconds. No arguments and no
+    outbound calls; a lock in the broker database keeps runs apart, and the
+    soft and hard time limits (840 s, 870 s) are below its 900 s expiry.
+
+    The rows copy data already on the graph and are informational only
+    (threat model T8): this task never creates a Finding and never schedules
+    ``compute_trust_score``.
+    """
+    persistence = get_persistence()
+
+    def run_query(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        # Query texts are the constants of sbom_graph_model.freshness_rows
+        # (AGENTS.md rule 9).
+        return persistence.run_query(cast(LiteralString, query), params).result_set
+
+    client = _broker_redis()
+    try:
+        return freshness_rows.run_locked(run_query, client)
+    finally:
+        client.close()

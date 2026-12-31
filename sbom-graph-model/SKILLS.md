@@ -63,11 +63,11 @@ license: MIT
   - Threat model the choice of 3rd party components based on the project level security practices (frequency of vulnerabilities, mean time to remediate and average number of open vulnerabilities), only consider projects that are actively maintained, with an established user base and a good reputation. Then choose the project that has the best features for the lowest risk on balance.
 
 - **sast-scan**:  
-  - Run static analysis tools (e.g., Bandit, Snyk, CodeQL) on all code.  
+  - Run static analysis tools (here: Bandit, Opengrep and CodeQL; see the root `AGENTS.md` quality gates) on all code.  
   - Flag vulnerabilities and suggest remediations.
 
 - **sca-scan**:  
-  - Analyze dependencies for known vulnerabilities (e.g., SonaType, OWASP Dependency-Check).  
+  - Analyze dependencies for known vulnerabilities (here: OSV-Scanner in CI).  
   - Enforce license compliance.
 
 - **security-remediation**:  

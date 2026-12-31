@@ -1,0 +1,35 @@
+{# Version-scope selector, scope note and flag warning
+   (docs/design/version-scope-filtering.md). Include where the view passes
+   version_scope. "Latest release" wording, never "safe": nothing records
+   which version is deployed (threat model SF5). #}
+{% if version_scope %}
+<div class="toggle-container">
+    <label for="versionScopeSelect" class="toggle-label">Versions:</label>
+    <select id="versionScopeSelect" class="filter-select">
+        <option value="latest" {{ 'selected' if version_scope == 'latest' else '' }}>Latest release per project</option>
+        <option value="latest_minor" {{ 'selected' if version_scope == 'latest_minor' else '' }}>Latest release per minor line</option>
+        <option value="all" {{ 'selected' if version_scope == 'all' else '' }}>All versions</option>
+    </select>
+</div>
+{% if version_flags_complete is defined and not version_flags_complete %}
+<div class="scope-warning" role="status">
+    Latest-release flags or dependant counts are not up to date for the whole
+    graph (the daily <code>refresh_version_flags</code> task repairs them).
+    Versions without flags are included, so this view may list older releases;
+    on vulnerability views, a CVE whose counts went stale may be missing or
+    listed for the wrong release until then.
+</div>
+{% endif %}
+<script>
+    (function () {
+        const select = document.getElementById('versionScopeSelect');
+        if (!select) return;
+        select.addEventListener('change', function () {
+            const url = new URL(window.location.href);
+            url.searchParams.set('version_scope', this.value);
+            url.searchParams.delete('page');
+            window.location.href = url.toString();
+        });
+    })();
+</script>
+{% endif %}

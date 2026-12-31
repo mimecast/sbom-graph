@@ -1,6 +1,6 @@
 """Tests for SPDX ingest and unified SBOM ingest routes."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from sbom_graph_model.cyclonedx import CycloneDXValidationError
 from sbom_graph_model.spdx import SPDXValidationError
@@ -221,10 +221,13 @@ class TestUploadSPDX:
         call_kwargs = mock_persistence.create_sbom_record.call_args.kwargs
         assert call_kwargs["sbom_format"] == "spdx"
         assert call_kwargs["source"] == "api_upload"
-        mock_persistence.link_version_to_sbom_record.assert_called_once_with(
-            "pkg:npm/pkg1@1.0.0",
-            call_kwargs["record_id"],
-        )
+        # Requirement moved (review M1, decision F1, 2026-12-31): every package
+        # is linked by its whole identity, the purl too when it has one.
+        rid = call_kwargs["record_id"]
+        assert mock_persistence.link_version_to_sbom_record_by_name.call_args_list == [
+            call("pkg1", None, "1.0.0", rid, package_url="pkg:npm/pkg1@1.0.0"),
+        ]
+        mock_persistence.link_version_to_sbom_record.assert_not_called()
 
     def test_500_on_unexpected_error(self, client):
         """Unexpected exception from the processor returns 500."""

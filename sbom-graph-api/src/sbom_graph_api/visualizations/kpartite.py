@@ -194,7 +194,10 @@ def create_kpartite_visualization(
     if _truncated:
         logger.warning(
             "K-partite graph for %s@%s truncated at %d nodes (%d dropped)",
-            project_name, version_name, MAX_VIZ_NODES, _dropped,
+            project_name,
+            version_name,
+            MAX_VIZ_NODES,
+            _dropped,
         )
 
     if not nodes:

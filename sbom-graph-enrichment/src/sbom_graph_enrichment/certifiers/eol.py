@@ -16,6 +16,7 @@ from urllib.parse import quote
 
 import httpx
 
+from . import outbound
 from .base import Certifier, Finding, FindingKind
 
 logger = logging.getLogger(__name__)
@@ -84,22 +85,17 @@ def _purl_to_eol_product(purl: str) -> tuple[str, str] | None:
         return None
 
     # Normalise name: strip leading slash placeholder for unscoped packages.
-    if name.startswith("-/"):
-        name = name[2:]
+    name = name.removeprefix("-/")
     name = name.replace("%2F", "/").replace("%40", "@")
 
-    if ptype == "npm":
-        product = name.split("/")[-1] if "/" in name else name
-    elif ptype == "pypi":
+    if ptype == "npm" or ptype == "pypi":
         product = name.split("/")[-1] if "/" in name else name
     elif ptype == "maven" and ns:
         # groupId-artifactId: replace dots and colons with hyphens
         group_part = ns.replace(".", "-").replace(":", "-")
         artifact_part = name.replace(".", "-")
         product = f"{group_part}-{artifact_part}"
-    elif ptype == "golang":
-        product = name.split("/")[-1] if "/" in name else name
-    else:
+    else:  # golang and every other type: last path segment
         product = name.split("/")[-1] if "/" in name else name
 
     # Sanitise product for URL: lowercase, replace spaces/special chars
@@ -184,6 +180,14 @@ class EOLCertifier(Certifier):
         return "eol"
 
     def enrich(self, purl: str, *, client: httpx.Client) -> list[Finding]:
+        # Never name an internal package to endoflife.date; fails closed. Checked
+        # before the purl is parsed or logged: it may be the internal name.
+        if outbound.refuses_internal(purl):
+            logger.info(
+                "endoflife.date lookup skipped: internal package or rules unavailable"
+            )
+            return []
+
         params = _purl_to_eol_product(purl)
         if params is None:
             logger.debug("Unsupported or invalid PURL for EOL: %s", purl)

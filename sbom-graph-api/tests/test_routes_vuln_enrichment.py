@@ -1,6 +1,5 @@
 """Unit tests for vulnerability enrichment routes."""
 
-import sys
 from unittest.mock import MagicMock, patch
 
 
@@ -10,6 +9,10 @@ class TestPackageVulnerabilities:
     def test_returns_direct_vulns(self, client) -> None:
         """Direct vulnerabilities are returned with correct structure."""
         mock_service = MagicMock()
+        # Requirement change 2026-12-30 (todo.md section 18.3): the route adds
+        # latest-release status via annotate_package_vulns_latest_status; the
+        # mock passes the result through unchanged.
+        mock_service.annotate_package_vulns_latest_status.side_effect = lambda r: r
         mock_service.get_package_vulnerabilities.return_value = {
             "package": "pkg:maven/org.example/lib@1.0",
             "vulnerabilities": [
@@ -41,6 +44,10 @@ class TestPackageVulnerabilities:
     def test_include_dependencies(self, client) -> None:
         """Transitive vulnerabilities are included when requested."""
         mock_service = MagicMock()
+        # Requirement change 2026-12-30 (todo.md section 18.3): the route adds
+        # latest-release status via annotate_package_vulns_latest_status; the
+        # mock passes the result through unchanged.
+        mock_service.annotate_package_vulns_latest_status.side_effect = lambda r: r
         mock_service.get_package_vulnerabilities.return_value = {
             "package": "pkg:maven/org.example/lib@1.0",
             "vulnerabilities": [],
@@ -84,138 +91,9 @@ class TestPackageVulnerabilities:
         assert resp.status_code in (400, 404)
 
 
-class TestTriggerEnrichment:
-    """Tests for POST /api/v1/enrich/vulnerabilities."""
-
-    def test_enrich_specific_purls(self, client) -> None:
-        """Enrichment with specific purls dispatches per-package tasks."""
-        mock_tasks = MagicMock()
-        mock_tasks.enrich_package = MagicMock()
-        mock_tasks.enrich_package.delay = MagicMock()
-        mock_tasks.enrich_all_packages = MagicMock()
-
-        mock_enrichment = MagicMock()
-        mock_enrichment.tasks = mock_tasks
-
-        with patch.dict(
-            sys.modules,
-            {
-                "sbom_graph_enrichment": mock_enrichment,
-                "sbom_graph_enrichment.tasks": mock_tasks,
-            },
-        ):
-            resp = client.post(
-                "/api/v1/enrich/vulnerabilities",
-                json={"purls": ["pkg:maven/org.example/lib@1.0"]},
-                content_type="application/json",
-            )
-
-        assert resp.status_code == 202
-        data = resp.get_json()
-        assert data["status"] == "accepted"
-        assert data["dispatched"] == 1
-
-    def test_enrich_all_when_no_purls(self, client) -> None:
-        """Enrichment with no purls dispatches enrich_all_packages task."""
-        mock_task = MagicMock()
-        mock_task.id = "task-123"
-        mock_tasks = MagicMock()
-        mock_tasks.enrich_package = MagicMock()
-        mock_tasks.enrich_all_packages = MagicMock()
-        mock_tasks.enrich_all_packages.delay = MagicMock(return_value=mock_task)
-
-        mock_enrichment = MagicMock()
-        mock_enrichment.tasks = mock_tasks
-
-        with patch.dict(
-            sys.modules,
-            {
-                "sbom_graph_enrichment": mock_enrichment,
-                "sbom_graph_enrichment.tasks": mock_tasks,
-            },
-        ):
-            resp = client.post(
-                "/api/v1/enrich/vulnerabilities",
-                json={},
-                content_type="application/json",
-            )
-
-        assert resp.status_code == 202
-        data = resp.get_json()
-        assert data["status"] == "accepted"
-        assert data["task_id"] == "task-123"
-
-    def test_invalid_purls_type(self, client) -> None:
-        """Non-list purls returns 400."""
-        mock_tasks = MagicMock()
-        mock_enrichment = MagicMock()
-        mock_enrichment.tasks = mock_tasks
-
-        with patch.dict(
-            sys.modules,
-            {
-                "sbom_graph_enrichment": mock_enrichment,
-                "sbom_graph_enrichment.tasks": mock_tasks,
-            },
-        ):
-            resp = client.post(
-                "/api/v1/enrich/vulnerabilities",
-                json={"purls": "not-a-list"},
-                content_type="application/json",
-            )
-        assert resp.status_code == 400
-
-    def test_enrichment_unavailable_returns_503(self, client) -> None:
-        """When the enrichment package can't be imported the route returns 503.
-
-        The route does ``from sbom_graph_enrichment.tasks import ...`` inside
-        a ``try``.  Patching ``builtins.__import__`` does NOT reliably
-        intercept this form because Python's import machinery short-circuits
-        for already-loaded submodules.  We instead clear the relevant entries
-        from ``sys.modules`` and install a ``MetaPathFinder`` that refuses
-        the package -- the same shape Python uses internally to express a
-        missing dependency, which is what production hits when the
-        enrichment image isn't deployed.
-        """
-        # Drop any pre-loaded copies so the route's import attempt actually
-        # exercises the meta-path finder we install below.
-        preloaded = {
-            name: sys.modules.pop(name)
-            for name in list(sys.modules)
-            if name == "sbom_graph_enrichment"
-            or name.startswith("sbom_graph_enrichment.")
-        }
-
-        class _RefuseEnrichmentFinder:
-            """Meta-path finder that simulates the package being absent."""
-
-            def find_spec(
-                self, fullname: str, _path: object = None, _target: object = None
-            ) -> None:
-                if (
-                    fullname == "sbom_graph_enrichment"
-                    or fullname.startswith("sbom_graph_enrichment.")
-                ):
-                    raise ImportError(
-                        f"No module named {fullname!r} (test fixture)"
-                    )
-                return None
-
-        finder = _RefuseEnrichmentFinder()
-        sys.meta_path.insert(0, finder)
-        try:
-            resp = client.post(
-                "/api/v1/enrich/vulnerabilities",
-                json={},
-                content_type="application/json",
-            )
-        finally:
-            sys.meta_path.remove(finder)
-            # Restore any modules we evicted so the rest of the test suite
-            # keeps its expected import cache.
-            sys.modules.update(preloaded)
-
-        assert resp.status_code == 503
+# TestTriggerEnrichment removed 2026-12-30: the requirement it verified is gone
+# (maintainer decision, POST /api/v1/enrich/vulnerabilities removed, threat model
+# L11). tests/test_enrich_route_removed.py verifies the removal.
 
 
 class TestVulnerabilityFreshness:

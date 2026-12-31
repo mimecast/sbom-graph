@@ -9,9 +9,10 @@ from __future__ import annotations
 import math
 import re
 from typing import Any
-from urllib.parse import urlencode, urlparse, urlunparse
+from urllib.parse import quote, urlencode, urlparse, urlunparse
 
 from jsonschema import Draft7Validator, FormatChecker, ValidationError
+from sbom_graph_model.identity_text import normalise_identity
 
 # Allowed CSS dimension patterns (e.g., "800px", "100%", "50em", "auto")
 CSS_DIMENSION_PATTERN = re.compile(r"^(\d+)(px|%|em|rem|vh|vw|pt)?$|^auto$", re.IGNORECASE)
@@ -25,9 +26,31 @@ ALLOWED_VEX_FILTERS = frozenset({"all", "hide_not_affected", "under_investigatio
 # Allowed visualization layouts
 ALLOWED_LAYOUTS = frozenset({"spring", "radial", "shell", "bfs", "circular"})
 
+# Version scope for reports and API endpoints that list affected versions
+# (todo.md section 18, docs/design/version-scope-filtering.md).
+VERSION_SCOPE_ALL = "all"
+VERSION_SCOPE_LATEST = "latest"
+VERSION_SCOPE_LATEST_MINOR = "latest_minor"
+ALLOWED_VERSION_SCOPES = frozenset(
+    {VERSION_SCOPE_ALL, VERSION_SCOPE_LATEST, VERSION_SCOPE_LATEST_MINOR}
+)
+# Default where version_scope applies: the cheapest query first (maintainer
+# decision, 2026-12-30).
+DEFAULT_VERSION_SCOPE = VERSION_SCOPE_LATEST
+
+_TRUE_STRINGS = frozenset({"true", "1", "yes", "on"})
+_FALSE_STRINGS = frozenset({"false", "0", "no", "off"})
+
 # Maximum reasonable values
 MAX_DEPTH = 100
-MAX_LIMIT = 100000
+# Below FalkorDB's result-set cap (10,000 by default; FALKORDB_RESULTSET_CAP):
+# a LIMIT at or above it would be cut by the server without an error, and the
+# query helpers now raise there instead (threat model D4,
+# docs/design/falkordb-query-limits.md).
+MAX_LIMIT = 5000
+# Default upper bound of validate_int_param for parameters that are not row
+# limits (thresholds, counts); unchanged by the MAX_LIMIT clamp.
+MAX_INT_PARAM = 100000
 # Pagination bounds (Phase 1)
 MAX_PAGE_SIZE = 1000
 DEFAULT_PAGE_SIZE = 100
@@ -38,7 +61,9 @@ MAX_DIMENSION_VALUE = 10000
 MAX_URL_LENGTH = 2048
 MAX_USERNAME_LENGTH = 255
 MAX_TOKEN_DESCRIPTION_LENGTH = 1000
-MAX_EXPIRES_DAYS = 3650
+# API token lifetime (finding S1): every token expires; blank means the default.
+MAX_EXPIRES_DAYS = 365
+DEFAULT_EXPIRES_DAYS = 90
 
 # Project name pattern - alphanumeric, hyphens, underscores, dots
 # This prevents path traversal and injection attacks
@@ -89,6 +114,16 @@ DATE_PATTERN = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # Allowed SBOM formats for filter
 ALLOWED_SBOM_FORMATS = frozenset({"cyclonedx", "spdx"})
+
+# /reports/dependency-freshness (docs/design/dependency-freshness-upstream.md §4.5)
+ALLOWED_FRESHNESS_CONSUMER_TYPES = frozenset({"any", "application"})
+ALLOWED_FRESHNESS_STATUSES = frozenset({"on_latest", "behind", "ahead", "deprecated", "unknown"})
+ALLOWED_FRESHNESS_GAPS = frozenset({"major", "minor", "patch"})
+# Library-name glob: package-name characters plus ``*``; no regex or Cypher
+# metacharacters, quotes, spaces or control/format characters.
+LIBRARY_GLOB_PATTERN = re.compile(r"^[a-z0-9*._@/:+~-]+$")
+MAX_LIBRARY_GLOB_LENGTH = 200
+MAX_LIBRARY_GLOB_WILDCARDS = 10
 
 
 def validate_css_dimension(value: str, default: str = "800px") -> str:
@@ -146,12 +181,14 @@ def validate_max_depth(value: int | None, default: int | None = None) -> int | N
         return default
 
 
-def validate_limit(value: int | None, default: int = 10000) -> int:
+def validate_limit(value: int | None, default: int = MAX_LIMIT) -> int:
     """Validate limit parameter.
+
+    Accepts 1..:data:`MAX_LIMIT`, which is below FalkorDB's result-set cap.
 
     Args:
         value: The input limit value
-        default: Default value if validation fails
+        default: Default value if validation fails (keep it <= MAX_LIMIT)
 
     Returns:
         Validated limit or default
@@ -251,6 +288,47 @@ def validate_boolean(value: str | None, default: bool = False) -> bool:
     return str(value).strip().lower() == "true"
 
 
+def validate_version_scope(value: str | None, default: str = DEFAULT_VERSION_SCOPE) -> str | None:
+    """Validate the ``version_scope`` parameter against an allow-list.
+
+    Args:
+        value: Raw query value (``all``, ``latest`` or ``latest_minor``;
+            case-insensitive). ``None`` or blank means "not given".
+        default: Returned when the value is not given.
+
+    Returns:
+        The normalised scope, or ``None`` when a value was given but is not
+        allowed. Callers answer ``None`` with a 400 instead of silently using
+        the default, so a typo cannot quietly hide rows.
+    """
+    if value is None or not str(value).strip():
+        return default
+    normalised = str(value).strip().lower()
+    return normalised if normalised in ALLOWED_VERSION_SCOPES else None
+
+
+def parse_tristate_boolean(value: str | None, default: bool | None) -> bool | None:
+    """Parse a boolean query value, distinguishing absent from explicit false.
+
+    Args:
+        value: Raw query value. ``None`` or blank means "not given".
+        default: Returned when the value is not given.
+
+    Returns:
+        ``True`` for true/1/yes/on, ``False`` for false/0/no/off (any case),
+        ``default`` when absent, and ``None`` for anything else so the caller
+        can reject it with a 400.
+    """
+    if value is None or not str(value).strip():
+        return default
+    normalised = str(value).strip().lower()
+    if normalised in _TRUE_STRINGS:
+        return True
+    if normalised in _FALSE_STRINGS:
+        return False
+    return None
+
+
 def validate_search_term(
     value: str | None,
     max_len: int = 200,
@@ -325,7 +403,12 @@ def validate_project_name(value: str) -> str | None:
     if not value:
         return None
 
-    value = str(value).strip()
+    # The model's rule, not str.strip(): FalkorDB's index trims only ASCII
+    # whitespace, so NBSP and other spaces are kept by the model and must not
+    # be silently removed here (decision F3, 2026-12-31).
+    value = normalise_identity(str(value))
+    if value is None:
+        return None
 
     # Check for maximum length (reasonable limit)
     if len(value) > 256:
@@ -357,7 +440,12 @@ def validate_version_name(value: str) -> str | None:
     if not value:
         return None
 
-    value = str(value).strip()
+    # The model's rule, not str.strip(): FalkorDB's index trims only ASCII
+    # whitespace, so NBSP and other spaces are kept by the model and must not
+    # be silently removed here (decision F3, 2026-12-31).
+    value = normalise_identity(str(value))
+    if value is None:
+        return None
 
     # Check for maximum length (reasonable limit)
     if len(value) > 128:
@@ -433,6 +521,49 @@ def defect_id_match_prefix_for_starts_with(match: str) -> str:
     return match.strip().lower()
 
 
+def validate_choice(value: str | None, allowed: frozenset[str], default: str | None) -> str | None:
+    """Validate a query value against an allow-list (case-insensitive).
+
+    Args:
+        value: Raw query value. ``None`` or blank means "not given".
+        allowed: The accepted lower-case values.
+        default: Returned when the value is not given (may be ``None``).
+
+    Returns:
+        The normalised value, ``default`` when absent, or ``None`` when a
+        value was given but is not allowed, so the caller can answer 400.
+        Callers whose default is ``None`` tell "absent" from "invalid" by
+        checking the raw value first.
+    """
+    if value is None or not str(value).strip():
+        return default
+    normalised = str(value).strip().lower()
+    return normalised if normalised in allowed else None
+
+
+def validate_library_glob(value: str | None) -> str | None:
+    """Validate the ``library`` filter of the dependency-freshness report.
+
+    A library name with optional ``*`` wildcards, matched case-insensitively
+    in Cypher through bound parameters (FalkorDB has no ``=~``).
+
+    Returns:
+        The lower-cased glob, or ``None`` when absent or not allowed
+        (callers check for an absent raw value first).
+    """
+    if value is None:
+        return None
+    normalised = str(value).strip().lower()
+    if (
+        not normalised
+        or len(normalised) > MAX_LIBRARY_GLOB_LENGTH
+        or normalised.count("*") > MAX_LIBRARY_GLOB_WILDCARDS
+        or not LIBRARY_GLOB_PATTERN.fullmatch(normalised)
+    ):
+        return None
+    return normalised
+
+
 def validate_purl(value: str) -> str | None:
     """Validate a package URL (purl) for safe use.
 
@@ -447,7 +578,12 @@ def validate_purl(value: str) -> str | None:
     if not value:
         return None
 
-    value = str(value).strip()
+    # The model's rule, not str.strip(): FalkorDB's index trims only ASCII
+    # whitespace, so NBSP and other spaces are kept by the model and must not
+    # be silently removed here (decision F3, 2026-12-31).
+    value = normalise_identity(str(value))
+    if value is None:
+        return None
 
     if len(value) > 1024:
         return None
@@ -472,7 +608,12 @@ def validate_project_group(value: str | None) -> str | None:
     if not value:
         return None
 
-    value = str(value).strip()
+    # The model's rule, not str.strip(): FalkorDB's index trims only ASCII
+    # whitespace, so NBSP and other spaces are kept by the model and must not
+    # be silently removed here (decision F3, 2026-12-31).
+    value = normalise_identity(str(value))
+    if value is None:
+        return None
     if len(value) > 256:
         return None
 
@@ -588,7 +729,13 @@ def validate_url(value: str | None) -> str | None:
     if not value:
         return None
 
-    value = str(value).strip()
+    # The model's rule, then no whitespace at all: a URL must percent-encode
+    # it (RFC 3986), and urlparse ignores some of it, so a URL with an NBSP
+    # or an inner space is refused rather than looked up or linked
+    # (decision F3, 2026-12-31; SourceRepository.url is an identity key).
+    value = normalise_identity(str(value))
+    if value is None or any(ch.isspace() for ch in value):
+        return None
     if len(value) > MAX_URL_LENGTH:
         return None
 
@@ -645,7 +792,7 @@ def validate_int_param(
     *,
     default: int,
     min_val: int = 1,
-    max_val: int = MAX_LIMIT,
+    max_val: int = MAX_INT_PARAM,
 ) -> int:
     """Validate an integer query parameter with bounds checking.
 
@@ -824,6 +971,8 @@ def build_url_params(  # pylint: disable=redefined-builtin
     vex_filter: str | None = None,
     defect_id_match: str | None = None,
     name: str | None = None,
+    version_scope: str | None = None,
+    internal_only_default: bool = False,
 ) -> str:
     """Build URL query parameters string, filtering out None/False values.
 
@@ -838,6 +987,12 @@ def build_url_params(  # pylint: disable=redefined-builtin
             under_investigation; only include if not 'all')
         defect_id_match: Optional defect id prefix/glob for vulnerabilities report
         name: Optional case-insensitive project_name substring filter
+        version_scope: Optional version scope (``all``/``latest``/
+            ``latest_minor``); always written when given, because the default
+            differs between endpoints.
+        internal_only_default: The endpoint's default for ``internal_only``.
+            When it is ``True``, an ``internal_only`` of ``False`` is written
+            as ``internal_only=false`` (absent would mean true).
 
     Returns:
         URL-encoded query string (without leading '?')
@@ -851,6 +1006,8 @@ def build_url_params(  # pylint: disable=redefined-builtin
         params["max_depth"] = str(max_depth)
     if internal_only:
         params["internal_only"] = "true"
+    elif internal_only_default:
+        params["internal_only"] = "false"
     if not longest_only:
         params["longest_only"] = "false"
     if latest_only:
@@ -861,6 +1018,8 @@ def build_url_params(  # pylint: disable=redefined-builtin
         params["defect_id_match"] = defect_id_match
     if name:
         params["name"] = name
+    if version_scope:
+        params["version_scope"] = version_scope
 
     return urlencode(params) if params else ""
 
@@ -876,6 +1035,8 @@ def build_url_with_params(  # pylint: disable=redefined-builtin
     vex_filter: str | None = None,
     defect_id_match: str | None = None,
     name: str | None = None,
+    version_scope: str | None = None,
+    internal_only_default: bool = False,
 ) -> str:
     """Build a complete URL with query parameters.
 
@@ -889,6 +1050,9 @@ def build_url_with_params(  # pylint: disable=redefined-builtin
         latest_only: Show only latest version per application (default False)
         vex_filter: VEX filter for vulnerabilities report
         defect_id_match: Optional defect id prefix/glob for vulnerabilities report
+        name: Optional project_name substring filter
+        version_scope: Optional version scope (see :func:`build_url_params`)
+        internal_only_default: The endpoint's ``internal_only`` default
 
     Returns:
         Complete URL with query string
@@ -903,10 +1067,55 @@ def build_url_with_params(  # pylint: disable=redefined-builtin
         vex_filter=vex_filter,
         defect_id_match=defect_id_match,
         name=name,
+        version_scope=version_scope,
+        internal_only_default=internal_only_default,
     )
     if query_string:
         return f"{base_url}?{query_string}"
     return base_url
+
+
+#: JSON body fields that name a package or a contact, normalised before the
+#: schema check (:func:`normalise_identity_fields`).
+IDENTITY_BODY_FIELDS: frozenset[str] = frozenset(
+    {
+        "purl",
+        "project_name",
+        "project_group",
+        "version_name",
+        "current_version",
+        "target_version",
+        "email",
+    }
+)
+
+
+def normalise_identity_fields(
+    body: dict[str, Any], fields: frozenset[str] = IDENTITY_BODY_FIELDS
+) -> dict[str, Any]:
+    """Return a copy of ``body`` with its identity text normalised.
+
+    FalkorDB v4.24.1's range index trims ASCII whitespace when it indexes a
+    string but not when it looks one up, so a padded identity finds nothing
+    and ``'a'`` also matches ``' a'``. The model stores identity text with
+    :func:`sbom_graph_model.identity_text.normalise_identity`; this applies
+    the same rule to a request body (decision F3, 2026-12-31). A value that
+    is blank after normalising becomes ``""``, so the schema check still
+    reports it, and values that are not strings are left for the schema.
+
+    Args:
+        body: The parsed JSON object; not modified.
+        fields: The top-level keys to normalise.
+
+    Returns:
+        A shallow copy with the named string fields normalised.
+    """
+    out = dict(body)
+    for key in fields & out.keys():
+        value = out[key]
+        if isinstance(value, str):
+            out[key] = normalise_identity(value) or ""
+    return out
 
 
 def validate_json_body(body: dict[str, Any], schema: dict[str, Any]) -> list[str] | None:
@@ -938,3 +1147,13 @@ def validate_json_body(body: dict[str, Any], schema: dict[str, Any]) -> list[str
         messages.append(f"{field}: {err.message}")
 
     return messages
+
+
+def path_segment(value: object) -> str:
+    """Percent-encode ``value`` as one URL path segment (``/`` included).
+
+    Jinja's ``urlencode`` keeps ``/``, so ``@scope/pkg`` or ``../x`` would
+    become several segments of a same-origin link. Registered as the
+    ``path_segment`` template filter (review finding LOW 5).
+    """
+    return quote(str(value), safe="")

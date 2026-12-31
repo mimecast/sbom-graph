@@ -5,12 +5,19 @@ from __future__ import annotations
 from unittest.mock import MagicMock, patch
 
 import httpx
+import pytest
 
 from sbom_graph_enrichment.certifiers.base import FindingKind
 from sbom_graph_enrichment.certifiers.source_repo import (
     SourceRepoCertifier,
     _extract_source_repo_url,
 )
+
+# Requirement change 2026-12-30 (certifier review, item 1): requests are made
+# only for packages the internal-package guard allows, and the guard fails
+# closed without a graph; these tests are about external packages. See
+# conftest.external_packages_only and tests/test_internal_never_sent.py.
+pytestmark = pytest.mark.usefixtures("external_packages_only")
 
 
 class TestExtractSourceRepoUrl:
@@ -116,9 +123,7 @@ class TestSourceRepoCertifier:
         assert SourceRepoCertifier().name == "source_repo"
 
     @patch("sbom_graph_enrichment.certifiers.source_repo._bucket")
-    def test_enrich_successful_returns_finding(
-        self, _mock_bucket: MagicMock
-    ) -> None:
+    def test_enrich_successful_returns_finding(self, _mock_bucket: MagicMock) -> None:
         version_response = {
             "versionKey": {"system": "NPM", "name": "lodash", "version": "4.17.21"},
             "links": [
@@ -134,9 +139,7 @@ class TestSourceRepoCertifier:
         mock_client.get.return_value = mock_resp
 
         certifier = SourceRepoCertifier()
-        findings = certifier.enrich(
-            "pkg:npm/-/lodash@4.17.21", client=mock_client
-        )
+        findings = certifier.enrich("pkg:npm/-/lodash@4.17.21", client=mock_client)
 
         assert len(findings) == 1
         assert findings[0].kind == FindingKind.SOURCE_REPO
@@ -154,16 +157,12 @@ class TestSourceRepoCertifier:
         mock_client.get.return_value = mock_resp
 
         certifier = SourceRepoCertifier()
-        findings = certifier.enrich(
-            "pkg:npm/-/nonexistent@0.0.1", client=mock_client
-        )
+        findings = certifier.enrich("pkg:npm/-/nonexistent@0.0.1", client=mock_client)
 
         assert findings == []
 
     @patch("sbom_graph_enrichment.certifiers.source_repo._bucket")
-    def test_enrich_no_repo_link_returns_empty(
-        self, _mock_bucket: MagicMock
-    ) -> None:
+    def test_enrich_no_repo_link_returns_empty(self, _mock_bucket: MagicMock) -> None:
         version_response = {
             "versionKey": {"system": "NPM", "name": "foo", "version": "1.0"},
             "links": [{"label": "HOMEPAGE", "url": "https://example.com"}],
@@ -185,9 +184,7 @@ class TestSourceRepoCertifier:
         mock_client = MagicMock(spec=httpx.Client)
 
         certifier = SourceRepoCertifier()
-        findings = certifier.enrich(
-            "pkg:deb/debian/curl@7.88.1", client=mock_client
-        )
+        findings = certifier.enrich("pkg:deb/debian/curl@7.88.1", client=mock_client)
 
         assert findings == []
         mock_client.get.assert_not_called()

@@ -171,10 +171,7 @@ class TestRecommendation:
 
     def test_vulnerability_missing_returns_enrichment(self) -> None:
         """Missing vulnerability/OSV returns Run vulnerability enrichment."""
-        assert (
-            _recommendation(["No Vulnerability scan (OSV)"])
-            == "Run vulnerability enrichment"
-        )
+        assert _recommendation(["No Vulnerability scan (OSV)"]) == "Run vulnerability enrichment"
         assert (
             _recommendation(["No deps.dev", "No Vulnerability scan (OSV)"])
             == "Run vulnerability enrichment"
@@ -182,21 +179,12 @@ class TestRecommendation:
 
     def test_scorecard_missing_returns_link_repo(self) -> None:
         """Missing Scorecard returns Link source repo for Scorecard."""
-        assert (
-            _recommendation(["No OpenSSF Scorecard"])
-            == "Link source repo for Scorecard"
-        )
+        assert _recommendation(["No OpenSSF Scorecard"]) == "Link source repo for Scorecard"
 
     def test_other_missing_returns_add_sources(self) -> None:
         """Other missing factors returns Add missing data sources."""
-        assert (
-            _recommendation(["No Sonatype OSS Index"])
-            == "Add missing data sources"
-        )
-        assert (
-            _recommendation(["No deps.dev"])
-            == "Add missing data sources"
-        )
+        assert _recommendation(["No Sonatype OSS Index"]) == "Add missing data sources"
+        assert _recommendation(["No deps.dev"]) == "Add missing data sources"
 
 
 _TRUST_SCORES_SUMMARY = {

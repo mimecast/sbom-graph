@@ -110,7 +110,7 @@ APPLICATIONS_SCHEMA: dict[str, Any] = {
         },
         "version_mode": {
             "type": "string",
-            "enum": ["all_versions", "latest_only"],
+            "enum": ["all_versions", "latest_only", "latest_minor"],
             "description": "Version filter applied to the data",
         },
         "stats": {
@@ -711,16 +711,12 @@ DUPLICATE_NODES_SCHEMA: dict[str, Any] = {
                     },
                     "classification": {
                         "type": "string",
-                        "description": (
-                            "Provenance split, Genuine duplicate, or both"
-                        ),
+                        "description": ("Provenance split, Genuine duplicate, or both"),
                     },
                     "distinct_coordinates": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": (
-                            "Distinct (project_group, package_url) coordinates"
-                        ),
+                        "description": ("Distinct (project_group, package_url) coordinates"),
                     },
                     "total_nodes": {
                         "type": "integer",
@@ -763,9 +759,7 @@ BIPARTITE_SCHEMA: dict[str, Any] = {
     "$schema": SCHEMA_VERSION,
     "$id": "/schemas/bipartite",
     "title": "Bipartite Dependants Report",
-    "description": (
-        "Dependants of a project's versions with latest / latest-1 classification"
-    ),
+    "description": ("Dependants of a project's versions with latest / latest-1 classification"),
     "type": "object",
     "required": ["report_type", "generated_at", "stats", "data"],
     "properties": {
@@ -1307,14 +1301,25 @@ CENTRALITY_SCHEMA: dict[str, Any] = {
     "$schema": SCHEMA_VERSION,
     "$id": "/schemas/centrality",
     "title": "Internal Library Centrality Report",
-    "description": "Centrality metrics (inDegree/outDegree) for internal libraries",
+    "description": (
+        "Dependency centrality for internal projects. Only dependency edges count;"
+        " neighbours are counted as distinct projects."
+    ),
     "type": "object",
-    "required": ["report_type", "generated_at", "stats", "data"],
+    "required": ["report_type", "generated_at", "mode", "stats", "data"],
     "properties": {
         "report_type": {
             "type": "string",
             "const": "centrality",
             "description": "Report type identifier",
+        },
+        "mode": {
+            "type": "string",
+            "enum": ["latest", "library"],
+            "description": (
+                "latest: each internal project's latest released version (default);"
+                " library: the library as a whole, across all its versions"
+            ),
         },
         "generated_at": {
             "type": "string",
@@ -1327,7 +1332,7 @@ CENTRALITY_SCHEMA: dict[str, Any] = {
                 "total_libraries": {
                     "type": "integer",
                     "minimum": 0,
-                    "description": "Total number of internal libraries",
+                    "description": "Number of rows in this mode (not just this page)",
                 },
                 "total_in_degree": {
                     "type": "integer",
@@ -1374,17 +1379,31 @@ CENTRALITY_SCHEMA: dict[str, Any] = {
                     },
                     "version_name": {
                         "type": "string",
-                        "description": "Version string",
+                        "description": (
+                            "latest mode: the version; library mode: the latest release,"
+                            " for reference (empty if no version is flagged latest)"
+                        ),
+                    },
+                    "purl": {"type": "string", "description": "Package URL of that version"},
+                    "versions": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Number of versions (1 in latest mode)",
                     },
                     "inDegree": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Number of projects depending on this library",
+                        "description": "Distinct projects that depend on it",
                     },
                     "outDegree": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "Number of dependencies this library has",
+                        "description": "Distinct libraries it depends on",
+                    },
+                    "dependant_versions": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Versions of other projects that depend on it",
                     },
                 },
             },
@@ -1993,9 +2012,7 @@ ENRICHMENT_COVERAGE_SCHEMA: dict[str, Any] = {
     "$schema": SCHEMA_VERSION,
     "$id": "/schemas/enrichment-coverage",
     "title": "Enrichment Coverage Report",
-    "description": (
-        "Enrichment coverage: recent vs stale vs never-scanned packages"
-    ),
+    "description": ("Enrichment coverage: recent vs stale vs never-scanned packages"),
     "type": "object",
     "required": ["report_type", "generated_at", "stats", "packages"],
     "additionalProperties": False,
@@ -2051,9 +2068,7 @@ INCIDENT_RESPONSE_SCHEMA: dict[str, Any] = {
     "$schema": SCHEMA_VERSION,
     "$id": "/schemas/incident-response",
     "title": "Incident Response Report",
-    "description": (
-        "Incident response with blast radius and patch plan for a vulnerability"
-    ),
+    "description": ("Incident response with blast radius and patch plan for a vulnerability"),
     "type": "object",
     "required": [
         "report_type",
@@ -2129,9 +2144,7 @@ SOURCE_IMPACT_SCHEMA: dict[str, Any] = {
     "$schema": SCHEMA_VERSION,
     "$id": "/schemas/source-impact",
     "title": "Source Impact Report",
-    "description": (
-        "Packages from a source repo and downstream consumers"
-    ),
+    "description": ("Packages from a source repo and downstream consumers"),
     "type": "object",
     "required": [
         "report_type",
@@ -2163,6 +2176,13 @@ SOURCE_IMPACT_SCHEMA: dict[str, Any] = {
                 "packages_from_repo": {"type": "integer"},
                 "total_downstream_consumers": {"type": "integer"},
                 "affected_applications": {"type": "integer"},
+                "truncated": {
+                    "type": "boolean",
+                    "description": "The walk stopped at max_depth or its node/edge cap; "
+                    "statuses are then unknown rather than patched_in_latest",
+                },
+                "nodes_visited": {"type": "integer"},
+                "edges_read": {"type": "integer"},
             },
         },
         "packages": {"type": "array"},
@@ -2396,7 +2416,11 @@ ECOSYSTEM_BREAKDOWN_SCHEMA: dict[str, Any] = {
                     "language": {"type": "string", "description": "Ecosystem/language label"},
                     "components": {"type": "integer", "minimum": 0},
                     "projects": {"type": "integer", "minimum": 0},
-                    "pct": {"type": "number", "minimum": 0, "description": "Share of components (%)"},
+                    "pct": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Share of components (%)",
+                    },
                 },
             },
         },
@@ -2458,8 +2482,11 @@ UNRELEASED_IN_PROD_SCHEMA: dict[str, Any] = {
             "items": {
                 "type": "object",
                 "required": [
-                    "application", "application_version",
-                    "dependency", "dependency_version", "reason",
+                    "application",
+                    "application_version",
+                    "dependency",
+                    "dependency_version",
+                    "reason",
                 ],
                 "properties": {
                     "application": {"type": "string"},
@@ -2495,6 +2522,10 @@ DEPENDENCY_FRESHNESS_SCHEMA: dict[str, Any] = {
                 "required": ["target_project", "consumers", "stale"],
                 "properties": {
                     "target_project": {"type": "string"},
+                    "project_group": {
+                        "type": "string",
+                        "description": "Library group; libraries are grouped by group and name",
+                    },
                     "latest": {"type": "string"},
                     "prev": {"type": "string", "description": "Latest-1 version"},
                     "consumers": {"type": "integer", "minimum": 0},
@@ -2509,10 +2540,404 @@ DEPENDENCY_FRESHNESS_SCHEMA: dict[str, Any] = {
 }
 
 
+_FRESHNESS_STATUS_ENUM = ["on_latest", "behind", "ahead", "deprecated", "unknown"]
+_FRESHNESS_COUNT = {"type": "integer", "minimum": 0}
+_NULLABLE_STRING = {"type": ["string", "null"]}
+
+DEPENDENCY_FRESHNESS_V2_SCHEMA: dict[str, Any] = {
+    "$schema": SCHEMA_VERSION,
+    "$id": "/schemas/dependency-freshness-v2",
+    "title": "Dependency Freshness Against Upstream Latest",
+    "description": (
+        "One row per (latest release of an internal project, direct dependency version), "
+        "compared with the upstream latest release (deps.dev for external libraries, the "
+        "latest ingested release for internal ones), plus a per-library summary. "
+        "docs/design/dependency-freshness-upstream.md section 4.5."
+    ),
+    "type": "object",
+    "required": [
+        "report_type",
+        "generated_at",
+        "scope",
+        "consumer_type",
+        "filters",
+        "totals",
+        "data",
+        "summary",
+    ],
+    "properties": {
+        "report_type": {"type": "string", "const": "dependency-freshness-v2"},
+        "generated_at": {"type": "string", "format": "date-time"},
+        "scope": {"type": "string", "enum": ["latest", "latest_minor"]},
+        "consumer_type": {"type": "string", "enum": ["any", "application"]},
+        "filters": {
+            "type": "object",
+            "properties": {
+                "library": _NULLABLE_STRING,
+                "status": {"type": ["string", "null"], "enum": [*_FRESHNESS_STATUS_ENUM, None]},
+                "gap": {"type": ["string", "null"], "enum": ["major", "minor", "patch", None]},
+            },
+        },
+        "row_order": {
+            "type": "string",
+            "description": "Order of data rows in the export (keyset on node ids)",
+        },
+        "upstream_ttl_seconds": {"type": "integer", "minimum": 1},
+        "precomputed": {
+            "type": "object",
+            "description": (
+                "Where the rows came from: the enrichment worker's precomputed rows "
+                "(computed_at says when they were read from the graph) or the live query "
+                "(live_reason says why). Design section 15."
+            ),
+            "properties": {
+                "source": {"type": "string", "enum": ["precomputed", "live"]},
+                "computed_at": _NULLABLE_STRING,
+                "generation": {"type": ["integer", "null"]},
+                "live_reason": {
+                    "type": ["string", "null"],
+                    "enum": [
+                        "not_built",
+                        "too_old",
+                        "label_mismatch",
+                        "disabled",
+                        "unreadable",
+                        "empty",
+                        None,
+                    ],
+                },
+            },
+        },
+        "totals": {
+            "type": "object",
+            "description": "One aggregate over every (consumer, library) pair",
+            "required": ["rows", "pairs", "consumers", "libraries"],
+            "properties": dict.fromkeys(
+                (
+                    "rows",
+                    "pairs",
+                    "consumers",
+                    "libraries",
+                    "on_latest",
+                    "behind_major",
+                    "behind_minor",
+                    "behind_patch",
+                    "behind_other",
+                    "ahead",
+                    "deprecated",
+                    "unknown",
+                ),
+                _FRESHNESS_COUNT,
+            ),
+        },
+        "stats": {"type": "object"},
+        "data": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": [
+                    "consumer_group",
+                    "consumer_name",
+                    "consumer_version",
+                    "library_group",
+                    "library_name",
+                    "library_version",
+                    "status",
+                    "multiple_versions",
+                    "direct_approximate",
+                ],
+                "properties": {
+                    "consumer_id": {"type": "integer"},
+                    "library_id": {"type": "integer"},
+                    "consumer_group": {"type": "string"},
+                    "consumer_name": {"type": "string"},
+                    "consumer_version": {"type": "string"},
+                    "consumer_purl": {"type": "string"},
+                    "library_group": {"type": "string"},
+                    "library_name": {"type": "string"},
+                    "library_version": {"type": "string"},
+                    "library_purl": {"type": "string"},
+                    "library_key": {"type": "string"},
+                    "library_internal": {"type": "boolean"},
+                    "upstream_key": _NULLABLE_STRING,
+                    "upstream_latest_version": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "What deps.dev reports as the default version (or the latest "
+                            "ingested release of an internal library). Never given for a "
+                            "version that is not listed upstream"
+                        ),
+                    },
+                    "upstream_latest_published_at": _NULLABLE_STRING,
+                    "status": {"type": "string", "enum": _FRESHNESS_STATUS_ENUM},
+                    "unknown_reason": _NULLABLE_STRING,
+                    "upstream_relation": _NULLABLE_STRING,
+                    "gap": {
+                        "type": "string",
+                        "enum": ["major", "minor", "patch", "prerelease", "none", "unknown"],
+                    },
+                    "releases_behind": {"type": ["integer", "null"], "minimum": 0},
+                    "days_behind": {"type": ["integer", "null"], "minimum": 0},
+                    "outdated_since": _NULLABLE_STRING,
+                    "variant": {"type": "boolean"},
+                    "version_deprecated": {"type": "boolean"},
+                    "package_deprecated": {"type": "boolean"},
+                    "upstream_source": _NULLABLE_STRING,
+                    "upstream_checked_at": _NULLABLE_STRING,
+                    "upstream_status": _NULLABLE_STRING,
+                    "order_approximate": {"type": "boolean"},
+                    "multiple_versions": {"type": "boolean"},
+                    "direct_approximate": {"type": "boolean"},
+                },
+            },
+        },
+        "summary": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["library_key", "consumers", "behind", "on_latest", "unknown"],
+                "properties": {
+                    "library_key": {"type": "string"},
+                    "library_group": {"type": "string"},
+                    "library_name": {"type": "string"},
+                    "library_internal": {"type": "boolean"},
+                    "upstream_latest_version": _NULLABLE_STRING,
+                    "upstream_source": _NULLABLE_STRING,
+                    **dict.fromkeys(
+                        (
+                            "consumers",
+                            "behind",
+                            "on_latest",
+                            "behind_major",
+                            "behind_minor",
+                            "behind_patch",
+                            "behind_other",
+                            "ahead",
+                            "deprecated",
+                            "unknown",
+                        ),
+                        _FRESHNESS_COUNT,
+                    ),
+                },
+            },
+        },
+    },
+}
+
+
 # ============================================================================
 # Schema Index - list of all available schemas
 # ============================================================================
+# ============================================================================
+# Version-scope fields (todo.md section 18, docs/design/version-scope-filtering.md)
+# ============================================================================
+_LATEST_STATUS_PROPERTY: dict[str, Any] = {
+    "type": ["string", "null"],
+    "enum": ["vulnerable_in_latest", "patched_in_latest", "unknown", None],
+    "description": (
+        "Whether the project's latest release is affected. 'patched_in_latest' "
+        "means only older releases are; it says nothing about what is deployed."
+    ),
+}
+_VERSION_FLAG_PROPERTIES: dict[str, Any] = {
+    "is_latest": {"type": ["boolean", "null"], "description": "Project's latest release"},
+    "is_latest_minor": {
+        "type": ["boolean", "null"],
+        "description": "Latest release of its major.minor line",
+    },
+    "latest_version": {"type": ["string", "null"], "description": "Project's latest release"},
+    "latest_approximate": {
+        "type": ["boolean", "null"],
+        "description": "Ordering by SBOM ingest time (project has non-SemVer versions)",
+    },
+    "latest_status": _LATEST_STATUS_PROPERTY,
+}
+_SCOPE_META_PROPERTIES: dict[str, Any] = {
+    "version_scope": {
+        "type": "string",
+        "enum": ["all", "latest", "latest_minor"],
+        "description": "Version scope applied to the listed versions",
+    },
+    "internal_only": {"type": "boolean", "description": "Internal projects only"},
+    "version_flags_complete": {
+        "type": "boolean",
+        "description": (
+            "False until the version-flag backfill has run; unflagged versions are "
+            "then included in the latest views"
+        ),
+    },
+}
+
+
+def _add_version_scope_fields(schema: dict[str, Any], *item_paths: tuple[str, ...]) -> None:
+    """Add the scope metadata and per-row version-flag properties to a schema.
+
+    Args:
+        schema: A report schema defined above.
+        item_paths: Property paths (from the top level) of arrays whose items
+            gain the version-flag properties, e.g. ``("data",)``.
+    """
+    schema["properties"].update(_SCOPE_META_PROPERTIES)
+    for path in item_paths:
+        node = schema
+        for key in path:
+            node = node["properties"][key]
+        node["items"].setdefault("properties", {}).update(_VERSION_FLAG_PROPERTIES)
+
+
+_add_version_scope_fields(APPLICATIONS_SCHEMA, ("data",))
+_add_version_scope_fields(DEPENDANTS_SCHEMA, ("dependants",))
+_add_version_scope_fields(VULNERABILITY_DEPENDANTS_SCHEMA, ("dependants",))
+_add_version_scope_fields(VULNERABILITIES_SCHEMA)
+VULNERABILITIES_SCHEMA["properties"]["data"]["items"]["properties"].update(
+    {
+        "project_status": {
+            "type": "array",
+            "description": "Per affected project: is its latest release affected?",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "project_name": {"type": "string"},
+                    "project_group": {"type": "string"},
+                    "latest_version": {"type": ["string", "null"]},
+                    "latest_approximate": {"type": "boolean"},
+                    "status": _LATEST_STATUS_PROPERTY,
+                },
+            },
+        },
+        "vulnerable_in_latest_count": {"type": "integer", "minimum": 0},
+        "patched_in_latest_count": {"type": "integer", "minimum": 0},
+    }
+)
+VULNERABILITIES_SCHEMA["properties"]["data"]["items"]["properties"]["affected_versions"]["items"][
+    "properties"
+].update({**_VERSION_FLAG_PROPERTIES, "vex_status": {"type": ["string", "null"]}})
+_add_version_scope_fields(INCIDENT_RESPONSE_SCHEMA)
+_add_version_scope_fields(SOURCE_IMPACT_SCHEMA)
+# Design §9, R2: project and application views take a version scope.
+for _schema in (
+    PROJECTS_SCHEMA,
+    SNAPSHOTS_SCHEMA,
+    MULTI_VERSION_DEPS_SCHEMA,
+    BIPARTITE_SCHEMA,
+    UNRELEASED_IN_PROD_SCHEMA,
+):
+    _add_version_scope_fields(_schema)
+
+# Design §9, R3: vulnerability rows explain why they are listed.
+VULNERABILITIES_SCHEMA["properties"]["data"]["items"]["properties"].update(
+    {
+        "consumer_status": _LATEST_STATUS_PROPERTY,
+        "consuming_apps": {"type": "array", "items": {"type": "string"}},
+        "consuming_apps_min_count": {"type": "integer", "minimum": 0},
+        "consumers_approximate": {"type": "boolean"},
+        "direct_status": _LATEST_STATUS_PROPERTY,
+        "direct_dependants": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Up to 5 latest project releases in scope that depend directly on it",
+        },
+        "direct_dependants_min_count": {"type": "integer", "minimum": 0},
+        "direct_counts_missing": {"type": "boolean"},
+    }
+)
+
+_IMPACT_NODE: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "project_name": {"type": "string"},
+        "project_group": {"type": "string"},
+        "version": {"type": "string"},
+        "purl": {"type": "string"},
+        "is_internal": {"type": "boolean"},
+        "is_application": {"type": "boolean"},
+        **_VERSION_FLAG_PROPERTIES,
+    },
+}
+
+#: /reports/cve-impact/<defect_id>?format=json and /api/v1/vulnerability/<id>/impact.
+CVE_IMPACT_SCHEMA: dict[str, Any] = {
+    "$schema": SCHEMA_VERSION,
+    "$id": "/schemas/cve-impact",
+    "title": "CVE Impact Report",
+    "description": (
+        "Direct dependants and affected applications of a vulnerability; the version "
+        "scope filters the reported endpoints, not the paths (design §9)"
+    ),
+    "type": "object",
+    "required": [
+        "defect_id",
+        "affected_versions",
+        "direct_dependants",
+        "affected_applications",
+        "stats",
+    ],
+    "properties": {
+        "report_type": {"type": "string", "const": "cve-impact"},
+        "generated_at": {"type": "string", "format": "date-time"},
+        "defect_id": {"type": "string"},
+        **_SCOPE_META_PROPERTIES,
+        "affected_versions": {
+            "type": "array",
+            "items": {
+                **_IMPACT_NODE,
+                "properties": {
+                    **_IMPACT_NODE["properties"],
+                    "vex_status": {"type": ["string", "null"]},
+                    "exposed": {
+                        "type": "boolean",
+                        "description": "False when VEX says not_affected or fixed; not walked",
+                    },
+                },
+            },
+        },
+        "direct_dependants": {
+            "type": "array",
+            "items": {
+                **_IMPACT_NODE,
+                "properties": {
+                    **_IMPACT_NODE["properties"],
+                    "via": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+        "affected_applications": {
+            "type": "array",
+            "items": {
+                **_IMPACT_NODE,
+                "properties": {
+                    **_IMPACT_NODE["properties"],
+                    "depth": {"type": "integer", "minimum": 0},
+                    "path": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Application first, affected version last",
+                    },
+                },
+            },
+        },
+        "stats": {
+            "type": "object",
+            "properties": {
+                "affected_versions": {"type": "integer", "minimum": 0},
+                "exposed_versions": {"type": "integer", "minimum": 0},
+                "direct_dependants": {"type": "integer", "minimum": 0},
+                "affected_applications": {"type": "integer", "minimum": 0},
+                "nodes_visited": {"type": "integer", "minimum": 0},
+                "max_depth": {"type": "integer", "minimum": 1},
+                "truncated": {"type": "boolean"},
+            },
+        },
+    },
+}
+
+
 SCHEMA_INDEX: dict[str, dict[str, Any]] = {
+    "cve-impact": {
+        "schema": CVE_IMPACT_SCHEMA,
+        "endpoint": "/reports/cve-impact/{defect_id}",
+        "description": "Direct dependants and affected applications of a vulnerability",
+    },
     "projects": {
         "schema": PROJECTS_SCHEMA,
         "endpoint": "/reports/projects",
@@ -2572,6 +2997,14 @@ SCHEMA_INDEX: dict[str, dict[str, Any]] = {
         "schema": DEPENDENCY_FRESHNESS_SCHEMA,
         "endpoint": "/reports/dependency-freshness",
         "description": "Per-library consumers on latest / latest-1 / stale, ranked by fan-in",
+    },
+    "dependency-freshness-v2": {
+        "schema": DEPENDENCY_FRESHNESS_V2_SCHEMA,
+        "endpoint": "/reports/dependency-freshness",
+        "description": (
+            "Latest release of every internal project vs the upstream latest of each "
+            "direct dependency, with a per-library summary"
+        ),
     },
     "bipartite": {
         "schema": BIPARTITE_SCHEMA,

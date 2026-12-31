@@ -106,10 +106,13 @@ class TestGetPatchPlan:
         ):
             client.get("/api/v1/patch-plan/CVE-1?max_depth=5")
 
+        # Requirement change 2026-12-30 (todo.md section 18): internal_only now defaults to
+        # true and version_scope to latest on this endpoint.
         mock_service.compute_patch_plan.assert_called_once_with(
             defect_id="CVE-1",
             max_depth=5,
-            internal_only=False,
+            internal_only=True,
+            version_scope="latest",
         )
 
     def test_max_depth_capped_at_50(self, client) -> None:

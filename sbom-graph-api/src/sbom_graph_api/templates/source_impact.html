@@ -80,6 +80,7 @@
             </label>
             <span class="toggle-status" id="toggleStatus">{{ 'Internal Only' if internal_only else 'All projects' }}</span>
         </div>
+        {% include '_version_scope.html' %}
         <div class="download-links">
             {% if excel_url %}
             <a href="{{ excel_url }}" class="download-link">Download as Excel</a>
@@ -126,6 +127,32 @@
     <div class="empty-message">No packages found for this repository</div>
     {% endif %}
 
+    <h3>Affected Applications</h3>
+    {% if affected_applications %}
+    <div class="table-container">
+        <table>
+            <thead>
+                <tr>
+                    <th>Application</th>
+                    <th>Version</th>
+                    <th title="Is this application's latest release affected? Says nothing about what is deployed.">Latest Release</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for app in affected_applications %}
+                <tr>
+                    <td>{{ app.project_name }}</td>
+                    <td>{{ app.version }}</td>
+                    <td>{% if app.latest_version %}{{ app.latest_version }}{% if app.latest_approximate %} (approx.){% endif %} {% endif %}{% set status = app.latest_status %}{% include '_latest_status_badge.html' %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="empty-message">No affected applications in this view</div>
+    {% endif %}
+
     <script>
         document.getElementById('internalOnlyToggle').addEventListener('change', function() {
             const isChecked = this.checked;
@@ -133,7 +160,7 @@
             if (isChecked) {
                 currentUrl.searchParams.set('internal_only', 'true');
             } else {
-                currentUrl.searchParams.delete('internal_only');
+                currentUrl.searchParams.set('internal_only', 'false');
             }
             window.location.href = currentUrl.toString();
         });

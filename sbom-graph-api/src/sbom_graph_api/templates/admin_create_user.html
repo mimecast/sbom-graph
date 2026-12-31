@@ -55,6 +55,14 @@
                     <div class="help-text">Administrators can manage other users</div>
                 </div>
 
+                <div class="form-group">
+                    <div class="checkbox-group">
+                        <input type="checkbox" id="is_vex_author" name="is_vex_author" value="true">
+                        <label for="is_vex_author" style="margin-bottom: 0;">Allow this user to upload VEX</label>
+                    </div>
+                    <div class="help-text">VEX authors can mark vulnerabilities not_affected, which hides them from reports. Administrators can always upload VEX.</div>
+                </div>
+
                 <div class="btn-group">
                     <button type="submit" class="btn">Create User</button>
                     <a href="/auth/admin/users" class="btn btn-secondary">Cancel</a>

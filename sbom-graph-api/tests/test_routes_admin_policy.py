@@ -223,7 +223,9 @@ class TestRemovePolicyAnnotation:
     def test_remove_success_returns_json(self, client) -> None:
         """Removing existing annotation returns 200 JSON."""
         mock_service = MagicMock()
-        mock_service.remove_policy_annotation.return_value = True
+        mock_service.remove_policy_annotation.return_value = [
+            {"annotation_id": "a1", "type": "bad", "created_by": "sec", "purl": "p"}
+        ]
 
         with patch(
             "sbom_graph_api.routes.admin.get_falkordb_service",
@@ -239,13 +241,13 @@ class TestRemovePolicyAnnotation:
         assert data["status"] == "removed"
         assert "purl" in data
         mock_service.remove_policy_annotation.assert_called_once_with(
-            "pkg:maven/org.example/lib@1.0"
+            "pkg:maven/org.example/lib@1.0", "unknown"
         )
 
     def test_remove_not_found_returns_404(self, client) -> None:
         """Removing non-existent annotation returns 404."""
         mock_service = MagicMock()
-        mock_service.remove_policy_annotation.return_value = False
+        mock_service.remove_policy_annotation.return_value = []
 
         with patch(
             "sbom_graph_api.routes.admin.get_falkordb_service",

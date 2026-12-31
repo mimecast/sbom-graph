@@ -38,7 +38,6 @@ from sbom_graph_api.schemas.definitions import (
 )
 from sbom_graph_api.schemas.inbound import (
     CONTACT_CREATE_SCHEMA,
-    ENRICHMENT_REQUEST_SCHEMA,
     INBOUND_SCHEMA_INDEX,
     PATCH_PLAN_EVALUATE_SCHEMA,
     POLICY_ANNOTATION_SCHEMA,
@@ -81,7 +80,6 @@ __all__ = [
     # Inbound request schemas
     "SBOM_UPLOAD_SCHEMA",
     "VEX_UPLOAD_SCHEMA",
-    "ENRICHMENT_REQUEST_SCHEMA",
     "POLICY_ANNOTATION_SCHEMA",
     "CONTACT_CREATE_SCHEMA",
     "INBOUND_SCHEMA_INDEX",

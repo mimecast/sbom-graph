@@ -13,6 +13,7 @@ from typing import Any
 
 import httpx
 
+from . import outbound
 from .base import Certifier, Finding, FindingKind
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,12 @@ class OSVCertifier(Certifier):
         return "osv"
 
     def enrich(self, purl: str, *, client: httpx.Client) -> list[Finding]:
+        # Never name an internal package to OSV; fails closed. Checked
+        # before the purl is parsed or logged: it may be the internal name.
+        if outbound.refuses_internal(purl):
+            logger.info("OSV lookup skipped: internal package or rules unavailable")
+            return []
+
         _bucket.acquire()
 
         payload: dict[str, Any] = {"package": {"purl": purl}}

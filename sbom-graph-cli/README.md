@@ -54,12 +54,27 @@ sbom-graph query vulns <purl>
 sbom-graph query deps <purl>
 sbom-graph query dependants <purl>
 sbom-graph query patch-plan <defect_id>
+sbom-graph query cve-impact <defect_id>
 ```
 
 - **vulns**: List vulnerabilities for a package (by PURL).
 - **deps**: List dependencies (direct and transitive).
 - **dependants**: List dependants (reverse dependencies).
 - **patch-plan**: Show patch plan for a vulnerability (CVE/GHSA/OSV ID).
+- **cve-impact**: Show a vulnerability's direct dependants and affected
+  applications (latest release of each by default), with an example path per
+  application (`/api/v1/vulnerability/{defect_id}/impact`).
+
+`dependants`, `patch-plan` and `cve-impact` take `--version-scope latest|latest_minor|all`
+and `--all-projects`. Without them the server defaults apply: only the latest
+release of each internal project is listed. The table has a "Latest release"
+column (`vulnerable in latest release` / `patched in latest release`), and the
+JSON output carries `latest_status` and `latest_version` per row. `vulns` shows
+the same column for the package's own project.
+
+```bash
+sbom-graph query dependants pkg:maven/com.acme/lib@1.2.0 --version-scope all --all-projects
+```
 
 #### Policy
 

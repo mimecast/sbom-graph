@@ -5,9 +5,9 @@ This module contains Pydantic-style data classes representing nodes and edges
 in the dependency graph, including Projects, Versions, Defects, and their relationships.
 """
 
-from enum import IntEnum
-from typing import Optional
+from dataclasses import dataclass
 from datetime import datetime
+from enum import IntEnum
 
 
 class RiskStatus(IntEnum):
@@ -39,10 +39,10 @@ class Version:
     """Represents a specific version of a project."""
 
     def __init__(self):
-        self.version: Optional[str] = None
-        self.project: Optional["Project"] = None
-        self.scan_id: Optional[str] = None
-        self.sbom_format: Optional[str] = None  # "cyclonedx" or "spdx"
+        self.version: str | None = None
+        self.project: Project | None = None
+        self.scan_id: str | None = None
+        self.sbom_format: str | None = None  # "cyclonedx" or "spdx"
 
     def __str__(self):
         return_value = "Version {"
@@ -56,23 +56,23 @@ class Project:
     """Represents a software project (application or library)."""
 
     def __init__(self):
-        self.application_id: Optional[str] = None
-        self.public_app_id: Optional[str] = None
-        self.name: Optional[str] = None
-        self.group: Optional[str] = None
+        self.application_id: str | None = None
+        self.public_app_id: str | None = None
+        self.name: str | None = None
+        self.group: str | None = None
 
-        self.type: Optional[ProjectType] = None
+        self.type: ProjectType | None = None
 
-        self.purl: Optional[str] = None
-        self.modified: Optional[bool] = None
+        self.purl: str | None = None
+        self.modified: bool | None = None
 
-        self.licenses: list["License"] = []
+        self.licenses: list[License] = []
 
-        self.repo: Optional[str] = None
-        self.team: Optional[str] = None
+        self.repo: str | None = None
+        self.team: str | None = None
 
-        self.gitlab_project_url: Optional[str] = None
-        self.scan_id: Optional[str] = None
+        self.gitlab_project_url: str | None = None
+        self.scan_id: str | None = None
 
     def __str__(self):
         return_value = "Project {"
@@ -86,17 +86,17 @@ class Defect:
     """Represents a security defect/vulnerability."""
 
     def __init__(self):
-        self.id: Optional[str] = None
-        self.type: Optional[DefectType] = None
-        self.discovered: Optional[datetime] = None
-        self.description: Optional[str] = None
+        self.id: str | None = None
+        self.type: DefectType | None = None
+        self.discovered: datetime | None = None
+        self.description: str | None = None
         self.cwes: list[int] = []
-        self.severity: Optional[str] = None
-        self.cvss: Optional[float] = None
-        self.cvss_string: Optional[str] = None
-        self.source: Optional[tuple[str, str]] = None
-        self.last_enriched_at: Optional[str] = None  # ISO timestamp
-        self.enrichment_source: Optional[str] = None  # "osv", "nvd", "sbom"
+        self.severity: str | None = None
+        self.cvss: float | None = None
+        self.cvss_string: str | None = None
+        self.source: tuple[str, str] | None = None
+        self.last_enriched_at: str | None = None  # ISO timestamp
+        self.enrichment_source: str | None = None  # "osv", "nvd", "sbom"
         self.aliases: list[str] = []  # CVE/GHSA/OSV cross-references
 
 
@@ -131,20 +131,20 @@ class PolicyAnnotation:
     """
 
     def __init__(self):
-        self.annotation_id: Optional[str] = None
-        self.type: Optional[str] = None  # PolicyType value
-        self.justification: Optional[str] = None
-        self.created_by: Optional[str] = None
-        self.created_at: Optional[str] = None
-        self.expires_at: Optional[str] = None
+        self.annotation_id: str | None = None
+        self.type: str | None = None  # PolicyType value
+        self.justification: str | None = None
+        self.created_by: str | None = None
+        self.created_at: str | None = None
+        self.expires_at: str | None = None
 
 
 class VersionPolicy:
     """Edge linking a Version to a PolicyAnnotation (HAS_POLICY)."""
 
     def __init__(self):
-        self.version: Optional[Version] = None
-        self.annotation: Optional[PolicyAnnotation] = None
+        self.version: Version | None = None
+        self.annotation: PolicyAnnotation | None = None
 
 
 class PointOfContact:
@@ -157,17 +157,17 @@ class PointOfContact:
     """
 
     def __init__(self):
-        self.email: Optional[str] = None
-        self.team: Optional[str] = None
-        self.slack_channel: Optional[str] = None
+        self.email: str | None = None
+        self.team: str | None = None
+        self.slack_channel: str | None = None
 
 
 class ContactFor:
     """Edge linking a PointOfContact to a Version (CONTACT_FOR)."""
 
     def __init__(self):
-        self.contact: Optional[PointOfContact] = None
-        self.version: Optional[Version] = None
+        self.contact: PointOfContact | None = None
+        self.version: Version | None = None
 
 
 class VexStatus(str):
@@ -210,29 +210,29 @@ class VexStatement:
     """
 
     def __init__(self):
-        self.statement_id: Optional[str] = None
-        self.status: Optional[str] = None  # VexStatus value
-        self.justification: Optional[str] = None
-        self.impact_statement: Optional[str] = None
-        self.action_statement: Optional[str] = None
-        self.source_document: Optional[str] = None
-        self.timestamp: Optional[str] = None
+        self.statement_id: str | None = None
+        self.status: str | None = None  # VexStatus value
+        self.justification: str | None = None
+        self.impact_statement: str | None = None
+        self.action_statement: str | None = None
+        self.source_document: str | None = None
+        self.timestamp: str | None = None
 
 
 class VersionVex:
     """Edge linking a Version to a VexStatement (HAS_VEX)."""
 
     def __init__(self):
-        self.version: Optional[Version] = None
-        self.statement: Optional[VexStatement] = None
+        self.version: Version | None = None
+        self.statement: VexStatement | None = None
 
 
 class VexRefersTo:
     """Edge linking a VexStatement to a Defect (REFERS_TO)."""
 
     def __init__(self):
-        self.statement: Optional[VexStatement] = None
-        self.defect: Optional[Defect] = None
+        self.statement: VexStatement | None = None
+        self.defect: Defect | None = None
 
 
 class LicenseRiskCategory(str):
@@ -283,9 +283,9 @@ class License:
     """
 
     def __init__(self):
-        self.spdx_id: Optional[str] = None
-        self.name: Optional[str] = None
-        self.url: Optional[str] = None
+        self.spdx_id: str | None = None
+        self.name: str | None = None
+        self.url: str | None = None
         self.risk_category: str = LicenseRiskCategory.UNKNOWN
 
 
@@ -305,7 +305,8 @@ class TrustScore:
         inherited_score: Weighted aggregate from dependency scores.
         min_path_score: Lowest direct_score on any dependency path.
         confidence: Data source coverage (0--1).
-        dep_count: Number of direct + transitive deps in the calculation.
+        dep_count: Distinct direct + transitive deps within the propagation
+            depth limit.
         security_practices_score: Category breakdown (0--10).
         vulnerability_profile_score: Category breakdown (0--10).
         maintenance_health_score: Category breakdown (0--10).
@@ -317,29 +318,29 @@ class TrustScore:
     """
 
     def __init__(self):
-        self.purl: Optional[str] = None
-        self.direct_score: Optional[float] = None
-        self.effective_score: Optional[float] = None
-        self.inherited_score: Optional[float] = None
-        self.min_path_score: Optional[float] = None
-        self.confidence: Optional[float] = None
-        self.dep_count: Optional[int] = None
-        self.security_practices_score: Optional[float] = None
-        self.vulnerability_profile_score: Optional[float] = None
-        self.maintenance_health_score: Optional[float] = None
-        self.supply_chain_hygiene_score: Optional[float] = None
+        self.purl: str | None = None
+        self.direct_score: float | None = None
+        self.effective_score: float | None = None
+        self.inherited_score: float | None = None
+        self.min_path_score: float | None = None
+        self.confidence: float | None = None
+        self.dep_count: int | None = None
+        self.security_practices_score: float | None = None
+        self.vulnerability_profile_score: float | None = None
+        self.maintenance_health_score: float | None = None
+        self.supply_chain_hygiene_score: float | None = None
         self.sources_used: list[str] = []
-        self.scored_at: Optional[str] = None
-        self.scorecard_raw: Optional[str] = None
-        self.depsdev_raw: Optional[str] = None
+        self.scored_at: str | None = None
+        self.scorecard_raw: str | None = None
+        self.depsdev_raw: str | None = None
 
 
 class HasTrustScore:
     """Edge linking a Version to its TrustScore (HAS_TRUST_SCORE)."""
 
     def __init__(self):
-        self.version: Optional[Version] = None
-        self.trust_score: Optional[TrustScore] = None
+        self.version: Version | None = None
+        self.trust_score: TrustScore | None = None
 
 
 class SourceRepository:
@@ -355,20 +356,20 @@ class SourceRepository:
     """
 
     def __init__(self):
-        self.url: Optional[str] = None
-        self.vcs_type: Optional[str] = None
-        self.namespace: Optional[str] = None
-        self.name: Optional[str] = None
-        self.tag: Optional[str] = None
-        self.commit: Optional[str] = None
+        self.url: str | None = None
+        self.vcs_type: str | None = None
+        self.namespace: str | None = None
+        self.name: str | None = None
+        self.tag: str | None = None
+        self.commit: str | None = None
 
 
 class VersionSource:
     """Edge linking a Version to a SourceRepository (HAS_SOURCE)."""
 
     def __init__(self):
-        self.version: Optional[Version] = None
-        self.repository: Optional[SourceRepository] = None
+        self.version: Version | None = None
+        self.repository: SourceRepository | None = None
 
 
 class SBOMRecord:
@@ -383,25 +384,75 @@ class SBOMRecord:
         ingested_at: ISO timestamp of ingestion.
         source: Ingestion source ("webhook", "api_upload", "cli").
         document_hash: Optional SHA-256 hash of the SBOM document.
+        root_purl: The root component's purl (see :class:`SbomDependencyGraph`).
+        root_project_group: The root's ``project_group`` (``""`` when none).
+        root_project_name: The root's ``project_name``.
+        root_version: The root's version (the ``Version`` node's ``name``).
+        unlinked_count: Components attached to the root only because nothing
+            else mentioned them.
+        has_dependency_graph: Whether the document carried a dependency graph
+            for its root. ``None`` (records ingested before 2026-12-30) means
+            unknown, which readers treat as approximate.
     """
 
     def __init__(self):
-        self.record_id: Optional[str] = None
-        self.format: Optional[str] = None
-        self.tool_name: Optional[str] = None
-        self.tool_version: Optional[str] = None
-        self.serial_number: Optional[str] = None
-        self.ingested_at: Optional[str] = None
-        self.source: Optional[str] = None
-        self.document_hash: Optional[str] = None
+        self.record_id: str | None = None
+        self.format: str | None = None
+        self.tool_name: str | None = None
+        self.tool_version: str | None = None
+        self.serial_number: str | None = None
+        self.ingested_at: str | None = None
+        self.source: str | None = None
+        self.document_hash: str | None = None
+        self.root_purl: str | None = None
+        self.root_project_group: str | None = None
+        self.root_project_name: str | None = None
+        self.root_version: str | None = None
+        self.unlinked_count: int | None = None
+        self.has_dependency_graph: bool | None = None
+
+
+@dataclass(frozen=True)
+class SbomDependencyGraph:
+    """How much of an SBOM's "direct dependency" edges can be trusted.
+
+    Computed by the CycloneDX and SPDX processors during ingest and written to
+    the ``SBOMRecord`` (``docs/design/dependency-freshness-upstream.md`` §4.5,
+    "Direct is approximate"). A report marks a consumer's rows
+    ``direct_approximate`` when any record whose root is that consumer version
+    lacks ``has_dependency_graph``.
+
+    Attributes:
+        root_purl: The root component's purl, or ``None``.
+        root_project_group: The root's group, ``""`` when it has none (the
+            convention of ``Persistence.version_keys_from_processed``).
+        root_project_name: The root's name, or ``None`` when the document has
+            no identifiable root (SPDX without ``DESCRIBES``).
+        root_version: The root's version string as stored on its ``Version``
+            node (``name``), or ``None``.
+        unlinked_count: CycloneDX components that the ``dependencies`` section
+            does not mention, which ingest attaches to the root. Always 0 for
+            SPDX, which attaches nothing.
+        has_dependency_graph: CycloneDX: ``unlinked_count`` is 0 and the root
+            has its own ``dependencies`` entry. SPDX: the root has at least
+            one ``DEPENDS_ON`` relationship to a package in the document
+            (``DESCRIBES`` and ``CONTAINS`` do not count).
+    """
+
+    root_purl: str | None
+    root_project_group: str
+    root_project_name: str | None
+    root_version: str | None
+    unlinked_count: int
+    has_dependency_graph: bool
 
 
 class ProducedBySBOM:
     """Edge linking a Version to an SBOMRecord (PRODUCED_BY_SBOM)."""
 
     def __init__(self):
-        self.version: Optional[Version] = None
-        self.sbom_record: Optional[SBOMRecord] = None
+        self.version: Version | None = None
+        self.sbom_record: SBOMRecord | None = None
 
 
 # Edges
@@ -411,35 +462,35 @@ class VersionDefect:
     """Edge linking a Version to a Defect it contains."""
 
     def __init__(self):
-        self.project_version: Optional[Version] = None
-        self.defect: Optional[Defect] = None
-        self.description: Optional[str] = None
-        self.risk_status: Optional[RiskStatus] = None
-        self.justification: Optional[str] = None
-        self.review_date: Optional[datetime] = None
+        self.project_version: Version | None = None
+        self.defect: Defect | None = None
+        self.description: str | None = None
+        self.risk_status: RiskStatus | None = None
+        self.justification: str | None = None
+        self.review_date: datetime | None = None
 
 
 class DependencyVersion:
     """Edge representing a dependency relationship between versions."""
 
     def __init__(self):
-        self.parent_version: Optional[Version] = None
-        self.child_version: Optional[Version] = None
-        self.chosen_license: Optional[License] = None
-        self.vex_information: Optional[dict] = None
+        self.parent_version: Version | None = None
+        self.child_version: Version | None = None
+        self.chosen_license: License | None = None
+        self.vex_information: dict | None = None
 
 
 class VersionLicense:
     """Edge linking a Version to a License it uses (HAS_LICENSE)."""
 
     def __init__(self):
-        self.version: Optional[Version] = None
-        self.license: Optional[License] = None
+        self.version: Version | None = None
+        self.license: License | None = None
 
 
 class HasVersion:
     """Edge linking a Project to its Version."""
 
     def __init__(self):
-        self.project: Optional[Project] = None
-        self.version: Optional[Version] = None
+        self.project: Project | None = None
+        self.version: Version | None = None

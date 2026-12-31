@@ -98,10 +98,7 @@ class TestSbomInventoryTemplate:
             "sbom_graph_api.routes.reports.sbom_provenance.get_falkordb_service",
             return_value=mock_service,
         ):
-            client.get(
-                "/reports/sbom-inventory"
-                "?date_from=2024-01-01&date_to=2024-12-31"
-            )
+            client.get("/reports/sbom-inventory?date_from=2024-01-01&date_to=2024-12-31")
 
         mock_service.get_sbom_inventory_paged.assert_called_once()
         call_kwargs = mock_service.get_sbom_inventory_paged.call_args.kwargs

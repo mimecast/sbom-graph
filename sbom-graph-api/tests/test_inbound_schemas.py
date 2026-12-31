@@ -6,7 +6,6 @@ from jsonschema import Draft7Validator
 from sbom_graph_api.schemas.definitions import SCHEMA_INDEX, SCHEMA_VERSION
 from sbom_graph_api.schemas.inbound import (
     CONTACT_CREATE_SCHEMA,
-    ENRICHMENT_REQUEST_SCHEMA,
     INBOUND_SCHEMA_INDEX,
     POLICY_ANNOTATION_SCHEMA,
     SBOM_UPLOAD_SCHEMA,
@@ -17,7 +16,6 @@ from sbom_graph_api.utils.validation import validate_json_body
 ALL_INBOUND_SCHEMAS = {
     "sbom-upload": SBOM_UPLOAD_SCHEMA,
     "vex-upload": VEX_UPLOAD_SCHEMA,
-    "enrichment-request": ENRICHMENT_REQUEST_SCHEMA,
     "policy-annotation": POLICY_ANNOTATION_SCHEMA,
     "contact-create": CONTACT_CREATE_SCHEMA,
 }
@@ -172,40 +170,8 @@ class TestVexUploadSchema:
         assert validate_json_body({}, VEX_UPLOAD_SCHEMA) is None
 
 
-# =========================================================================
-# ENRICHMENT_REQUEST_SCHEMA validation tests
-# =========================================================================
-
-
-class TestEnrichmentRequestSchema:
-    """Test ENRICHMENT_REQUEST_SCHEMA accepts/rejects correct payloads."""
-
-    def test_empty_body_valid(self) -> None:
-        assert validate_json_body({}, ENRICHMENT_REQUEST_SCHEMA) is None
-
-    def test_valid_purls(self) -> None:
-        body = {"purls": ["pkg:maven/com.example/lib@1.0"]}
-        assert validate_json_body(body, ENRICHMENT_REQUEST_SCHEMA) is None
-
-    def test_purl_must_start_with_pkg(self) -> None:
-        body = {"purls": ["not-a-purl"]}
-        errors = validate_json_body(body, ENRICHMENT_REQUEST_SCHEMA)
-        assert errors is not None
-
-    def test_purls_not_array(self) -> None:
-        body = {"purls": "pkg:maven/com.example/lib"}
-        errors = validate_json_body(body, ENRICHMENT_REQUEST_SCHEMA)
-        assert errors is not None
-
-    def test_too_many_purls(self) -> None:
-        body = {"purls": [f"pkg:maven/g/a@{i}" for i in range(1001)]}
-        errors = validate_json_body(body, ENRICHMENT_REQUEST_SCHEMA)
-        assert errors is not None
-
-    def test_rejects_additional_properties(self) -> None:
-        body = {"purls": [], "extra": True}
-        errors = validate_json_body(body, ENRICHMENT_REQUEST_SCHEMA)
-        assert errors is not None
+# ENRICHMENT_REQUEST_SCHEMA tests removed 2026-12-30 with the schema and its route
+# (maintainer decision, threat model L11).
 
 
 # =========================================================================

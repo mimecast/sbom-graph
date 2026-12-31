@@ -1,6 +1,6 @@
 [project]
 name = "sbom-graph-model"
-version = "1.0.1"
+version = "2.0.0"
 description = "CycloneDX SBOM processing model"
 authors = [
     {name = "Brett Crawley"}
@@ -15,7 +15,7 @@ dependencies = [
 dev = [
     "mypy>=1.19.1",
     "pylint>=4.0.5",
-    "pytest>=8.0.0,<9.0.0",
+    "pytest>=9.0.3",  # 9.0.3 fixes GHSA-6w46-j5rx-g56g (insecure tmpdir)
     "pytest-cov>=4.0.0,<5.0.0",
 ]
 

@@ -1,83 +1,25 @@
-# AGENTS.md - AI Agent Instructions for SBOM Graph API
+# AGENTS.md — sbom-graph-api
 
-This document provides instructions and context for AI agents working on this codebase.
+Technical context for agents working on the API. The working agreements,
+workflow and quality gates are in the [root `AGENTS.md`](../AGENTS.md), and
+everything there applies here; this file only adds API-specific detail.
 
-## Working Agreements
+Reference material that agents need only occasionally (deployment, the full
+endpoint list, troubleshooting, the ACME Corp demo graph) is in
+[`docs/agent-reference.md`](docs/agent-reference.md).
 
-- All agents must operate in Privacy mode and use only approved models.
-- Each code-generating agent must use a different model and focus area.
-- All code must be well-architected, elegant, maintainable, and thoroughly documented.
-- Cognitive complexity should be minimized; rationale for complex logic must be documented.
-- All public APIs and methods must be commented and included in documentation.
+## Threat model
 
-## Agent Roles
+There is one threat model for the whole repository:
+[`../threat-model.md`](../threat-model.md), assembled from
+`../threat-model.parts/`. This sub-project's `threat-model.md` is only a
+pointer to it. Findings that concern this component: S1, S4, S5, S7, T2, T3, T4, T7, R2, R4, I1, I2, I6, I8, I13, P1, P2, E1–E3, E5, E6, D1, D4, D5, AP1–AP3, IA1, IA2, PQ2, SF6, SF7, O6. Open items found
+when the component model was folded in: S7 (sessions and refresh tokens survive logout and account disable), R4, I13.
 
-### CodeGenAlpha
-
-- Model: composer-1.5
-- Focus: Maintainability, documentation, and clarity.
-- Responsibilities: Generate code from specification, prioritize readability and extensibility.
-
-### CodeGenBeta
-
-- Model: claude-4.5-opus-high
-- Focus: Performance and cognitive simplicity.
-- Responsibilities: Generate code from specification, optimize for speed and resource usage.
-
-### CodeGenGamma
-
-- Model: gpt-5.3-codex
-- Focus: Security and architectural elegance.
-- Responsibilities: Generate code from specification, ensure secure patterns and robust design.
-
-### Orchestrator
-
-- Model: gpt-5.3-codex
-- Responsibilities:  
-  - Review and critique all codegen outputs.  
-  - Aggregate the best, most secure, performant, and elegant aspects into a single solution.  
-  - Document all integration decisions and rationale.
-
-### TestingAgent
-
-- Model: gpt-5.2
-- Responsibilities:  
-  - Write and run tests.  
-  - Validate correctness and code coverage.  
-  - Report and escalate test failures.
-
-### PerformanceAgent
-
-- Model: gpt-5.3-codex
-- Responsibilities:  
-  - Benchmark and profile code.  
-  - Suggest and implement optimizations.
-
-### SecurityAgent
-
-- Model: claude-4.5-opus-high
-- Responsibilities:  
-  - Perform SAST and SCA scans at all workflow stages.  
-  - Flag vulnerabilities and enforce remediation.  
-  - Block progression if critical issues are found.
-
-## Workflow Coordination
-
-- CodeGen agents work in parallel.
-- SecurityAgent, TestingAgent, and PerformanceAgent intervene at defined workflow points.
-- Orchestrator aggregates and finalizes the solution, with all agents providing evidence and reports.
-- All agents must communicate findings in Markdown, using clear section headers and evidence appendices.
-
-## Quality Gates
-
-- No solution may progress unless all tests pass and no critical security issues remain.
-- Performance regressions must be addressed before finalization.
-- All code must meet maintainability and documentation standards.
-
-## Escalation Procedures
-
-- If an agent cannot resolve an issue, escalate to Orchestrator for arbitration.
-- Orchestrator may request additional input or rework from any agent as needed.
+When a change affects a finding or a trust boundary, update the finding in
+`../threat-model.parts/`, reassemble, and run the checks listed in the root
+`AGENTS.md` ("Quality gates"). Cite findings by ID in code comments, for
+example `# threat model S1`.
 
 ## Project Overview
 
@@ -85,7 +27,7 @@ SBOM Graph API is a Flask application that provides data visualizations of graph
 
 ## Technology Stack
 
-- **Language**: Python 3.12+
+- **Language**: Python 3.14
 - **Package Manager**: uv (not Poetry)
 - **Web Framework**: Flask with gunicorn
 - **Database**: FalkorDB (Redis-compatible graph database)
@@ -223,6 +165,7 @@ before changing the queue topology, worker concurrency, the
 
 - All user inputs are validated using `utils/validation.py`
 - **Inbound JSON payloads** on all POST endpoints are validated against JSON Schema (Draft-07) using the `validate_json_body()` utility in `utils/validation.py`
+- **Identity text** (purl, project name, group, version, contact email) is normalised with the model's `sbom_graph_model.identity_text.normalise_identity`, never `str.strip()`: FalkorDB's index trims ASCII whitespace when it stores a value but not when it looks one up, and the model keeps other spaces. Path arguments are normalised for every route by `app.normalise_identity_view_args` (keys in `IDENTITY_VIEW_ARGS`); call `normalise_identity_fields(body)` before `validate_json_body` on a body that carries identity fields, and use `normalise_identity` on form fields. A new path argument that names a package goes in `IDENTITY_VIEW_ARGS`. Tests: `tests/test_identity_text_boundary.py`.
 - Inbound schemas are defined in `schemas/inbound.py` and registered in the global `SCHEMA_INDEX`
 - Schemas enforce `additionalProperties: false` to prevent mass assignment
 - CSS dimensions are validated with allowlist patterns
@@ -275,6 +218,8 @@ src/sbom_graph_api/
 │   └── reports/              # Report sub-package
 │       ├── __init__.py       # Report blueprint registration
 │       ├── _common.py        # Shared report helpers
+│       ├── _freshness.py     # Dependency-freshness v2 parameters and cells (plain text, no links)
+│       ├── dependencies.py   # Dependency reports; dependency-freshness dispatches on scope
 │       ├── compliance.py     # License compliance & dashboard
 │       ├── inventory.py      # Project/app/source repo reports
 │       ├── sbom_provenance.py # SBOM inventory & coverage
@@ -282,6 +227,7 @@ src/sbom_graph_api/
 │       └── vulnerabilities.py # Vulnerability & incident reports
 ├── services/                 # Business logic layer
 │   ├── falkordb_service.py   # Database operations
+│   ├── dependency_freshness.py # Freshness v2: live queries (FreshnessReader), precomputed-row reader (PrecomputedFreshnessReader, design §15), row mapping, paging
 │   ├── ldap_service.py       # LDAP authentication
 │   ├── token_storage.py      # Encrypted JWT token storage
 │   └── user_storage.py       # Local user storage with password hashing
@@ -330,7 +276,8 @@ The graph database uses the following node and relationship structure:
 
 ### Common Query Parameters
 
-- **internal_only**: Filter to show only internal-labeled nodes (label configurable via `FALKORDB_INTERNAL_LABEL`)
+- **internal_only**: Filter to show only internal-labeled nodes (label configurable via `FALKORDB_INTERNAL_LABEL`). On version-scoped endpoints it defaults to `true`; parse it with `parse_tristate_boolean` (or `parse_scope_args`) so an explicit `false` is told apart from absent
+- **version_scope**: `latest` (default) / `latest_minor` / `all` on version-scoped endpoints. Parse with `utils/version_scope.parse_scope_args`; filter in Cypher with the constant `scope_predicate(var)` and a bound `$version_scope` parameter (never format the scope into the query). Version nodes carry `is_latest`, `is_latest_minor`, `latest_version`, `latest_approximate`, maintained by `sbom_graph_model.version_flags` on ingest and by the beat backfill. A missing flag counts as in scope. BFS traversals walk all versions and filter the listed nodes in Python with `in_scope`. Vulnerability lists filter by what *uses* an affected version (`consumer_predicate`: consuming applications from `sbom_graph_model.consumer_flags` or direct dependants from `sbom_graph_model.direct_flags`); a missing count lists the row. The CVE impact report (`get_cve_impact`) filters only the reported endpoints. Design: `docs/design/version-scope-filtering.md` (§9 for R1–R4)
 - **project_group**: For project_name disambiguation when multiple versions share the same name (e.g., `com.acme`)
 - **max_depth**: Limit traversal depth for transitive queries
 - **limit**: Maximum number of results to return
@@ -373,7 +320,7 @@ Authentication is controlled by the `AUTH_ENABLED` environment variable. When en
 | Endpoint | Method | Description |
 | -------- | ------ | ----------- |
 | `/auth/login` | GET/POST | Login page and authentication |
-| `/auth/logout` | GET | Logout and clear session |
+| `/auth/logout` | POST | End the presented login sessions (same-origin check, no CSRF token; S7, AP3) |
 | `/auth/refresh` | POST | Refresh JWT access token |
 | `/auth/change-password` | GET/POST | Change password (local auth only) |
 | `/auth/change-password-required` | GET/POST | Forced password change after temp password |
@@ -389,10 +336,11 @@ Authentication is controlled by the `AUTH_ENABLED` environment variable. When en
 | -------- | ------ | ----------- |
 | `/admin/policies` | GET | Policy annotation admin page (search, filter, add/remove) |
 | `/admin/policies` | POST | Add policy annotation (admin only, CSRF protected) |
-| `/admin/policies/<purl>` | DELETE | Remove policy annotation (admin only, AJAX) |
+| `/admin/policies/<purl>` | DELETE | Remove policy annotations (admin only, AJAX; soft delete, audited) |
 | `/auth/admin/users` | GET | User management page |
 | `/auth/admin/users/create` | GET/POST | Create new user |
 | `/auth/admin/users/{username}/toggle-admin` | POST | Toggle admin status |
+| `/auth/admin/users/{username}/toggle-vex-author` | POST | Toggle the VEX-author role (T7) |
 | `/auth/admin/users/{username}/toggle-active` | POST | Enable/disable user |
 | `/auth/admin/users/{username}/reset-password` | POST | Reset user password |
 | `/auth/admin/users/{username}/delete` | POST | Delete user |
@@ -405,6 +353,8 @@ Authentication is controlled by the `AUTH_ENABLED` environment variable. When en
 - Returns `LDAPUser` dataclass with username, DN, email, display_name, groups, is_admin
 
 #### LDAP Group-Based Authorization
+
+Admin status from LDAP groups is re-checked at request time when `LDAP_BIND_DN`/`LDAP_BIND_PASSWORD` are set (see Token Storage Service below).
 
 When `LDAP_REQUIRE_GROUP_MEMBERSHIP=true`:
 
@@ -430,6 +380,50 @@ When `LDAP_REQUIRE_GROUP_MEMBERSHIP=true`:
 - Token values are hashed (SHA-256) for lookup, encrypted for storage
 - Supports token listing, retrieval, revocation, and cleanup
 - Uses SQLAlchemy ORM with `StoredToken` model
+- **The store decides whether an API token is valid (threat model S1).**
+  `create_token` sets its own `jti` claim and stores it in `tokens.jti`
+  (unique index). `app.py` registers `token_in_blocklist_loader`, which
+  calls `routes.auth.jwt_payload_is_revoked()` on every verified JWT; for
+  `type == "api_token"` it requires `is_api_token_active(jti, sub)` (row
+  exists, same user, not revoked, not past `expires_at`) and, with LDAP off,
+  an existing active local user. Errors fail closed. Session JWTs are
+  checked against their login session (see "Login sessions" below). Cost:
+  one indexed SQLite lookup, about 0.1 ms.
+- **Admin rights are resolved per request (threat model E3).** Never read
+  `is_admin` from a JWT; `caller_is_admin()` and `admin_required` call
+  `current_admin_status(username, login_flag)`: user store when LDAP is off;
+  `LDAPService.lookup_is_admin()` via the service bind (cached
+  `ADMIN_STATUS_CACHE_SECONDS`, `reset_admin_status_cache()`) when LDAP is on
+  and `LDAP_BIND_DN` is set; otherwise only the session's login-time flag,
+  and never for API tokens. New API tokens carry no `is_admin` claim.
+- **API tokens are scoped (threat model IA1).** Scopes `read`, `ingest`,
+  `annotate`, `vex`, `admin` live in `tokens.scopes` (authoritative; the JWT
+  `scopes` claim is informational). NULL = legacy token = `read`+`ingest`.
+  `routes.auth.enforce_request_authorisation` (a `before_app_request` hook)
+  maps every API-token request to one scope with
+  `utils/token_scopes.required_scope()` (keyed on Flask endpoint name):
+  safe methods need `read`, non-safe methods need their entry in
+  `NON_SAFE_ENDPOINT_SCOPES`, and `admin.*` (the policy admin UI, browser
+  sessions only) and `auth.*` except `list_tokens`/`auth_status` are refused. An unmapped non-safe route is
+  refused for tokens. **When you add a POST/PUT/PATCH/DELETE route, add it
+  to `NON_SAFE_ENDPOINT_SCOPES`**; `tests/test_token_scopes.py` fails until
+  you do. `vex`/`admin` also need the owner to hold the role now, and
+  `caller_is_admin()`/`caller_is_vex_author()` are False for a token without
+  that scope. Sessions are not scoped.
+- **VEX writes need the VEX-author role (threat model T7).** The same hook
+  refuses every principal that is not an admin or VEX author on endpoints
+  mapped to `vex` (`VEX_WRITE_ENDPOINTS`). Resolved like admin status:
+  `local_users.is_vex_author` (admin UI toggle) with LDAP off;
+  `LDAP_VEX_AUTHOR_GROUPS` via the service bind (same 60 s cache) with LDAP
+  on; none configured means admins only. Accepted uploads are audited
+  (`vex_uploaded`, `vex_auto_stub_created`). Design:
+  `../docs/design/t7-ia1-vex-role-and-token-scopes.md`.
+- Every API token expires: `DEFAULT_EXPIRES_DAYS` (90) when blank, at most
+  `MAX_EXPIRES_DAYS` (365). Never mint with `expires_delta=False`.
+- Older databases are migrated in `_get_engine()`: `ALTER TABLE` adds
+  `jti` and `scopes` (and `UserStorageService` adds `local_users.is_vex_author`), then `_backfill_legacy_tokens()` verifies each stored token with
+  the JWT key, records its `jti`, and gives no-expiry rows
+  `LEGACY_NO_EXPIRY_GRACE_DAYS` (90) from the upgrade
 
 ### TLS Configuration
 
@@ -475,34 +469,23 @@ def admin_only():
 
 ### Documentation Requirements (Mandatory)
 
-**IMPORTANT**: For ALL code changes, the following documentation MUST be updated:
+The root [`AGENTS.md`](../AGENTS.md#documentation) lists what to update. For
+the API specifically:
 
-1. **AGENTS.md** - Update this file when:
-   - Adding/modifying endpoints, services, or visualizations
-   - Adding new requirements or guidelines
-   - Changing architecture or patterns
-   - Adding troubleshooting information
-   - Modifying security practices
-   - Any change that affects how AI agents should work with the codebase
-
-2. **README.md** - Update when:
-   - Adding/modifying user-facing features or endpoints
-   - Changing installation or deployment procedures
-   - Modifying configuration options
-   - Adding new dependencies
-
-3. **app.py API docs** - Update when:
-   - Adding/modifying any endpoint (add interactive forms/links)
-
-This is a mandatory step before completing any task. Failing to update documentation leaves the codebase inconsistent and makes future maintenance harder.
+- **`AGENTS.md`** (this file): services, patterns, security practices or
+  architecture change.
+- **`docs/agent-reference.md`**: endpoints, deployment, troubleshooting or the
+  demo graph change.
+- **`README.md`**: user-facing features, configuration or dependencies change.
+- **`src/sbom_graph_api/templates/api_docs.html`**: any endpoint is added or
+  changed (add its interactive form or link).
 
 ### Code Style Requirements
 
-- All Python code MUST be PEP8 compliant
-- Use `ruff check` and `ruff format` to verify and fix style issues
-- Maximum line length: 88 characters (ruff default)
-- Use type hints for function parameters and return values
-- Use docstrings for all public functions and classes
+- `ruff check` and `ruff format`, configured in `pyproject.toml`. The API's
+  line length is 100 (set there; the other sub-projects use ruff's default 88).
+- Type hints on every function signature; docstrings on public functions and
+  classes.
 
 ### Adding New Endpoints
 
@@ -549,87 +532,106 @@ When creating new report or export endpoints with HTML views:
 
 ### Security Considerations
 
-- Always use parameterized queries for Cypher
-- Validate and sanitize all user input using `utils/validation.py`
-- Use `validate_project_name()` for any project/version names used in URLs
-- Use `url_for()` for generating internal redirect URLs (prevents open redirects)
-- Use secrets for sensitive configuration
-- Run as non-root in containers
-- Apply `# nosec` comments only for intentional security exceptions
-- **REQUIRED**: Run Snyk code scan (`snyk_code_scan` via MCP) before completing any task
-- **REQUIRED**: Run Bandit scans for additional static analysis
-- Run SonaType IQ scans (`scan_dependencies` via MCP) when dependencies change
+- **Login sessions (threat model S7).** Every interactive login goes through
+  `routes.auth._start_login`; never set `session["authenticated"]` or mint a
+  session JWT anywhere else. It records a `login_sessions` row (only the
+  SHA-256 of the `sid` is stored) and puts the `sid` in the session and the
+  access JWT. `validate_login_session` (second `before_request` hook, after
+  `assign_request_id`; keep that order) clears a session whose `sid` is not
+  active before any view, decorator or template reads it, and ignores the
+  cookie when a valid JWT names another login. The blocklist loader
+  (`jwt_payload_is_revoked`) is exhaustive on `type`; add a branch there if
+  you add a token type, never a pass-through. Revoke with
+  `token_storage.revoke_login_sessions` / `revoke_user_sessions` (via
+  `_end_user_sessions`, which audits) and, for local users, set
+  `local_users.sessions_valid_after` in the same write as the change that
+  ends sessions. Never log the `sid`, a session or a JWT whole;
+  `log_redaction` masks `sid=` but cannot recognise a bare `sid`. LDAP
+  status (`LDAPService.lookup_user_status`) is `ACTIVE`, `NOT_PERMITTED` or
+  `UNKNOWN`; never write a revocation from a directory answer, and treat
+  `UNKNOWN` only through `_ldap_user_permitted` (stale window). Tests use
+  `tests/_auth_app.sign_in`, which records a real session row; a session
+  written by hand without a `sid` is signed out. The token store is per-pod
+  SQLite: the API must stay at one replica (the chart refuses more) until
+  both tables move to a shared store (RR2).
+- `/auth/logout` is POST-only and CSRF-exempt; its same-origin check
+  (`_is_same_origin`) is the CSRF defence. Logout links are the
+  `templates/_logout_form.html` form; do not add `href="/auth/logout"`.
+- Parameterised Cypher only.
+- Validate input with `utils/validation.py`; use `validate_project_name()` for
+  project/version names in URLs and `url_for()` for internal redirects.
+- Render URLs from SBOM data with `routes/reports/_common.external_link()`,
+  which links only http/https URLs; never put a stored URL in `href` with
+  `html.escape` alone (that is how a `javascript:` link got through).
+- Data from deps.dev (`upstream_*` properties) is display-only: it never
+  feeds trust scores, policy, gates or findings (threat model T8). The
+  freshness report renders it as plain text, with no links, and writes
+  spreadsheet cells as text so a value like `=HYPERLINK(...)` is inert.
+- The freshness report reads through `dependency_freshness_report_reader()`
+  (one per request: it reads the precomputed marker once, so a request never
+  mixes generations). Anything that depends on the request clock (`stale`,
+  days behind) is computed per request, even from precomputed rows. The
+  marker's `slot` is graph data: only `A`/`B` may reach query text. Design
+  §15 of `docs/design/dependency-freshness-upstream.md`.
+- Report hooks in `routes/reports/_common.py` (`export_pages`,
+  `export_headers`, `extra_tables`) and `stream_json_response(extra_arrays=)`
+  are optional; a report that sets none behaves as before.
+- Hand-written vis pages load vis-network from
+  `/visualizations/assets/vis-network.min.js` (the pyvis copy, served from
+  this origin); never from a CDN, which the CSP blocks. Build node text with
+  `textContent`, never `innerHTML`: purls come from uploaded SBOMs.
+- Policy annotations stop applying at `expires_at` (stored as UTC `+00:00`);
+  every policy reader uses `FalkorDBService._ACTIVE_ANNOTATION`.
+- Secrets from environment variables or mounted files; containers run as
+  non-root.
+- Suppress a scanner finding only on its line, with a reason (root
+  `AGENTS.md` rule 13).
+
+### Logging and errors
+
+- `logging_setup.configure_logging()` runs first in `create_app()`. It
+  installs `sbom_graph_model.log_redaction` (secrets masked in every record of
+  every logger) and, when nothing else configured logging (gunicorn), adds one
+  stderr handler at `LOG_LEVEL` (default `INFO`). Before it existed, every INFO
+  record, including the `sbom_graph_api.audit` trail, was dropped under
+  gunicorn.
+- Every request has an ID (`g.request_id`): a well-formed inbound
+  `X-Request-ID`, or a new one. It is returned in the `X-Request-ID` header, in
+  every app log line (`request_id=`) and in the gunicorn access log, and the
+  generic 500 handler returns it with a fixed message.
+- Both SQLite engines use `hide_parameters=True`, so SQLAlchemy errors do not
+  carry token ciphertext, hashes or emails into the logs.
+- `tests/test_log_secrets.py` forces real failures with secret-bearing input
+  and checks the captured logs. Extend it when adding a library that logs.
 
 ## Testing
 
-### Running Tests
+### Running the gates
+
+From the repository root, exactly as CI runs them (root `AGENTS.md`,
+"Quality gates"):
 
 ```bash
-uv sync --extra dev
-uv run pytest tests/ -v
+scripts/ci/check-project.sh sbom-graph-api   # ruff, ruff format, Bandit, pytest + coverage
 ```
 
-### Test Coverage
+For a quicker loop inside `sbom-graph-api/`:
 
 ```bash
-uv run pytest tests/ --cov=src/sbom_graph_api --cov-report=term-missing
+uv run pytest tests/ -q
+uv run ruff check src tests
+uv run bandit -q -r src -c pyproject.toml
 ```
 
-### Security Testing
-
-```bash
-# Bandit static analysis
-uv run bandit -r src/ -c pyproject.toml
-
-# Ruff linting
-uv run ruff check src/
-
-# Snyk Code SAST (via MCP)
-# Use the snyk_code_scan tool from Snyk MCP server
-# REQUIRED: Run before declaring any task with significant code changes complete
-```
-
-### Snyk Security Scanning (Required)
-
-**IMPORTANT**: Before completing any task that involves significant code changes:
-
-1. Run `snyk_code_scan` via MCP on the `src/` directory
-2. Review any security issues found (Medium severity or higher)
-3. Fix security issues in newly introduced or modified code
-4. Re-scan to verify fixes are effective and no new issues introduced
-5. Repeat until no security issues remain
-
-This is a mandatory step for all code changes to ensure security best practices.
-
-### SonaType IQ SCA Scanning
-
-SonaType IQ is used for Software Composition Analysis (SCA) to scan dependencies for known vulnerabilities.
-
-**Via MCP Server:**
-
-```yaml
-# Use the scan_dependencies tool from SonaType MCP server
-server: user-SonaType
-tool: scan_dependencies
-arguments:
-  project_path: <path to project>
-  app_id: "sbom-graph-api"
-```
-
-**Important:** The project uses `uv` for dependency management with `uv.lock`. Since Nexus IQ CLI doesn't natively support `uv.lock` format, a `requirements.txt` file must be generated first:
-
-```bash
-# Generate requirements.txt from uv.lock for SCA scanning
-uv export --no-hashes --no-editable > requirements.txt
-```
-
-This is handled automatically in the CI/CD pipeline (Jenkinsfile). The `requirements.txt` is in `.gitignore` since it's generated.
-
-**When to run SonaType scans:**
-
-- When adding or updating dependencies in `pyproject.toml`
-- Before major releases
-- When investigating vulnerability reports
+Tests that need a real FalkorDB (`tests/test_policy_tombstone_integration.py`)
+are skipped unless `SBOM_GRAPH_TEST_FALKORDB_HOST` (and optionally `_PORT`)
+point at one, for example `docker run --rm -p 127.0.0.1:6390:6379
+-e FALKORDB_ARGS="RESULTSET_SIZE 10000 TIMEOUT_DEFAULT 30000 TIMEOUT_MAX 120000 MAX_QUEUED_QUERIES 50"
+falkordb/falkordb-server:v4.24.1` (the chart's version and query limits;
+without `-e FALKORDB_ARGS` the image applies a 1 s read timeout and no write
+timeout, see `docs/design/falkordb-query-limits.md`). Replace
+`FALKORDB_ARGS` rather than adding to it: the image's `TIMEOUT 1000` cannot be
+combined with `TIMEOUT_MAX`.
 
 ### Unit Tests
 
@@ -642,36 +644,6 @@ This is handled automatically in the CI/CD pipeline (Jenkinsfile). The `requirem
 
 - Require running FalkorDB instance
 - Test actual graph queries
-
-## Deployment
-
-### Local Development
-
-```bash
-uv sync
-uv run python -m sbom_graph_api.app
-```
-
-### Docker Build
-
-Build context must be this subproject directory (or use `build-images.sh sbom-graph-api` from the monorepo root).
-
-```bash
-# From sbom-graph-api/
-docker build -t sbom-graph-api:latest -f Dockerfile \
-  --build-arg "PYTHON_PACKAGE_VERSION=$(grep -m1 '^version = ' pyproject.toml | cut -d'"' -f2)" \
-  .
-```
-
-### Kubernetes
-
-Deployed via the monorepo umbrella chart (the standalone `helm/sbom-graph-api/` chart was removed).
-To deploy the API alone, disable the other components:
-
-```bash
-helm upgrade --install sbom-graph ../helm/charts/sbom-graph -f values-production.yaml \
-  --set releaseListener.enabled=false --set enrichment.enabled=false --set falkordb.enabled=false
-```
 
 ## Common Tasks
 
@@ -696,270 +668,3 @@ helm upgrade --install sbom-graph ../helm/charts/sbom-graph -f values-production
 1. Add new environment variable to `config.py`
 2. Update Helm chart `values.yaml` and `deployment.yaml`
 3. Document in `README.md`
-
-## Available Endpoints
-
-### Visualizations
-
-- `/visualizations/kpartite/{project}/{version}` - K-partite dependency graph (hierarchical)
-- `/visualizations/kpartite/purl/<path:purl>` - Same, using Package URL
-- `/visualizations/bipartite/{project}` - Bi-partite version/dependant graph
-- `/visualizations/bipartite/purl/<path:purl>` - Same, using purl
-- `/visualizations/dependants/{project}/{version}` - Full dependants graph (hierarchical)
-- `/visualizations/dependants/purl/<path:purl>` - Same, using purl
-- `/visualizations/dependencies/{project}/{version}` - Dependencies with multiple layouts and cycle detection
-- `/visualizations/dependencies/purl/<path:purl>` - Same, using purl
-- `/visualizations/dependants-multi/{project}/{version}` - Dependants with multiple layouts and cycle detection
-- `/visualizations/dependants-multi/purl/<path:purl>` - Same, using purl
-
-#### Multi-Layout Visualizations
-
-The `/visualizations/dependencies` and `/visualizations/dependants-multi` endpoints support multiple layout types via the `layout` query parameter:
-
-- `spring` - Force-directed (ForceAtlas2) - best for cyclic graphs (default for dependencies)
-- `radial` - Radial tree with concentric circles (default for dependants-multi)
-- `shell` - Nodes grouped in shells by depth
-- `bfs` - BFS tree (hierarchical) - traditional dependency tree
-- `circular` - Nodes arranged in a circle
-
-These visualizations include an interactive layout switcher UI, allowing users to change layouts without reloading.
-
-### Reports
-
-- `/reports/projects` - All projects with versions
-- `/reports/applications` - All applications with versions (supports `latest_only` parameter)
-- `/reports/vulnerabilities` - All vulnerabilities ordered by severity with affected versions
-- `/reports/vulnerability-dependants/{defect_id}` - Dependants affected by a specific vulnerability, ordered by partition
-- `/reports/incident-response/{defect_id}` - Incident response page with blast radius graph and patch plan table
-- `/reports/centrality` - Centrality metrics (inDegree/outDegree) for internal libraries with drill-down links
-- `/reports/snapshots` - SNAPSHOT dependencies
-- `/reports/self-dependencies` - Self-referential dependencies
-- `/reports/multi-version-deps/{project}` - Library version adoption (who uses what version)
-- `/reports/multi-version-sources/{project}/{version}` - Diamond dependency conflicts
-- `/reports/non-semver-versions` - Non-SemVer versions
-- `/reports/version-dependencies/{project}/{version}` - Transitive dependencies (what a version depends on at all depths, supports 'latest')
-- `/reports/version-dependencies/purl/<path:purl>` - Same, using purl
-- `/reports/dependants/{project}/{version}` - Dependants with partitions and paths (longest_only=true by default for vulnerability prioritization)
-- `/reports/dependants/purl/<path:purl>` - Same, using purl
-- `/reports/multi-version-deps/purl/<path:purl>` - Library version adoption, using purl
-- `/reports/multi-version-sources/purl/<path:purl>` - Diamond dependency conflicts, using purl
-- `/reports/trust-scores` - Trust score report
-- `/reports/trust-score-gaps` - Trust score gaps (low confidence)
-- `/reports/trust-score-heatmap` - Trust score heatmap by category
-- `/reports/risk-propagation-graph` - Risk propagation network (vis.js)
-- `/reports/application-risk-dashboard` - Per-application supply-chain risk
-- `/reports/risk-path-explorer/<path:purl>` - Dependency risk path explorer
-- `/reports/risk-outliers` - Low-score, high-fan-in packages
-- `/reports/whatif-simulator` - What-if risk propagation simulator
-
-#### Centrality Report
-
-The `/reports/centrality` endpoint shows inDegree and outDegree for all internal libraries:
-
-- **inDegree**: Number of projects that depend on this library (popularity/importance)
-- **outDegree**: Number of dependencies this library has (complexity/risk)
-- Sortable by inDegree, outDegree, project_name, or version_name
-- Each row has drill-down links:
-  - inDegree links to dependants-multi visualization (radial layout)
-  - outDegree has two links: internal-only dependencies and all dependencies
-
-### Programmatic API v1 (JWT required)
-
-All return JSON envelope `{data, pagination?, meta}`:
-
-**Package metadata:**
-- `GET /api/v1/package/<path:purl>` - Comprehensive package metadata (vulns, licenses, trust score, policy, VEX)
-- `GET /api/v1/package/<path:purl>/vulns` - Vulnerabilities (optional `include_dependencies`)
-- `GET /api/v1/package/<path:purl>/licenses` - Licenses
-- `GET /api/v1/package/<path:purl>/vex` - VEX statements
-- `GET /api/v1/package/<path:purl>/dependencies` - Paginated dependency tree (max_depth, offset, limit)
-- `GET /api/v1/package/<path:purl>/dependants` - Paginated reverse dependency tree (max_depth, offset, limit)
-- `GET /api/v1/package/<path:purl>/policy` - Policy check for CI/CD gate
-
-**Trust score:**
-- `GET /api/v1/package/<path:purl>/trust-score` - Trust score breakdown
-- `GET /api/v1/package/<path:purl>/trust-score/risk-path` - Risk propagation path
-- `GET /api/v1/package/<path:purl>/trust-check` - CI/CD gate: pass/fail against min effective score and confidence
-- `GET /api/v1/application/<path:purl>/supply-chain-risk` - Application supply-chain risk summary
-
-**Analysis:**
-- `GET /api/v1/analysis/critical-dependencies` - Critical dependencies sorted by fan_in or trust_score
-- `GET /api/v1/analysis/risk-summary` - Aggregate risk metrics (vuln counts by severity, license risk, policy violations)
-- `GET /api/v1/analysis/trust-score-distribution` - Trust score histogram
-- `GET /api/v1/analysis/remediation-priorities` - Packages ranked by remediation leverage
-- `GET /api/v1/analysis/risk-propagation-impact` - What-if simulation for score change propagation
-
-**Source repository:**
-- `GET /api/v1/source/packages` - Packages from a source repository URL
-- `GET /api/v1/source/vulnerabilities` - Vulnerabilities from a source repository URL
-
-**Incident response:**
-- `GET /api/v1/blast-radius/<path:purl>` - Blast radius for compromised package
-- `GET /api/v1/patch-plan/<path:defect_id>` - Patch plan for a vulnerability
-- `GET /api/v1/sbom/<record_id>` - SBOM record metadata
-
-**POST endpoints (JSON Schema validated):**
-- `POST /api/v1/enrich/vulnerabilities` - Trigger enrichment (`enrichment-request` schema)
-- `POST /api/v1/policy/annotate` - Create policy annotation (`policy-annotation` schema)
-- `DELETE /api/v1/policy/annotate/<id>` - Delete policy annotation
-- `POST /api/v1/contacts` - Create point of contact (`contact-create` schema)
-- `POST /api/v1/patch-plan/evaluate` - Evaluate patch plan (`patch-plan-evaluate` schema)
-- `POST /api/v1/vex/auto-stub` - Auto-generate VEX stubs (`vex-auto-stub` schema)
-
-**Specification:**
-- `GET /api/v1/openapi.json` - OpenAPI 3.1 specification
-
-### Exports (Deprecated)
-
-- `/exports/dependencies/{project}` - Redirects to `/reports/version-dependencies/{project}`
-
-### JSON Schemas
-
-- `/schemas/` - List all available schemas
-- `/schemas/{schema_name}` - Get specific schema
-
-## Troubleshooting
-
-### Gunicorn Worker Timeout Issues
-
-- **WORKER TIMEOUT errors**: Usually caused by expensive graph operations
-  - Use `gthread` worker class (not sync) for better concurrency
-  - Increase `--timeout` to 300+ seconds for deep graph queries
-  - Ensure cycle removal uses DFS-based algorithm (not `nx.simple_cycles()`)
-- **"Error handling request (no URI read)"**: Worker died before reading request
-  - Often caused by memory exhaustion or signal kills
-  - Check container memory limits (need ~300MB per worker)
-  - Use `--max-requests 1000` to recycle workers periodically
-- **Timeouts with no active requests**: Usually health check related
-  - Check Kubernetes probe `timeoutSeconds` settings
-  - Use `--keep-alive 5` to handle load balancer connections
-
-### FalkorDB Connection Issues
-
-- Check `FALKORDB_HOST` and `FALKORDB_PORT` environment variables
-- Verify network connectivity to FalkorDB
-- Check `/ready` endpoint for connection status
-
-### Visualization Not Rendering
-
-- PyVis requires complete HTML output
-- Check browser console for JavaScript errors
-- Verify nodes and edges are being returned from queries
-
-### Excel Generation Errors
-
-- Ensure openpyxl is installed
-- Check for None values in data
-- Verify pandas DataFrame creation
-
-### JSON Schema Validation Errors
-
-- Schemas use Draft-07 standard
-- **Output schemas**: Check `report_type` or `export_type` const values; verify required fields are present in response
-- **Inbound schemas**: All POST endpoints validate request bodies against JSON Schema before processing; validation errors return 400 with a list of human-readable error messages; schemas are defined in `schemas/inbound.py`
-
-### Dependants Report - Partition and Paths
-
-- **Partition**: The LONGEST path (number of edges) from target to a dependant, calculated using proper DAG longest-path algorithm
-- **Max Path Edges**: Number of edges in the longest path from that dependant back to the target (should match partition)
-- **longest_only Parameter**: Default `true` - shows only longest paths (best for vulnerability prioritization). Set to `false` to see up to 50 alternative paths per dependant.
-- **Path Ordering**: Paths are sorted by length descending (longest paths first)
-- **Path Cutoff**: Uses `partition + 2` as cutoff since partition IS the longest path length
-- **Default Max Depth**: 50 levels (configurable via `max_depth` query parameter)
-- The graph is treated as a DAG; cycles are removed before computation
-- **Partition Algorithm**: Uses BFS-ordered dynamic programming for correct longest path calculation
-
-### Graph Cycles
-
-- Cycles in the dependency graph can cause infinite loops during traversal
-- **IMPORTANT**: Do NOT use `nx.simple_cycles()` - it has exponential complexity and causes Gunicorn worker timeouts on large graphs
-- Instead, use DFS-based back-edge removal which is O(V+E)
-- Both visualizations and reports use `remove_cycles_dfs()` helper function
-- Cycle edges are removed before partition calculation and path finding
-- Use `/reports/self-dependencies` to identify self-referential dependencies
-- Use `find_cycles()` and `find_direct_cycles()` service methods for cycle analysis (use sparingly on large graphs)
-
-## Demo Data (ACME Corp Graph)
-
-A demonstration graph `acme_corp` is available via `scripts/populate_acme_corp.py` for testing and demos.
-
-### Graph Configuration for ACME Corp
-
-```bash
-export FALKORDB_GRAPH_NAME=acme_corp
-export FALKORDB_INTERNAL_LABEL=INTERNAL
-```
-
-### Understanding Multi-Version Reports
-
-Two different reports for analyzing library versions:
-
-| Report | Endpoint | Use Case |
-| ------ | -------- | -------- |
-| **Multi-Version Deps** | `/reports/multi-version-deps/{library}` | "Who uses what version across the org?" |
-| **Multi-Version Sources** | `/reports/multi-version-sources/{project}/{version}` | "Does this project have diamond dependency conflicts?" |
-
-### Multi-Version Dependencies Demo (Library Adoption)
-
-Shows all versions of a library and which projects use each version.
-
-**Demo Libraries:**
-
-| Library | Demo URL |
-| ------- | -------- |
-| `jackson-databind` | `/reports/multi-version-deps/jackson-databind` |
-| `slf4j-api` | `/reports/multi-version-deps/slf4j-api` |
-| `guava` | `/reports/multi-version-deps/guava` |
-
-### Multi-Version Sources Demo Libraries (Diamond Dependencies)
-
-Shows version conflicts within a specific project's dependency tree:
-
-| Library:Version | Conflict On | Demo URL |
-| --------------- | ----------- | -------- |
-| `acme-kafka:2.0.0` | `acme-events` | `/reports/multi-version-sources/acme-kafka/2.0.0` |
-| `acme-data-pipeline:2.0.0` | `acme-connection-pool` | `/reports/multi-version-sources/acme-data-pipeline/2.0.0` |
-| `acme-web-common:2.0.0` | `acme-logging` | `/reports/multi-version-sources/acme-web-common/2.0.0` |
-
-**Diamond paths in acme-kafka:2.0.0:**
-
-- `acme-kafka -> acme-serialization 2.0.0 -> acme-events 1.1.0` (pinned for stability)
-- `acme-kafka -> acme-schema-registry 2.0.0 -> acme-events 2.0.0` (uses latest)
-
-### Cyclic Dependencies Demo (Self-Referential Libraries)
-
-The graph includes self-referential libraries that create simple cycles:
-
-| Library | Cycle Type |
-| ------- | ---------- |
-| `acme-plugin-loader:1.0.0` | Depends on itself |
-| `acme-plugin-loader:1.1.0` | Depends on itself |
-| `acme-module-registry:1.0.0` | Depends on itself |
-
-**Demo Applications:**
-
-| Application | Cycles | Visualization URL |
-| ----------- | ------ | ----------------- |
-| `extensible-platform:1.0.0` | Both (best demo) | `/visualizations/dependencies/extensible-platform/1.0.0` |
-| `plugin-manager:1.0.0` | `acme-plugin-loader` | `/visualizations/dependencies/plugin-manager/1.0.0` |
-| `module-loader:1.0.0` | `acme-module-registry` | `/visualizations/dependencies/module-loader/1.0.0` |
-
-**Visualization Features:**
-
-- Multiple layouts available (spring, radial, shell, bfs, circular)
-- Interactive layout switcher UI in top-right corner
-- Cycle edges highlighted in red with dashed lines
-- Nodes in cycles have thick red borders
-- Interactive: pan, zoom, drag nodes
-
-**Self-Dependencies Report:**
-
-```Plaintext
-/reports/self-dependencies
-```
-
-### Other Special Cases in ACME Corp Graph
-
-- **SNAPSHOT versions**: Apps and libraries with `-SNAPSHOT` suffixes
-- **Non-semver versions**: Calendar-based, prefix-based, build-based versions
-- **Release using SNAPSHOTs**: `quick-prototype`, `demo-app` (bad practice demos)

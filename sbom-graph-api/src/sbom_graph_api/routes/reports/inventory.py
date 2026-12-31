@@ -1,6 +1,5 @@
 """Inventory reports: projects, applications, centrality, source repos."""
 
-from html import escape
 from urllib.parse import urlencode
 
 from flask import (
@@ -28,13 +27,15 @@ from sbom_graph_api.routes.auth import auth_required
 from sbom_graph_api.routes.reports import bp
 from sbom_graph_api.routes.reports._common import (
     build_json_response,
+    confidence_badge,
+    external_link,
     get_internal_title,
     parse_pagination,
     render_paged_report,
+    trust_score_cell,
 )
 from sbom_graph_api.services.falkordb_service import get_falkordb_service
 from sbom_graph_api.utils.validation import (
-    build_url_with_params,
     validate_boolean,
     validate_format,
     validate_limit,
@@ -44,36 +45,8 @@ from sbom_graph_api.utils.validation import (
     validate_sort_param,
     validate_url,
 )
+from sbom_graph_api.utils.version_scope import ScopeArgs, parse_scope_args
 from sbom_graph_api.visualizations.source_impact import create_source_impact_graph
-
-
-def _trust_score_cell(score: float | None) -> Markup | str:
-    """Return HTML for a colour-coded trust score cell (0-3 red, 4-6 amber, 7-10 green)."""
-    if score is None:
-        return ""
-    try:
-        s = float(score)
-    except (TypeError, ValueError):
-        return ""
-    if s < 4:
-        css = "trust-score-low"
-    elif s < 7:
-        css = "trust-score-medium"
-    else:
-        css = "trust-score-high"
-    return Markup(f'<span class="trust-score {css}">{s:.1f}</span>')
-
-
-def _confidence_badge(confidence: float | None) -> Markup | str:
-    """Return HTML for a confidence percentage badge."""
-    if confidence is None:
-        return ""
-    try:
-        pct = float(confidence) * 100
-    except (TypeError, ValueError):
-        return ""
-    return Markup(f'<span class="confidence-badge">{pct:.0f}%</span>')
-
 
 # ------------------------------------------------------------------
 # Projects
@@ -91,12 +64,18 @@ def all_projects() -> Response | tuple[Response, int]:
         all: 'true' to lift the total cap (exports stream the full set)
         limit: Legacy alias for page_size when page_size is absent
         internal_only: Set to 'true' to show only internal-labeled nodes
+        version_scope: 'latest' (default), 'latest_minor' or 'all'; applied
+            to the listed versions before paging (design §9, R2)
 
     Returns:
         Paged HTML table, streamed Excel download, or streamed JSON
     """
     output_format = validate_format(request.args.get("format"))
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args, default_internal_only=False)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
+    version_scope = scope.version_scope
     name = validate_search_term(request.args.get("name"))
     req = parse_pagination()
     service = get_falkordb_service()
@@ -112,21 +91,21 @@ def all_projects() -> Response | tuple[Response, int]:
             return Markup('<span class="policy-badge policy-badge-deprecated">Deprecated</span>')
         return ""
 
-    def _source_repo_cell(url: str | None) -> str | Markup:
-        if not url:
-            return ""
-        escaped_url = escape(url)
-        return Markup(f'<a href="{escaped_url}" target="_blank" rel="noopener">{escaped_url}</a>')
-
     def fetch_page(offset: int, limit: int) -> list[dict]:
         rows = service.get_all_projects(
-            limit=limit, offset=offset, internal_only=internal_only, name=name
+            limit=limit,
+            offset=offset,
+            internal_only=internal_only,
+            name=name,
+            version_scope=version_scope,
         )
         purls = [p["package_url"] for p in rows if p.get("package_url")]
         policy_map = service.get_policy_annotations_for_purls(purls) if purls else {}
         for p in rows:
             purl = p.get("package_url")
-            p["policy"] = policy_labels.get(policy_map[purl]) if purl and purl in policy_map else None
+            p["policy"] = (
+                policy_labels.get(policy_map[purl]) if purl and purl in policy_map else None
+            )
         return rows
 
     def to_cells(p: dict) -> list:
@@ -139,10 +118,10 @@ def all_projects() -> Response | tuple[Response, int]:
             _policy_badge(p.get("policy")),
             p.get("spdx_id") or "",
             (p.get("risk_category") or "").replace("_", " ").title(),
-            _source_repo_cell(p.get("source_repo_url")),
-            _trust_score_cell(p.get("direct_score")),
-            _trust_score_cell(p.get("effective_score")),
-            _confidence_badge(p.get("confidence")),
+            external_link(p.get("source_repo_url")),
+            trust_score_cell(p.get("direct_score")),
+            trust_score_cell(p.get("effective_score")),
+            confidence_badge(p.get("confidence")),
         ]
 
     def to_export_cells(p: dict) -> list:
@@ -163,7 +142,9 @@ def all_projects() -> Response | tuple[Response, int]:
 
     def _unique() -> int | None:
         try:
-            return int(service.count_unique_projects(internal_only, name=name))
+            return int(
+                service.count_unique_projects(internal_only, name=name, version_scope=version_scope)
+            )
         except (TypeError, ValueError):
             return None
 
@@ -172,6 +153,7 @@ def all_projects() -> Response | tuple[Response, int]:
         return {
             "Total Project Versions": total,
             "Unique Projects": total if unique is None else unique,
+            "Version Mode": scope.label,
         }
 
     def json_stats_builder(total: int) -> dict:
@@ -181,35 +163,71 @@ def all_projects() -> Response | tuple[Response, int]:
             "unique_projects": total if unique is None else unique,
         }
 
+    flags_complete = bool(service.version_flags_complete())
     return render_paged_report(
         req=req,
         output_format=output_format,
         fetch_page=fetch_page,
-        count=lambda: service.count_all_projects(internal_only, name=name),
+        count=lambda: service.count_all_projects(
+            internal_only, name=name, version_scope=version_scope
+        ),
         headers=[
-            "Project Name", "Version", "Group", "PURL", "Language", "Policy",
-            "License", "License Risk", "Source Repo", "Direct Score",
-            "Effective Score", "Confidence",
+            "Project Name",
+            "Version",
+            "Group",
+            "PURL",
+            "Language",
+            "Policy",
+            "License",
+            "License Risk",
+            "Source Repo",
+            "Direct Score",
+            "Effective Score",
+            "Confidence",
         ],
         to_cells=to_cells,
         to_export_cells=to_export_cells,
-        title=get_internal_title("Projects", internal_only),
+        title=f"{get_internal_title('Projects', internal_only)} ({scope.label.lower()})",
         base_url="/reports/projects",
-        params={"internal_only": internal_only, "name": name},
+        params={**scope.url_params(), "name": name},
         filename_stem="internal_projects" if internal_only else "all_projects",
         report_type="projects",
         schema_url="/schemas/projects",
         stats_builder=stats_builder,
         json_stats_builder=json_stats_builder,
-        json_meta={"filter": "internal_only" if internal_only else "all"},
+        json_meta={
+            "filter": "internal_only" if internal_only else "all",
+            **scope.meta(flags_complete),
+        },
         internal_only=internal_only,
-        extra_context={"show_name_search": True, "name_search": name},
+        extra_context={
+            "show_name_search": True,
+            "name_search": name,
+            "version_scope": version_scope,
+            "version_flags_complete": flags_complete,
+        },
     )
 
 
 # ------------------------------------------------------------------
 # Applications
 # ------------------------------------------------------------------
+
+
+#: ``version_mode`` values in the applications JSON export (kept for
+#: consumers of the pre-version_scope field).
+_VERSION_MODES = {"all": "all_versions", "latest": "latest_only", "latest_minor": "latest_minor"}
+
+
+def _latest_cell(app: dict) -> str:
+    """'Yes' / 'No (latest: x)' / '' for the applications Latest Release column."""
+    flag = app.get("is_latest")
+    if flag is None:
+        return ""
+    if flag:
+        return "Yes (approx.)" if app.get("latest_approximate") else "Yes"
+    latest = app.get("latest_version") or "?"
+    return f"No (latest: {latest})"
 
 
 @bp.route("/applications")
@@ -223,19 +241,23 @@ def all_applications() -> Response | tuple[Response, int]:
 
     Query Parameters:
         format: 'excel' or 'json' to download (default: html)
-        limit: Maximum number of results (default: 10000,
-            max: 100000)
-        internal_only: Set to 'true' to show only internal-labeled
-            nodes (default: false)
-        latest_only: Set to 'true' to show only the latest version
-            per application (default: false)
+        internal_only: 'true' (default) for internal-labeled nodes only;
+            'false' for all applications
+        version_scope: 'latest' (default), 'latest_minor' or 'all'; applied
+            in the query, before pagination (todo.md section 18)
+        latest_only: Legacy alias: 'true' = version_scope=latest,
+            'false' = version_scope=all. An explicit version_scope wins.
 
     Returns:
         HTML table, Excel download, or JSON
     """
     output_format = validate_format(request.args.get("format"))
-    internal_only = validate_boolean(request.args.get("internal_only"))
-    latest_only = validate_boolean(request.args.get("latest_only"))
+    scope = parse_scope_args(request.args, latest_only_alias=True)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
+    version_scope = scope.version_scope
+    latest_only = version_scope == "latest"
     name = validate_search_term(request.args.get("name"))
     req = parse_pagination()
     service = get_falkordb_service()
@@ -245,9 +267,9 @@ def all_applications() -> Response | tuple[Response, int]:
         return service.get_all_applications(
             limit=limit,
             internal_only=internal_only,
-            latest_only=latest_only,
             offset=offset,
             name=name,
+            version_scope=version_scope,
         )
 
     def to_cells(app: dict) -> list:
@@ -263,9 +285,10 @@ def all_applications() -> Response | tuple[Response, int]:
             "Yes" if app.get("is_internal") else "No",
             app.get("spdx_id") or "",
             (app.get("risk_category") or "").replace("_", " ").title(),
-            _trust_score_cell(app.get("direct_score")),
-            _trust_score_cell(app.get("effective_score")),
-            _confidence_badge(app.get("confidence")),
+            trust_score_cell(app.get("direct_score")),
+            trust_score_cell(app.get("effective_score")),
+            confidence_badge(app.get("confidence")),
+            _latest_cell(app),
         ]
 
     def to_export_cells(app: dict) -> list:
@@ -284,6 +307,7 @@ def all_applications() -> Response | tuple[Response, int]:
             app.get("direct_score"),
             app.get("effective_score"),
             app.get("confidence"),
+            _latest_cell(app),
         ]
 
     def _unique() -> int | None:
@@ -297,7 +321,7 @@ def all_applications() -> Response | tuple[Response, int]:
         return {
             "Total Application Versions": total,
             "Unique Applications": total if unique is None else unique,
-            "Version Mode": "Latest Only" if latest_only else "All Versions",
+            "Version Mode": scope.label,
         }
 
     def json_stats_builder(total: int) -> dict:
@@ -312,30 +336,47 @@ def all_applications() -> Response | tuple[Response, int]:
         title_parts.append("Internal")
     if latest_only:
         title_parts.append("Latest")
+    elif version_scope == "latest_minor":
+        title_parts.append("Latest-Minor")
     title_parts.append("Applications")
 
     stem_parts: list[str] = []
     if internal_only:
         stem_parts.append("internal")
-    if latest_only:
-        stem_parts.append("latest")
+    if version_scope != "all":
+        stem_parts.append(version_scope)
     stem_parts.append("applications")
+    flags_complete = bool(service.version_flags_complete())
 
     return render_paged_report(
         req=req,
         output_format=output_format,
         fetch_page=fetch_page,
-        count=lambda: service.count_all_applications(internal_only, latest_only, name=name),
+        count=lambda: service.count_all_applications(
+            internal_only, name=name, version_scope=version_scope
+        ),
         headers=[
-            "Project Name", "Version", "Group", "PURL", "Language", "Scan ID",
-            "Public ID", "Repo URL", "Is Internal", "License", "License Risk",
-            "Direct Score", "Effective Score", "Confidence",
+            "Project Name",
+            "Version",
+            "Group",
+            "PURL",
+            "Language",
+            "Scan ID",
+            "Public ID",
+            "Repo URL",
+            "Is Internal",
+            "License",
+            "License Risk",
+            "Direct Score",
+            "Effective Score",
+            "Confidence",
+            "Latest Release",
         ],
         to_cells=to_cells,
         to_export_cells=to_export_cells,
         title=" ".join(title_parts),
         base_url=base_url,
-        params={"internal_only": internal_only, "latest_only": latest_only, "name": name},
+        params={**scope.url_params(), "name": name},
         filename_stem="_".join(stem_parts),
         report_type="applications",
         schema_url="/schemas/applications",
@@ -343,22 +384,16 @@ def all_applications() -> Response | tuple[Response, int]:
         json_stats_builder=json_stats_builder,
         json_meta={
             "filter": "internal_only" if internal_only else "all",
-            "version_mode": "latest_only" if latest_only else "all_versions",
+            "version_mode": _VERSION_MODES[version_scope],
+            **scope.meta(flags_complete),
         },
-        extra_toggles=[
-            {
-                "name": "latest_only",
-                "label": "Latest Only",
-                "checked": latest_only,
-                "url": build_url_with_params(
-                    base_url,
-                    internal_only=internal_only,
-                    latest_only=not latest_only,
-                ),
-            },
-        ],
         internal_only=internal_only,
-        extra_context={"show_name_search": True, "name_search": name},
+        extra_context={
+            "show_name_search": True,
+            "name_search": name,
+            "version_scope": version_scope,
+            "version_flags_complete": flags_complete,
+        },
     )
 
 
@@ -430,8 +465,14 @@ def duplicate_nodes() -> Response | tuple[Response, int]:
         fetch_page=fetch_page,
         count=service.count_duplicate_version_nodes,
         headers=[
-            "Project Name", "Version", "Classification", "Distinct Coordinates",
-            "Total Nodes", "Max Nodes / Coordinate", "Groups", "PURLs",
+            "Project Name",
+            "Version",
+            "Classification",
+            "Distinct Coordinates",
+            "Total Nodes",
+            "Max Nodes / Coordinate",
+            "Groups",
+            "PURLs",
         ],
         to_cells=to_cells,
         title="Duplicate & Provenance-Split Version Nodes",
@@ -452,11 +493,18 @@ def duplicate_nodes() -> Response | tuple[Response, int]:
 
 @bp.route("/centrality")
 @auth_required
-def internal_centrality() -> Response:
-    """Report of centrality metrics for internal libraries.
+def internal_centrality() -> Response | tuple[Response, int]:
+    """Report of dependency centrality for internal projects.
+
+    Only dependency edges count, and neighbours are counted as distinct
+    projects (``FalkorDBService.get_internal_centrality``).
 
     Query Parameters:
         format: 'excel' or 'json' to download (default: html)
+        mode: 'latest' (default): each internal project's latest released
+            version. 'library': the library as a whole, across all its
+            versions, ignoring version numbers (maintainer decision
+            2026-12-30).
         sort_by: Field to sort by — 'inDegree' or 'outDegree'
             (default: inDegree)
         sort_order: Sort direction — 'asc' or 'desc'
@@ -464,10 +512,13 @@ def internal_centrality() -> Response:
         limit: Maximum number of results (default: 1000)
 
     Returns:
-        HTML table with drill-down links, Excel download,
-        or JSON
+        HTML table with drill-down links, Excel download, or JSON; 400 for an
+        unknown ``mode``.
     """
     output_format = validate_format(request.args.get("format"))
+    mode = (request.args.get("mode") or "latest").strip().lower()
+    if mode not in ("latest", "library"):
+        return jsonify({"error": "Invalid mode; use latest or library"}), 400
     sort_by = validate_sort_param(
         request.args.get("sort_by"),
         allowed=frozenset({"indegree", "outdegree", "project_name", "version_name"}),
@@ -486,34 +537,43 @@ def internal_centrality() -> Response:
         sort_by=sort_by,
         sort_order=sort_order,
         limit=limit,
+        mode=mode,
     )
-
-    total_libs = len(cd)
-    total_in = sum(d.get("inDegree", 0) for d in cd)
-    total_out = sum(d.get("outDegree", 0) for d in cd)
-    max_in = max(
-        (d.get("inDegree", 0) for d in cd),
-        default=0,
-    )
-    max_out = max(
-        (d.get("outDegree", 0) for d in cd),
-        default=0,
-    )
+    # Totals over every row, not just this page (query-limits audit row 19).
+    stats = service.get_internal_centrality_stats(mode=mode)
+    total_libs = stats["total"]
+    total_in = stats["total_in"]
+    total_out = stats["total_out"]
+    max_in = stats["max_in"]
+    max_out = stats["max_out"]
 
     if output_format == "excel":
-        _headers = ["Project Name", "Version", "In-Degree", "Out-Degree", "PURL"]
+        _headers = [
+            "Project Group",
+            "Project Name",
+            "Version" if mode == "latest" else "Latest Version",
+            "Versions",
+            "In-Degree (dependant projects)",
+            "Dependant Versions",
+            "Out-Degree (dependency libraries)",
+            "PURL",
+        ]
 
         def _rows():
             for item in cd:
                 yield [
+                    item.get("project_group", ""),
                     item.get("project_name", ""),
                     item.get("version_name", ""),
+                    item.get("versions", 0),
                     item.get("inDegree", 0),
+                    item.get("dependant_versions", 0),
                     item.get("outDegree", 0),
                     item.get("purl", ""),
                 ]
 
         summary_rows = [
+            ["Mode", mode],
             ["Total Internal Libraries", total_libs],
             ["Max In-Degree", max_in],
             ["Max Out-Degree", max_out],
@@ -527,7 +587,9 @@ def internal_centrality() -> Response:
         )
 
     if output_format == "json":
-        payload, fn = centrality_json(cd, total_libs, total_in, total_out, max_in, max_out)
+        payload, fn = centrality_json(
+            cd, total_libs, total_in, total_out, max_in, max_out, mode=mode
+        )
         meta = {k: v for k, v in payload.items() if k != "data"}
         return stream_json_response(meta, iter(cd), fn)
 
@@ -537,7 +599,8 @@ def internal_centrality() -> Response:
 
     def _sort_url(col: str, default_order: str) -> str:
         order = default_order if sort_by != col else opposite
-        return f"{base_url}?sort_by={col}&sort_order={order}&limit={limit}"
+        # nosemgrep: directly-returned-format-string -- not a route; a link built from literals, a validated sort order and an int
+        return f"{base_url}?mode={mode}&sort_by={col}&sort_order={order}&limit={limit}"
 
     sort_urls = {
         "inDegree": _sort_url("inDegree", "desc"),
@@ -546,8 +609,13 @@ def internal_centrality() -> Response:
         "version_name": _sort_url("version_name", "asc"),
     }
 
-    excel_url = f"{base_url}?format=excel&sort_by={sort_by}&sort_order={sort_order}&limit={limit}"
-    json_url = f"{base_url}?format=json&sort_by={sort_by}&sort_order={sort_order}&limit={limit}"
+    query = f"mode={mode}&sort_by={sort_by}&sort_order={sort_order}&limit={limit}"
+    excel_url = f"{base_url}?format=excel&{query}"
+    json_url = f"{base_url}?format=json&{query}"
+    mode_urls = {
+        m: f"{base_url}?mode={m}&sort_by={sort_by}&sort_order={sort_order}&limit={limit}"
+        for m in ("latest", "library")
+    }
 
     html = render_template(
         "centrality.html",
@@ -563,6 +631,8 @@ def internal_centrality() -> Response:
         sort_by=sort_by,
         sort_order=sort_order,
         sort_urls=sort_urls,
+        mode=mode,
+        mode_urls=mode_urls,
         excel_url=excel_url,
         json_url=json_url,
         schema_url="/schemas/centrality",
@@ -592,9 +662,7 @@ def source_repos() -> Response | tuple[Response, int]:
     service = get_falkordb_service()
 
     def fetch_page(offset: int, limit: int) -> list[dict]:
-        return service.get_all_source_repos(
-            internal_only=internal_only, limit=limit, offset=offset
-        )
+        return service.get_all_source_repos(internal_only=internal_only, limit=limit, offset=offset)
 
     def to_cells(r: dict) -> list:
         return [
@@ -638,7 +706,9 @@ def source_impact() -> Response | tuple[Response, int]:
     Query Parameters:
         repo_url: Source repository URL (required)
         format: html, excel, or json (default: html)
-        internal_only: Set to 'true' for internal-only (default: false)
+        internal_only: 'true' (default) for internal-only; 'false' for all
+        version_scope: 'latest' (default), 'latest_minor' or 'all'; applied in
+            the query to the consumers (end of each path)
         max_depth: Max traversal depth for dependants (default: 50)
 
     Returns:
@@ -649,7 +719,10 @@ def source_impact() -> Response | tuple[Response, int]:
         return jsonify({"error": "Missing or invalid repo_url parameter"}), 400
 
     output_format = validate_format(request.args.get("format"))
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args)
+    if not isinstance(scope, ScopeArgs):
+        return scope
+    internal_only = scope.internal_only
     max_depth = (
         validate_max_depth(
             request.args.get("max_depth", type=int),
@@ -663,23 +736,25 @@ def source_impact() -> Response | tuple[Response, int]:
         repo_url=repo_url,
         max_depth=max_depth,
         internal_only=internal_only,
+        version_scope=scope.version_scope,
     )
+    flags_complete = bool(service.version_flags_complete())
 
     if output_format == "excel":
-        buf = create_source_impact_excel(impact, repo_url)
+        buf = create_source_impact_excel(impact, repo_url, scope_meta=scope.meta(flags_complete))
         safe_name = repo_url.replace("/", "_").replace(":", "_")[:80]
         filename = f"{safe_name}_source_impact.xlsx"
         return excel_response(buf, filename)  # bounded per repo
 
     if output_format == "json":
-        data, fn = source_impact_json(impact, repo_url)
+        data, fn = source_impact_json(impact, repo_url, scope_meta=scope.meta(flags_complete))
         return build_json_response(data, fn)  # bounded per repo
 
     # HTML
     base_url = "/reports/source-impact"
     params = {
         "repo_url": repo_url,
-        "internal_only": "true" if internal_only else "false",
+        **scope.url_params(),
         "max_depth": str(max_depth),
     }
     excel_url = f"{base_url}?{urlencode({**params, 'format': 'excel'})}"
@@ -692,8 +767,11 @@ def source_impact() -> Response | tuple[Response, int]:
             title="Source Impact",
             repo_url=repo_url,
             packages=impact.get("packages", []),
+            affected_applications=impact.get("affected_applications", []),
             stats=impact.get("stats", {}),
             internal_only=internal_only,
+            version_scope=scope.version_scope,
+            version_flags_complete=flags_complete,
             graph_url=graph_url,
             excel_url=excel_url,
             json_url=json_url,
@@ -711,7 +789,9 @@ def source_impact_graph() -> Response | tuple[Response, int]:
     if not repo_url:
         return jsonify({"error": "Missing or invalid repo_url parameter"}), 400
 
-    internal_only = validate_boolean(request.args.get("internal_only"))
+    scope = parse_scope_args(request.args)
+    if not isinstance(scope, ScopeArgs):
+        return scope
     max_depth = (
         validate_max_depth(
             request.args.get("max_depth", type=int),
@@ -724,7 +804,8 @@ def source_impact_graph() -> Response | tuple[Response, int]:
     impact = service.get_source_repo_impact(
         repo_url=repo_url,
         max_depth=max_depth,
-        internal_only=internal_only,
+        internal_only=scope.internal_only,
+        version_scope=scope.version_scope,
     )
 
     graph_html = create_source_impact_graph(

@@ -1,0 +1,23 @@
+# Production profile for the sbom-graph chart.
+#
+# Layer it over the defaults:
+#   helm upgrade --install sbom-graph ./helm/charts/sbom-graph \
+#     -f ./helm/charts/sbom-graph/values-production.yaml [-f my-values.yaml]
+# or use `./deploy.sh --production`.  Later -f files and --set override it.
+#
+# values.yaml stays suitable for a laptop or minikube with nothing extra
+# installed; this file holds the settings production should not run without.
+
+falkordb:
+  tls:
+    enabled: true
+    requireClientAuth: true
+    # cert-manager issues and renews the FalkorDB certificates, so they never
+    # depend on a helm upgrade running inside the renewal window.  Requires
+    # cert-manager (cert-manager.io/v1 CRDs) in the cluster: the render fails
+    # with a clear message without it.  To sign with an existing CA-type
+    # issuer instead of the chart-created CA, set in your own values file:
+    #   falkordb.tls.certManager.issuerRef: {name: internal-ca, kind: ClusterIssuer}
+    # See GETTING_STARTED.md "Option D".
+    certManager:
+      enabled: true

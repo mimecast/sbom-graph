@@ -426,7 +426,9 @@ def create_multi_layout_visualization(
     if _truncated:
         logger.warning(
             "Multi-layout graph for %s truncated at %d nodes (%d dropped)",
-            root_id, MAX_VIZ_NODES, _dropped,
+            root_id,
+            MAX_VIZ_NODES,
+            _dropped,
         )
 
     # Build node data dictionary

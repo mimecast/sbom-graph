@@ -124,10 +124,17 @@ class TestUploadCycloneDX:
         assert call_kwargs["source"] == "api_upload"
         assert "record_id" in call_kwargs
         assert call_kwargs["document_hash"]
-        mock_persistence.link_version_to_sbom_record.assert_called_once_with(
-            "pkg:maven/com.example/app@1.0.0",
+        # Requirement moved (review M1, decision F1, 2026-12-31): the record is
+        # linked by the whole identity, not the purl alone, which also linked
+        # another group's package version with the same purl.
+        mock_persistence.link_version_to_sbom_record_by_name.assert_called_once_with(
+            "app",
+            "com.example",
+            "1.0.0",
             call_kwargs["record_id"],
+            package_url="pkg:maven/com.example/app@1.0.0",
         )
+        mock_persistence.link_version_to_sbom_record.assert_not_called()
 
     def test_with_optional_params(self, client):
         """Custom app_id, public_app_id, and project_url are forwarded to the processor."""
@@ -539,3 +546,17 @@ class TestUploadSbomAutoDetect:
         assert response.status_code == 400
         data = response.get_json()
         assert "detect" in data["error"].lower() or "format" in data["error"].lower()
+
+
+def test_version_less_component_is_linked_to_the_record() -> None:
+    """Review L2: a component without a version is linked too (name IS NULL)."""
+    from sbom_graph_api.routes.ingest import _link_versions_to_sbom_record
+
+    proj, ver = MagicMock(), MagicMock()
+    proj.name, proj.group, proj.purl = "nover", None, None
+    ver.version = None
+    persistence = MagicMock()
+    _link_versions_to_sbom_record(persistence, {"x": (proj, ver)}, "rec-1")
+    persistence.link_version_to_sbom_record_by_name.assert_called_once_with(
+        "nover", None, None, "rec-1", package_url=None
+    )

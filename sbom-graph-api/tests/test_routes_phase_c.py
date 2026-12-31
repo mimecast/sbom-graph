@@ -22,9 +22,7 @@ class TestPackageLicenses:
             "sbom_graph_api.routes.api_v1.get_falkordb_service",
             return_value=mock_service,
         ):
-            resp = client.get(
-                "/api/v1/package/pkg:maven/org/lib@1.0/licenses"
-            )
+            resp = client.get("/api/v1/package/pkg:maven/org/lib@1.0/licenses")
 
         assert resp.status_code == 200
         data = resp.get_json()
@@ -53,9 +51,7 @@ class TestPackageTrustCheck:
             "sbom_graph_api.routes.api_v1.get_falkordb_service",
             return_value=mock_service,
         ):
-            resp = client.get(
-                "/api/v1/package/pkg:maven/org/lib@1.0/trust-check"
-            )
+            resp = client.get("/api/v1/package/pkg:maven/org/lib@1.0/trust-check")
 
         assert resp.status_code == 200
         data = resp.get_json()
@@ -75,9 +71,7 @@ class TestPackageTrustCheck:
             "sbom_graph_api.routes.api_v1.get_falkordb_service",
             return_value=mock_service,
         ):
-            resp = client.get(
-                "/api/v1/package/pkg:maven/org/lib@1.0/trust-check"
-            )
+            resp = client.get("/api/v1/package/pkg:maven/org/lib@1.0/trust-check")
 
         assert resp.status_code == 200
         data = resp.get_json()
@@ -102,9 +96,7 @@ class TestSupplyChainRisk:
             "sbom_graph_api.routes.api_v1.get_falkordb_service",
             return_value=mock_service,
         ):
-            resp = client.get(
-                "/api/v1/application/pkg:maven/org/app@1.0/supply-chain-risk"
-            )
+            resp = client.get("/api/v1/application/pkg:maven/org/app@1.0/supply-chain-risk")
 
         assert resp.status_code == 200
         data = resp.get_json()
@@ -113,9 +105,7 @@ class TestSupplyChainRisk:
 
     def test_invalid_purl_returns_400(self, client) -> None:
         """Invalid purl returns 400."""
-        resp = client.get(
-            "/api/v1/application/not-a-purl/supply-chain-risk"
-        )
+        resp = client.get("/api/v1/application/not-a-purl/supply-chain-risk")
         assert resp.status_code == 400
 
     def test_error_in_risk_returns_404(self, client) -> None:
@@ -129,9 +119,7 @@ class TestSupplyChainRisk:
             "sbom_graph_api.routes.api_v1.get_falkordb_service",
             return_value=mock_service,
         ):
-            resp = client.get(
-                "/api/v1/application/pkg:maven/org/missing@1.0/supply-chain-risk"
-            )
+            resp = client.get("/api/v1/application/pkg:maven/org/missing@1.0/supply-chain-risk")
 
         assert resp.status_code == 404
 
@@ -197,7 +185,10 @@ class TestRemediationPriorities:
         ):
             client.get("/api/v1/analysis/remediation-priorities?limit=50")
 
-        mock_service.get_remediation_priorities.assert_called_once_with(limit=50)
+        # Requirement change 2026-12-30 (todo.md section 18): scope defaults are passed on.
+        mock_service.get_remediation_priorities.assert_called_once_with(
+            limit=50, internal_only=True, version_scope="latest"
+        )
 
 
 class TestRiskPropagationImpact:
@@ -522,12 +513,33 @@ class TestTrustScoresReport:
         """Low/medium/high scores render correct CSS classes."""
         mock_service = MagicMock()
         mock_service.get_all_trust_scores_for_report.return_value = [
-            {"purl": "p1", "project_name": "low", "version": "1", "direct_score": 2.0,
-             "effective_score": 2.0, "confidence": 0.3, "sources_used": []},
-            {"purl": "p2", "project_name": "med", "version": "1", "direct_score": 5.0,
-             "effective_score": 5.0, "confidence": None, "sources_used": ["osv"]},
-            {"purl": "p3", "project_name": "high", "version": "1", "direct_score": 8.0,
-             "effective_score": 8.0, "confidence": 0.9, "sources_used": ["all"]},
+            {
+                "purl": "p1",
+                "project_name": "low",
+                "version": "1",
+                "direct_score": 2.0,
+                "effective_score": 2.0,
+                "confidence": 0.3,
+                "sources_used": [],
+            },
+            {
+                "purl": "p2",
+                "project_name": "med",
+                "version": "1",
+                "direct_score": 5.0,
+                "effective_score": 5.0,
+                "confidence": None,
+                "sources_used": ["osv"],
+            },
+            {
+                "purl": "p3",
+                "project_name": "high",
+                "version": "1",
+                "direct_score": 8.0,
+                "effective_score": 8.0,
+                "confidence": 0.9,
+                "sources_used": ["all"],
+            },
         ]
 
         with patch(

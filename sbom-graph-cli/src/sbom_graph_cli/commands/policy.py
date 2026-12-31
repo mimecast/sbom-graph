@@ -19,7 +19,8 @@ def policy() -> None:
 @policy.command("annotate")
 @click.argument("purl", type=str)
 @click.option(
-    "--type", "annotation_type",
+    "--type",
+    "annotation_type",
     type=click.Choice(["bad", "good", "hold"]),
     required=True,
     help="Policy annotation type: bad (banned), good (approved), hold (deprecated).",
@@ -43,9 +44,7 @@ def annotate(
     """
     if not purl.startswith("pkg:"):
         click.echo(
-            click.style(
-                "PURL must start with 'pkg:'", fg="red"
-            ),
+            click.style("PURL must start with 'pkg:'", fg="red"),
             err=True,
         )
         sys.exit(2)

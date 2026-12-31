@@ -1,0 +1,185 @@
+{
+ "_comment": "Hand-made fixture: written by hand from knowledge of the real release history, in the shape of a deps.dev v3 GetPackage response. It is NOT a network capture; the list is abridged and publish dates are approximate.",
+ "packageKey": {
+  "system": "MAVEN",
+  "name": "org.springframework:spring-core"
+ },
+ "versions": [
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "5.2.9.RELEASE"
+   },
+   "publishedAt": "2020-09-15T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "5.2.10.RELEASE"
+   },
+   "publishedAt": "2020-10-27T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "5.3.0-M1"
+   },
+   "publishedAt": "2020-06-10T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "5.3.0-RC1"
+   },
+   "publishedAt": "2020-09-16T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "5.3.0"
+   },
+   "publishedAt": "2020-10-27T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "5.3.39"
+   },
+   "publishedAt": "2024-08-14T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.0.0-M1"
+   },
+   "publishedAt": "2021-12-16T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.0.0-RC1"
+   },
+   "publishedAt": "2022-10-12T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.0.0"
+   },
+   "publishedAt": "2022-11-16T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.0.23"
+   },
+   "publishedAt": "2024-08-14T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.1.0-M1"
+   },
+   "publishedAt": "2023-06-15T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.1.0"
+   },
+   "publishedAt": "2023-11-16T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.1.15"
+   },
+   "publishedAt": "2024-11-14T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.2.0-RC1"
+   },
+   "publishedAt": "2024-09-12T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.2.0"
+   },
+   "publishedAt": "2024-11-14T08:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "MAVEN",
+    "name": "org.springframework:spring-core",
+    "version": "6.2.1"
+   },
+   "publishedAt": "2024-12-12T08:00:00Z",
+   "isDefault": true,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  }
+ ]
+}

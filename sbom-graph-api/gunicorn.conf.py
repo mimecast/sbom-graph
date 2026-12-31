@@ -49,6 +49,12 @@ if tls_enabled and cert_file and key_file:
 # Logging
 accesslog = os.environ.get("GUNICORN_ACCESS_LOG", "-")  # stdout
 errorlog = os.environ.get("GUNICORN_ERROR_LOG", "-")  # stderr
+# gunicorn's default access-log format plus the request ID the app sets in the
+# X-Request-ID response header, so an access-log line, the application's log
+# lines and the ID shown to the user in an error all match.
+access_log_format = (
+    '%(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s "%(f)s" "%(a)s" request_id=%({x-request-id}o)s'
+)
 loglevel = os.environ.get("GUNICORN_LOG_LEVEL", "info")
 
 # Process naming

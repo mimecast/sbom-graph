@@ -21,6 +21,7 @@ from typing import Any
 
 import httpx
 
+from . import outbound
 from .base import Certifier, Finding, FindingKind
 
 logger = logging.getLogger(__name__)
@@ -88,7 +89,19 @@ class OSSIndexCertifier(Certifier):
 
 
 def enrich_batch(purls: list[str], *, client: httpx.Client) -> list[Finding]:
-    """Query OSS Index for a batch of PURLs (max 128)."""
+    """Query OSS Index for a batch of PURLs (max 128).
+
+    Internal purls are dropped first (:func:`.outbound.refuses_internal`);
+    a batch with none left sends nothing. The dropped purls are counted in
+    the log, never named.
+    """
+    allowed = [p for p in purls if not outbound.refuses_internal(p)]
+    if len(allowed) < len(purls):
+        logger.info(
+            "OSS Index: %d internal package(s) left out of the batch",
+            len(purls) - len(allowed),
+        )
+    purls = allowed
     if not purls:
         return []
 

@@ -16,9 +16,10 @@ import logging
 import os
 
 import httpx
-
 from sbom_graph_model import Persistence
 from sbom_graph_model.k8s_service_host import resolve_k8s_service_link_host
+
+from .bounded_http import bounded_client
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,8 @@ def create_persistence() -> Persistence:
     host = resolve_k8s_service_link_host(_host_raw)
     port = int(os.environ.get("FALKORDB_PORT", "6379"))
     graph_name = os.environ.get("FALKORDB_GRAPH_NAME", "acme-corp")
+    # Per-component Redis ACL user; empty means ``default`` (local development).
+    username = os.environ.get("FALKORDB_USERNAME", "") or None
     password = os.environ.get("FALKORDB_PASSWORD", "")
     ssl = os.environ.get("FALKORDB_SSL", "false").lower() == "true"
     ssl_ca_certs = os.environ.get("FALKORDB_CACERTS") or None
@@ -75,6 +78,7 @@ def create_persistence() -> Persistence:
         port=port,
         graph_name=graph_name,
         password=password,
+        username=username,
         ssl=ssl,
         ssl_ca_certs=ssl_ca_certs,
         ssl_certfile=ssl_certfile,
@@ -83,13 +87,49 @@ def create_persistence() -> Persistence:
     )
 
 
+def apply_internal_prefix_overlay(persistence: Persistence) -> bool:
+    """Merge the admin internal-prefix overlay into ``persistence``'s rules.
+
+    The API's synchronous ingest path has always merged ``INTERNAL_PREFIXES``
+    with the overlay an admin stores in the graph (``SbomGraphConfig``); the
+    worker used the environment only, so packages internal only by the
+    overlay were ingested as external, given an ``upstream_key`` and so
+    eligible to be sent to deps.dev (threat model L7). The overlay is read
+    again on every call because an admin can change it at any time and the
+    per-process :class:`Persistence` lives for the worker's lifetime.
+
+    Returns:
+        ``True`` when the overlay was read and merged (or is empty);
+        ``False`` when it could not be read or parsed, in which case the
+        environment rules alone are kept and the caller decides whether that
+        is safe (the deps.dev refresh then sends nothing external).
+    """
+    env_csv = os.environ.get("INTERNAL_PREFIXES", "") or ""
+    base = Persistence.parse_internal_prefixes(env_csv.strip())
+    try:
+        persistence.reload_internal_prefixes_from_env_and_overlay(env_csv)
+    except ValueError:
+        logger.warning(
+            "Stored internal-prefix overlay is malformed; using INTERNAL_PREFIXES only"
+        )
+        persistence.internal_prefixes = list(base)
+        return False
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception(
+            "Could not read the internal-prefix overlay; using INTERNAL_PREFIXES only"
+        )
+        persistence.internal_prefixes = list(base)
+        return False
+    return True
+
+
 def get_persistence() -> Persistence:
     """Return the per-process cached :class:`Persistence` instance.
 
     Falls back to :func:`create_persistence` if called outside a Celery
     worker (e.g. during tests or in the beat scheduler).
     """
-    global _process_persistence  # noqa: PLW0603  # pylint: disable=global-statement
+    global _process_persistence  # pylint: disable=global-statement
     if _process_persistence is None:
         logger.debug("No cached Persistence found; creating a new instance")
         _process_persistence = create_persistence()
@@ -100,12 +140,14 @@ def get_http_client() -> httpx.Client:
     """Return the per-process cached :class:`httpx.Client`.
 
     Connection pooling across certifier calls avoids repeated TCP/TLS
-    handshakes when enriching thousands of packages.
+    handshakes when enriching thousands of packages. Every response body is
+    read under :data:`.bounded_http.MAX_BODY_BYTES`, gzip inflated in
+    bounded steps (:func:`.bounded_http.bounded_client`).
     """
-    global _process_http_client  # noqa: PLW0603  # pylint: disable=global-statement
+    global _process_http_client  # pylint: disable=global-statement
     if _process_http_client is None:
         logger.debug("No cached httpx.Client found; creating a new instance")
-        _process_http_client = httpx.Client(timeout=_HTTP_TIMEOUT)
+        _process_http_client = bounded_client(timeout=_HTTP_TIMEOUT)
     return _process_http_client
 
 
@@ -114,12 +156,20 @@ def _on_worker_process_init(**_kwargs: object) -> None:
 
     Creates a :class:`Persistence` instance and an :class:`httpx.Client`
     for this worker child process immediately after the fork, so they
-    are ready before the first task runs.
+    are ready before the first task runs, and creates the graph indexes
+    (:meth:`Persistence.create_indexes`, idempotent). Nothing else creates
+    them in production. A failure there is logged and does not stop the
+    worker: the indexes affect query speed, not correctness, and the next
+    process start tries again.
     """
-    global _process_persistence, _process_http_client  # noqa: PLW0603  # pylint: disable=global-statement
+    global _process_persistence, _process_http_client  # pylint: disable=global-statement
     logger.info("Initialising per-process connections (pid=%d)", os.getpid())
     _process_persistence = create_persistence()
-    _process_http_client = httpx.Client(timeout=_HTTP_TIMEOUT)
+    _process_http_client = bounded_client(timeout=_HTTP_TIMEOUT)
+    try:
+        _process_persistence.create_indexes()
+    except Exception:  # pylint: disable=broad-exception-caught
+        logger.exception("Could not create the graph indexes at worker start")
 
 
 def _on_worker_process_shutdown(**_kwargs: object) -> None:
@@ -129,7 +179,7 @@ def _on_worker_process_shutdown(**_kwargs: object) -> None:
     child is recycled (e.g. via ``--max-tasks-per-child``) or shut down, so
     sockets/connections are drained cleanly instead of being abandoned.
     """
-    global _process_persistence, _process_http_client  # noqa: PLW0603  # pylint: disable=global-statement
+    global _process_persistence, _process_http_client  # pylint: disable=global-statement
     logger.info("Closing per-process connections (pid=%d)", os.getpid())
     if _process_http_client is not None:
         _process_http_client.close()
@@ -141,7 +191,7 @@ def _on_worker_process_shutdown(**_kwargs: object) -> None:
 
 def _reset_persistence() -> None:
     """Clear the cached instances (for testing only)."""
-    global _process_persistence, _process_http_client  # noqa: PLW0603  # pylint: disable=global-statement
+    global _process_persistence, _process_http_client  # pylint: disable=global-statement
     _process_persistence = None
     if _process_http_client is not None:
         _process_http_client.close()

@@ -44,7 +44,7 @@ uv sync
 ```bash
 export FALKORDB_HOST=localhost
 export FALKORDB_PORT=6379
-export FALKORDB_GRAPH_NAME=acme_corp
+export FALKORDB_GRAPH_NAME=acme-corp
 export FLASK_DEBUG=true
 ```
 
@@ -145,6 +145,7 @@ gunicorn \
 
 | Endpoint | Description |
 |----------|-------------|
+| `GET /visualizations/assets/vis-network.min.js` | The vis-network library bundled with pyvis, served from this origin for the hand-written vis pages (the CSP allows scripts from `'self'` only) |
 | `GET /visualizations/kpartite/{project_name}/{version}` | K-partite visualization of transitive dependencies |
 | `GET /visualizations/kpartite/purl/<path:purl>` | Same as above, using Package URL (purl) instead of project/version |
 | `GET /visualizations/bipartite/{project_name}` | Bi-partite graph of project versions and dependants |
@@ -210,7 +211,8 @@ All report endpoints support multiple output formats via the `format` query para
 | `GET /reports/applications` | Table view of all applications with versions |
 | `GET /reports/vulnerabilities` | All vulnerabilities ordered by severity |
 | `GET /reports/vulnerability-dependants/{defect_id}` | Dependants affected by a vulnerability |
-| `GET /reports/centrality` | Centrality metrics (inDegree/outDegree) for internal libraries |
+| `GET /reports/centrality` | Dependency centrality for internal projects: `mode=latest` (default) for each project's latest release, `mode=library` for the library across all its versions. Counts distinct dependant projects and dependency libraries over dependency edges only |
+| `GET /reports/dependency-freshness` | Is the latest release of each internal project (applications and internal libraries) on the upstream latest of each direct dependency? Default `scope=latest` (or `latest_minor`): one row per consumer release and direct dependency version with the latest version deps.dev reports (the latest ingested release for internal libraries), status (`unknown`, `deprecated`, `on_latest` only on equality, `ahead`, `behind`), gap, releases and days behind, flags (`multiple_versions`, `direct_approximate`), plus a paged per-library summary (`summary_page`) and totals. Filters: `consumer_type` (`any`, `application`), `library` (glob), `status`, `gap`. Data older than 3 × `UPSTREAM_LATEST_TTL` (default 86400 s) is `unknown`; no upstream version is shown for a version not listed upstream. JSON `dependency-freshness-v2`; exports stream every row in node-id order. `scope=all` is the earlier fleet view per library (group and name), over dependency edges, with `internal_only` (both ends internal, default false). Limitations: "direct" is approximate for SBOMs without a dependency graph, internal libraries count only ingested releases. The latest scopes read rows the enrichment worker precomputes every `FRESHNESS_ROWS_INTERVAL` (600 s), so graph changes appear after its next run; staleness and days behind are still computed per request, and the page and JSON (`precomputed.computed_at`) say when the rows were computed. With no precomputed rows, rows older than `FRESHNESS_PRECOMPUTED_MAX_AGE` (default 21600 s; `0` turns them off) or built for another internal label, the report runs the live query and says why (`precomputed.live_reason`). An export that is still streaming when its rows are replaced twice (about 10 minutes at the defaults) fails rather than ending early; retry it. Design: `docs/design/dependency-freshness-upstream.md` (§15 for the precomputed rows) |
 | `GET /reports/snapshots` | Applications with SNAPSHOT dependencies |
 | `GET /reports/self-dependencies` | Nodes that depend on themselves |
 | `GET /reports/multi-version-deps/{project_name}` | All versions of a library and who uses each (version adoption) |
@@ -223,7 +225,7 @@ All report endpoints support multiple output formats via the `format` query para
 | `GET /reports/multi-version-deps/purl/<path:purl>` | Library version adoption, using purl |
 | `GET /reports/multi-version-sources/purl/<path:purl>` | Diamond dependency conflicts, using purl |
 | `GET /reports/trust-score-heatmap` | Color-coded trust score grid |
-| `GET /reports/risk-propagation-graph` | vis.js network graph showing risk propagation |
+| `GET /reports/risk-propagation-graph` | vis.js network graph showing risk propagation (vis-network served locally; node text is never rendered as HTML) |
 | `GET /reports/application-risk-dashboard` | Per-application risk summaries |
 | `GET /reports/risk-path-explorer/<path:purl>` | Drill-down into dependency chains contributing to risk |
 | `GET /reports/risk-outliers` | Packages with low effective scores and many dependants |
@@ -241,12 +243,88 @@ For `/reports/version-dependencies/{project_name}/{version}`:
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `format` | Output format - `html`, `excel`, or `json` | `html` |
-| `limit` | Maximum number of results (for `/reports/projects` and `/reports/applications`) | `10000` |
-| `internal_only` | Set to `true` for internal-labeled nodes only | `false` |
+| `limit` | Maximum number of results (for `/reports/centrality`); 1 to 5,000, which keeps it below FalkorDB's result-set cap | `1000` |
+| `internal_only` | Internal-labeled nodes only. `true` by default on the version-scoped endpoints below; pass `internal_only=false` there to include external projects | `false` (`true` on version-scoped endpoints) |
+| `version_scope` | Version-scoped endpoints only: `latest` (each project's latest release), `latest_minor` (latest of each `major.minor` line) or `all`; anything else is a 400 | `latest` |
 | `project_group` | For project_name disambiguation when multiple versions share the same name (e.g., `com.acme`) | (none) |
-| `latest_only` | For `/reports/applications`: show only the latest version per application | `false` |
+| `latest_only` | For `/reports/applications`: alias kept for old links (`true` = `version_scope=latest`, `false` = `all`); an explicit `version_scope` wins | (alias) |
 | `max_depth` | Maximum traversal depth (for multi-version and dependants reports) | `50` |
 | `longest_only` | For dependants report: show only longest paths (for vulnerability prioritization) | `true` |
+
+#### Version scope: latest release, latest minor, all versions
+
+The version-scoped endpoints answer "is the release we ship now affected?" by
+default: `version_scope=latest` and `internal_only=true`, which is also the
+cheapest query. They are `/reports/applications`, `/reports/vulnerabilities`,
+`/reports/vulnerability-dependants`, `/reports/incident-response` (and
+`/graph`), `/reports/dependants`, `/reports/source-impact` (and `/graph`),
+`/reports/cve-impact/{defect_id}`, and in `/api/v1`:
+`vulnerability/{defect_id}/impact`, `package/{purl}/dependants`, `blast-radius/{purl}`,
+`patch-plan/{defect_id}`, `source/vulnerabilities` and
+`analysis/remediation-priorities`. `package/{purl}/vulns` and
+`POST patch-plan/evaluate` only add annotations (`latest_version`,
+`latest_status`, `target_is_latest`); their defaults are unchanged.
+
+- **Latest release** is the highest SemVer version of a project
+  (`project_group` + `project_name`) over all of its ingested versions,
+  application or not, ignoring pre-releases unless the project has only
+  pre-releases. A higher version ingested under a project's name becomes its
+  latest. Projects with any non-SemVer version are ordered by
+  SBOM ingest time instead and flagged `latest_approximate`.
+- **Latest minor** is the latest release of each `major.minor` line.
+- The flags (`is_latest`, `is_latest_minor`, `latest_version`,
+  `latest_approximate`) are stored on Version nodes, recomputed for the
+  affected projects on every ingest, and reconciled by the
+  `refresh-version-flags` Celery beat task (daily by default,
+  `VERSION_FLAGS_REFRESH_INTERVAL` seconds; `VERSION_FLAGS_REFRESH_ENABLED=false`
+  turns it off). Until the first full run, unflagged versions count as in
+  scope and the page shows a warning (`version_flags_complete: false`).
+- Traversals still walk every version, because a latest application can
+  depend on an old library version; the scope chooses which reached versions
+  are listed.
+- **Vulnerability lists** (`/reports/vulnerabilities`,
+  `/api/v1/source/vulnerabilities`) apply the scope to the **applications
+  that consume** an affected version, directly or transitively. By default a
+  CVE is listed when the latest release of an internal application still
+  ships an affected version, even an old or external one, or when the
+  latest release of an internal project depends directly (one edge) on an
+  affected version (`direct_dependants`, `direct_dependants_min_count`,
+  `direct_status`; counts `latest_internal_direct_count` and so on, exact
+  after every ingest and backfill). Rows name up to
+  five consuming applications (`consuming_apps`,
+  `consuming_apps_min_count`, which is a lower bound) and carry
+  `consumer_status`. The counts behind this (`latest_internal_app_count`
+  and so on) are precomputed on Version nodes: exactly by the daily backfill,
+  and after each ingest by a refresh that can raise counts but never lowers
+  them (`consumers_approximate: true` until the backfill). With
+  `version_scope=all`, `internal_only=true` means "consumed by any internal
+  application"; `internal_only=false&version_scope=all` lists every CVE.
+  Run the backfill on FalkorDB v4.24.1 or later (8.9 s against 0.8 s on
+  v4.18.11 for 12,000 versions).
+- Walks also cross external packages: `internal_only` filters only the
+  listed dependants.
+- **CVE impact** (`/reports/cve-impact/{defect_id}`, HTML / Excel / JSON, and
+  `/api/v1/vulnerability/{defect_id}/impact`): for one CVE, the direct
+  dependants and the affected applications, filtered to the latest (or
+  latest-minor) release of each, with one example path per application.
+  Paths may pass through older versions; only the reported endpoint is
+  filtered. The walk is bounded (`max_depth`, default 25, and 20,000 nodes);
+  a cut-off sets `stats.truncated` and makes statuses unknown. CLI:
+  `sbom-graph query cve-impact <defect_id>`.
+- **Project and application views** (`/reports/projects`,
+  `/reports/application-risk-dashboard`, `/reports/snapshots`,
+  `/reports/unreleased-in-prod`, and the dependants in
+  `/reports/multi-version-deps/{project}` and `/reports/bipartite/{project}`)
+  also list the latest version by default; their `internal_only` default
+  (`false`) is unchanged.
+- Rows carry `latest_status`: **Vulnerable in latest release**,
+  **Patched in latest release** (only older releases are affected) or
+  unknown. "Patched in latest release" says nothing about what is deployed.
+- Every response records the scope: titles and the selector in HTML,
+  `version_scope` / `internal_only` / `version_flags_complete` in JSON, and
+  the Summary sheet in Excel.
+
+Design: [`docs/design/version-scope-filtering.md`](../docs/design/version-scope-filtering.md).
 
 ### JSON Schema Endpoints
 
@@ -281,7 +359,6 @@ All JSON outputs conform to documented JSON Schema specifications. Schemas are a
 |-------------|-------------|-------------------|
 | `sbom-upload` | SBOM upload envelope (CycloneDX/SPDX) | `POST /ingest/cyclonedx`, `/ingest/spdx`, `/ingest/sbom` |
 | `vex-upload` | OpenVEX document upload | `POST /ingest/vex` |
-| `enrichment-request` | On-demand enrichment trigger | `POST /api/v1/enrich/vulnerabilities` |
 | `policy-annotation` | Policy annotation creation | `POST /api/v1/policy/annotate` |
 | `contact-create` | Point of contact creation | `POST /api/v1/contacts` |
 
@@ -415,11 +492,11 @@ All programmatic API v1 endpoints require JWT authentication and return a consis
 | `GET /api/v1/package/<path:purl>/vex` | VEX statements for a package |
 | `GET /api/v1/package/<path:purl>/dependencies` | Paginated dependency tree (`max_depth`, `offset`, `limit`) |
 | `GET /api/v1/package/<path:purl>/dependants` | Paginated reverse dependency tree (`max_depth`, `offset`, `limit`) |
-| `GET /api/v1/package/<path:purl>/policy` | Policy check result for CI/CD gate |
+| `GET /api/v1/package/<path:purl>/policy` | Policy check result for CI/CD gate; expired annotations are listed with `expired: true` and do not count |
 | **Trust score** | |
 | `GET /api/v1/package/<path:purl>/trust-score` | Trust score breakdown for a package |
 | `GET /api/v1/package/<path:purl>/trust-score/risk-path` | Risk propagation path for a package |
-| `GET /api/v1/package/<path:purl>/trust-check` | CI/CD gate: pass/fail against minimum effective score and confidence thresholds |
+| `GET /api/v1/package/<path:purl>/trust-check` | CI/CD gate: pass/fail against minimum effective score, confidence and weakest-path (`min_path_score`, default 4.0; 0 turns it off) thresholds. The effective score averages dependencies, so the weakest-path check is what catches one very weak dependency among healthy ones. Internal packages are not scored by external services: they get `"internal": true` and fail unless `allow_internal=true`; if the internal rules cannot be read the package fails regardless |
 | `GET /api/v1/application/<path:purl>/supply-chain-risk` | Supply-chain risk summary for an application |
 | **Analysis** | |
 | `GET /api/v1/analysis/critical-dependencies` | Critical dependencies sorted by `fan_in` or `trust_score` |
@@ -428,7 +505,7 @@ All programmatic API v1 endpoints require JWT authentication and return a consis
 | `GET /api/v1/analysis/remediation-priorities` | Packages ranked by remediation leverage (applications improved per upgrade) |
 | `GET /api/v1/analysis/risk-propagation-impact` | What-if simulation: impact of a score change on downstream apps |
 | **Source repository** | |
-| `GET /api/v1/source/packages` | Packages from a source repository URL |
+| `GET /api/v1/source/packages` | Package versions built from a source repository URL; `version_scope=all` (default), `latest` or `latest_minor` |
 | `GET /api/v1/source/vulnerabilities` | Vulnerabilities from a source repository URL |
 | **Incident response** | |
 | `GET /api/v1/blast-radius/<path:purl>` | Blast radius visualization for a compromised package |
@@ -443,8 +520,16 @@ The following `POST` endpoints also validate request bodies against JSON Schema:
 
 | Endpoint | Schema | Description |
 |----------|--------|-------------|
-| `POST /api/v1/enrich/vulnerabilities` | `enrichment-request` | Trigger on-demand vulnerability enrichment |
-| `POST /api/v1/policy/annotate` | `policy-annotation` | Create a policy annotation (bad/good/hold) |
+| `POST /api/v1/policy/annotate` | `policy-annotation` | Create a policy annotation (bad/good/hold); `created_by` is the signed-in user; optional `expires_at` must be a future ISO 8601 date-time with a time zone |
+
+`DELETE /api/v1/policy/annotate/<id>` deletes an annotation only for its
+creator or an admin; anyone else gets `403`. Annotations created through
+the API before this rule existed record `created_by: "api"`, so only an
+admin can delete them. Deletion is a soft delete: the node is relabelled
+`DeletedPolicyAnnotation` (edge `HAD_POLICY`) with `deleted_by` and
+`deleted_at`, so the policy gate and every report ignore it, but the record
+of what it said and who removed it is kept. Creates, deletes and refused
+deletes are written to the `sbom_graph_api.audit` logger.
 | `POST /api/v1/contacts` | `contact-create` | Create a point of contact for a package |
 
 ### Health Endpoints
@@ -462,10 +547,34 @@ The application is configured via environment variables:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `FLASK_HOST` | Host to bind to | `0.0.0.0` |
+| `FLASK_HOST` | Host the development server binds to (production uses gunicorn). With `FLASK_DEBUG=true` it must be a loopback address. | `127.0.0.1` |
 | `FLASK_PORT` | Port to listen on | `8080` |
 | `FLASK_DEBUG` | Enable debug mode | `false` |
 | `FLASK_SECRET_KEY` | Secret key for sessions | `dev-secret-key-change-in-production` |
+
+### Logging and request IDs
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `LOG_LEVEL` | Level of the stderr handler the app installs when nothing else has configured logging (as under gunicorn). One of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`; an invalid value logs a warning and falls back to `INFO`. | `INFO` |
+
+Every log record, from every library, passes through secret redaction
+(`sbom_graph_model.log_redaction`). Passwords, tokens, JWTs, API keys, private
+keys, cookies, `Authorization` headers and credentials in URLs are replaced
+with `[REDACTED]` before any handler sees them.
+
+Each request gets an ID. A client may send `X-Request-ID` (8–64 characters
+from `A-Z a-z 0-9 . _ -`); anything else is replaced with a generated ID. The
+ID is returned in the `X-Request-ID` response header and appears as
+`request_id=` in the application log and the gunicorn access log. An
+unexpected error returns a fixed message with the ID, never exception detail:
+
+```json
+{"error": "Internal server error", "request_id": "3f2b9c..."}
+```
+
+Quote the ID when reporting a problem: it finds the matching log lines,
+including the traceback.
 
 ### FalkorDB Configuration
 
@@ -474,8 +583,10 @@ The application is configured via environment variables:
 | `FALKORDB_HOST` | FalkorDB hostname | `localhost` |
 | `FALKORDB_PORT` | FalkorDB port | `6379` |
 | `FALKORDB_PASSWORD` | FalkorDB password | (none) |
-| `FALKORDB_GRAPH_NAME` | Graph name to query | `acme_corp` |
+| `FALKORDB_USERNAME` | Redis ACL user (the chart sets `sbom-api`; empty = `default` user, for local development) | (empty) |
+| `FALKORDB_GRAPH_NAME` | Graph name to query (same default in every component) | `acme-corp` |
 | `FALKORDB_SOCKET_TIMEOUT` | Socket read/write timeout (seconds) | `30.0` |
+| `FALKORDB_RESULTSET_CAP` | The server's `RESULTSET_SIZE`. A query result with this many rows is treated as cut: the request fails with the generic 500 rather than show an incomplete answer (see `docs/design/falkordb-query-limits.md`). The Helm chart sets it from `falkordb.server.module.resultsetSize` | `10000` |
 | `FALKORDB_CONNECT_TIMEOUT` | Connection establishment timeout (seconds) | `10.0` |
 | `FALKORDB_INTERNAL_LABEL` | Node label for internal projects (used by internal_only filter) | `INTERNAL` |
 
@@ -497,13 +608,15 @@ See [TLS Setup](#tls-setup) for detailed configuration instructions.
 | `AUTH_ENABLED` | Enable authentication requirement | `false` |
 | `JWT_SECRET_KEY` | Secret key for JWT token signing | `jwt-secret-key-change-in-production` |
 | `JWT_ACCESS_TOKEN_EXPIRES_HOURS` | Access token validity (hours) | `1` |
-| `JWT_REFRESH_TOKEN_EXPIRES_DAYS` | Refresh token validity (days) | `30` |
+| `JWT_REFRESH_TOKEN_EXPIRES_DAYS` | Refresh token validity (days). Browser login no longer issues refresh tokens; a refresh token never outlives its login session | `30` |
+| `SESSION_MAX_HOURS` | Absolute lifetime of a browser sign-in (1 to 168). LDAP without `LDAP_BIND_DN` uses at most 8. Chart: `sbomGraphApi.auth.sessionMaxHours` | `12` |
+| `PUBLIC_ORIGIN` | The origin browsers use, such as `https://sbom.example.com`. Sign-out accepts an `Origin` header equal to it (exactly, scheme included) besides the request's own. Needed only for browsers that do not send `Sec-Fetch-Site`, behind a TLS-terminating proxy with `TRUSTED_PROXY_HOPS=0` (the API then sees `http://`). Not set in the chart, which trusts one proxy hop | unset |
 | `JWT_ALGORITHM` | JWT signing algorithm | `HS256` |
 | `JWT_TOKEN_LOCATION` | Where to look for tokens (comma-separated) | `headers,cookies` |
 
 ### LDAP Configuration
 
-Sign-in **always** uses `LDAP_USER_DN_TEMPLATE` and the **password the user enters at login** (direct bind). The optional `LDAP_BIND_*` variables are only for internal LDAP connectivity tests (`test_connection`); do not set an end-user password in Kubernetes for authentication.
+Sign-in **always** uses `LDAP_USER_DN_TEMPLATE` and the **password the user enters at login** (direct bind). The optional `LDAP_BIND_*` variables are a service account that never signs users in. The API uses it for connectivity tests and to look up each user's admin groups when an admin check runs (cached for 60 seconds). Without it, admin rights under LDAP come only from an interactive login (for at most the 8-hour session), and API tokens are never admin. Do not put an end-user password in Kubernetes.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
@@ -513,15 +626,61 @@ Sign-in **always** uses `LDAP_USER_DN_TEMPLATE` and the **password the user ente
 | `LDAP_USE_SSL` | Use SSL for LDAP connection | `false` |
 | `LDAP_BASE_DN` | Base DN for LDAP searches | `dc=example,dc=com` |
 | `LDAP_USER_DN_TEMPLATE` | Template for user DN (use `{username}`) | `uid={username},ou=users,dc=example,dc=com` |
-| `LDAP_BIND_DN` | Optional: service account DN for `test_connection()` only (not for user login) | (none) |
-| `LDAP_BIND_PASSWORD` | Optional: password for that service account (not the end-user sign-in password) | (none) |
+| `LDAP_BIND_DN` | Optional: service account DN for connectivity tests and live admin-group lookups (never user login). Chart: `sbomGraphApi.auth.ldap.bindDn` | (none) |
+| `LDAP_BIND_PASSWORD` | Optional: password for that service account. Chart: `sbomGraphApi.auth.ldap.bindPasswordSecret.name`/`key` (an existing Secret) | (none) |
 | `LDAP_SEARCH_FILTER` | LDAP search filter (use `{username}`) | `(uid={username})` |
 | `LDAP_GROUP_SEARCH_BASE` | Base DN for group searches (required for group auth) | (none) |
 | `LDAP_ADMIN_GROUPS` | Comma-separated list of groups that grant admin access | (none) |
 | `LDAP_USER_GROUPS` | Comma-separated list of groups that grant regular user access | (none) |
+| `LDAP_VEX_AUTHOR_GROUPS` | Comma-separated list of groups whose members may upload VEX (admins always may). Looked up per request through `LDAP_BIND_DN`, cached 60 s; without a service account only browser sessions count. Grants no sign-in by itself. Chart: `sbomGraphApi.auth.ldap.vexAuthorGroups` | (none: only admins may upload VEX) |
 | `LDAP_ALLOWED_GROUPS` | Legacy: combined allowed groups (use admin/user groups instead) | (none) |
 | `LDAP_REQUIRED_GROUP` | Legacy: single required group (deprecated) | (none) |
 | `LDAP_REQUIRE_GROUP_MEMBERSHIP` | Set to `true` to enforce group membership checks | `false` |
+| `LDAP_CONNECT_TIMEOUT` | Seconds to connect to the directory, for every LDAP connection. Chart: `sbomGraphApi.auth.ldap.connectTimeoutSeconds` | `3` |
+| `LDAP_RECEIVE_TIMEOUT` | Seconds to wait for a directory answer. Chart: `sbomGraphApi.auth.ldap.receiveTimeoutSeconds` | `3` |
+| `LDAP_STATUS_STALE_SECONDS` | During a directory outage, how long a user last seen active keeps access (capped at 900). Chart: `sbomGraphApi.auth.ldap.statusStaleSeconds` | `300` |
+| `LDAP_ACTIVE_FILTER` | Optional LDAP filter the user's entry must match to count as active, for example `(employeeStatus=active)`. Checked at sign-in and on every request (needs `LDAP_BIND_DN`). An invalid filter stops the API at start-up | (none) |
+
+**Leaver detection needs `LDAP_BIND_DN`.** With a service account, every
+request also checks that the user's entry still exists, is not disabled,
+is still the same entry, and passes the sign-in group rules; the answer is
+cached for 60 seconds per worker. A user removed from the directory or from
+the allowed groups, or whose account is disabled, is signed out within that
+minute.
+
+- *Disabled accounts* are recognised with no configuration: Active
+  Directory `userAccountControl` with the ACCOUNTDISABLE bit (0x2),
+  389-DS / Red Hat DS `nsAccountLock: TRUE`, and OpenLDAP ppolicy
+  `pwdAccountLockedTime` (any value). An attribute the entry does not have
+  means "not disabled". For any other convention set `LDAP_ACTIVE_FILTER`:
+  the entry must match it.
+- *Same entry*: sign-in records the entry's `entryUUID` (or AD
+  `objectGUID`, or else its DN) and DN on the session and on API tokens
+  created from it. A credential is refused when the username now names a
+  different entry, so re-creating or reusing a username for someone else
+  revives nothing. Each request reads the DN recorded at sign-in, so a
+  `LDAP_USER_DN_TEMPLATE` that is a UPN (`{username}@example.com`) or
+  `DOMAIN\{username}` works when `LDAP_SEARCH_FILTER` finds the entry; the
+  API refuses to start with such a template and an empty search filter.
+- *Upgrading* (**breaking**): browser sessions from before this check are
+  signed out once (the user signs in again), and **every LDAP API token must
+  be re-created**: a token without a recorded directory identity is refused
+  (`401`) with or without a service account, and the log says so without
+  naming the entry (maintainer decision, 2026-12-30). Tokens created after the
+  upgrade keep working.
+
+If the directory cannot answer,
+the last "active" answer is used for up to `LDAP_STATUS_STALE_SECONDS`, then
+LDAP users are signed out until it recovers. Admin and VEX-author status
+come from the groups of that same read (one directory read per user per
+minute per worker); while the directory cannot answer, nobody holds those
+roles. After the directory is unreachable, each worker stops asking it for
+10 seconds at a time and then tries once, so an outage costs one connection
+timeout per worker per 10 seconds, not one per user. Without a service account the
+API cannot see a removal or a disable: the user keeps access until their
+session ends (at most 8 hours), API tokens created from a session expire
+when that session does (the create-token form says so), and the start-up
+log says so.
 
 #### LDAP Group-Based Authorization
 
@@ -597,15 +756,127 @@ When LDAP is disabled, the application uses local user storage:
 |----------|-------------|
 | `GET /auth/login` | Login page |
 | `POST /auth/login` | Authenticate with username/password |
-| `GET /auth/logout` | Clear session and cookies |
-| `POST /auth/refresh` | Refresh access token |
+| `POST /auth/logout` | Sign out: ends every login session named by the presented cookies or bearer token. POST only, from this site (`Sec-Fetch-Site: same-origin` or a matching `Origin`); no CSRF token needed |
+| `POST /auth/refresh` | Refresh access token; keeps the refresh token's login session |
 | `GET /auth/change-password` | Password change page (local auth only) |
 | `GET /auth/tokens` | List user's API tokens |
 | `GET /auth/tokens/create` | Create new API token page |
 | `POST /auth/tokens/create` | Create new API token |
 | `GET /auth/tokens/{id}` | Get token details |
 | `POST /auth/tokens/{id}/revoke` | Revoke a token |
+| `POST /auth/tokens/{id}/delete` | Delete a token |
 | `GET /auth/status` | Check authentication status |
+
+#### Sessions End on Sign-Out, Disable and Password Change (threat model S7)
+
+Every browser sign-in creates a login session on the server. The session
+cookie and the session access token both name it, and each request checks
+it, so ending it ends every copy of those credentials at once:
+
+| Event | Sessions that end |
+|---|---|
+| Sign-out (`POST /auth/logout`) | the ones named by the presented credentials |
+| Admin disables a user | all of that user's, and all their API tokens (re-enabling revives neither) |
+| Admin deletes a user | all, and all their API tokens (a new user of the same name inherits none) |
+| Admin resets a password | all, and all the user's API tokens |
+| User changes their own password | all, including the current one; this browser is signed in again with a new session. API tokens are revoked too unless "Keep my API tokens" is ticked |
+| `SESSION_MAX_HOURS` after sign-in (default 12) | that one |
+| LDAP with `LDAP_BIND_DN`: user leaves the directory or the allowed groups | refused within 60 s |
+
+An API token created from a browser session is revoked when that session is
+signed out or revoked (not when it simply expires). A disable, delete,
+reset or password change ends API tokens however they were created, in the
+same database write as the change itself (session rows and the tokens those
+sessions minted included, even when API tokens are kept), so it cannot half
+succeed. A sign-in or API-token request that overlaps the change does not
+survive it either: the change takes the database's write lock before it
+stamps its time, a new sign-in re-checks, in the transaction that records
+it, that the password it verified is still the stored one, and sessions and
+tokens are stamped with the start of the request that created them.
+**Change on upgrade:** re-enabling a disabled account no longer revives its
+API tokens. Revocations are audited (`login_sessions_revoked`, `logout`) without the
+session ID. Session rows keep only the username, sign-in method and times,
+and are deleted 30 days after they end.
+
+**Breaking changes on upgrade:** everyone signs in again (sessions from
+before the upgrade are not recognised); with LDAP, every API token must be
+re-created (tokens from before the upgrade are refused); browser sign-in no longer sets a
+refresh-token cookie; `GET /auth/logout` returns `405`, use a `POST` from the
+page; a session ends after `SESSION_MAX_HOURS` even when in use. The API must
+run as a single replica while the token store is SQLite: the chart refuses
+`sbomGraphApi.replicas` above 1.
+
+#### Admin Rights Are Checked at Request Time
+
+A token's `is_admin` claim is never trusted, and new API tokens no longer
+carry one. Each admin check asks the source of truth:
+
+- **Local users:** the user store, on every check. Removing admin or
+  disabling the account takes effect on the next request, for sessions and
+  API tokens alike.
+- **LDAP with `LDAP_BIND_DN`:** the user's current groups, looked up with the
+  service account and cached for 60 seconds per worker.
+- **LDAP without a service account:** a browser session keeps the admin
+  status from its login (at most 8 hours), and API tokens are never admin.
+
+#### VEX Upload Needs the VEX-Author Role
+
+`POST /ingest/vex` and `POST /api/v1/vex/auto-stub` write VEX statements,
+which can mark a vulnerability `not_affected` and hide it from reports. Only
+admins and VEX authors may call them; everyone else gets
+`403 {"error": "VEX author role required"}`.
+
+- **Local users:** an admin grants the role on `/auth/admin/users` ("Make VEX
+  Author") or when creating the user.
+- **LDAP:** membership of a group in `LDAP_VEX_AUTHOR_GROUPS`, resolved like
+  admin status above. With no group configured, only admins may upload VEX.
+
+Every accepted upload writes an audit record (`vex_uploaded`,
+`vex_auto_stub_created`) naming the user; refusals are audited as
+`vex_write_denied`.
+
+#### API Token Scopes
+
+Each API token carries scopes, chosen when it is created. New tokens get
+`read` unless you tick more.
+
+| Scope | Allows | Who can grant it |
+|---|---|---|
+| `read` | `GET`/`HEAD`/`OPTIONS` requests, and `POST /api/v1/patch-plan/evaluate` | everyone |
+| `ingest` | `POST /ingest/cyclonedx`, `/ingest/spdx`, `/ingest/sbom` | everyone |
+| `annotate` | `POST`/`DELETE /api/v1/policy/annotate`, `POST /api/v1/contacts` | everyone |
+| `vex` | `POST /ingest/vex`, `POST /api/v1/vex/auto-stub` | VEX authors and admins |
+| `admin` | admin endpoints, and admin rights such as deleting another user's annotation | admins |
+
+- A token request outside its scopes gets
+  `403 {"error": "API token lacks the required scope", "required_scope": "<scope>"}`.
+- `vex` and `admin` work only while the owner still holds the role; removing
+  it stops those tokens on the next request.
+- Tokens cannot manage tokens or accounts: everything under `/auth/` except
+  `GET /auth/tokens` and `GET /auth/status` needs a browser session
+  (`403 {"error": "API tokens cannot be used for this endpoint"}`).
+- Browser sessions are not scoped.
+
+**Breaking change on upgrade:** tokens created before scopes existed get
+`read` and `ingest` only. A CI job that annotates, uploads VEX or uses admin
+endpoints with an older token must switch to a new token with the right
+scopes. The token list shows such tokens as "legacy token".
+
+#### API Token Lifetime and Revocation
+
+- Every API token expires. The default is 90 days and the maximum is 365;
+  there is no "never" option.
+- Each request with an API token is checked against the token database. A
+  token stops working at once when it is revoked or deleted, when it passes
+  its stored expiry, when the browser session it was created from ends,
+  (with local users) when its owner is disabled or deleted, and (with LDAP
+  and `LDAP_BIND_DN`) when its owner leaves the directory or the allowed
+  groups. Such requests get `401`.
+- **Upgrading:** tokens created before this check get their ID recorded
+  automatically on first start. Tokens that were created with no expiry
+  now expire 90 days after the upgrade; the log names each one. Create
+  replacements before then. A stored token that cannot be verified with
+  the current `JWT_SECRET_KEY` stops working.
 
 ### Admin Endpoints (Local Auth Only)
 
@@ -613,11 +884,12 @@ When LDAP is disabled, the application uses local user storage:
 |----------|-------------|
 | `GET /admin/policies` | Policy annotation admin page (search, filter, add/remove) |
 | `POST /admin/policies` | Add policy annotation (admin only, CSRF protected) |
-| `DELETE /admin/policies/<purl>` | Remove policy annotation (admin only, AJAX) |
+| `DELETE /admin/policies/<purl>` | Remove policy annotations (admin only, AJAX; soft delete, audited) |
 | `GET /auth/admin/users` | User management page |
 | `GET /auth/admin/users/create` | Create new user form |
 | `POST /auth/admin/users/create` | Create new user |
 | `POST /auth/admin/users/{username}/toggle-admin` | Grant/revoke admin status |
+| `POST /auth/admin/users/{username}/toggle-vex-author` | Grant/revoke the VEX-author role |
 | `POST /auth/admin/users/{username}/toggle-active` | Enable/disable account |
 | `POST /auth/admin/users/{username}/reset-password` | Reset user password |
 | `POST /auth/admin/users/{username}/delete` | Delete user account |
@@ -626,7 +898,7 @@ When LDAP is disabled, the application uses local user storage:
 
 1. Log in at `/auth/login`
 2. Navigate to `/auth/tokens/create`
-3. Enter a token name and optional expiration
+3. Enter a token name, optional expiration, and the scopes it needs (default `read`)
 4. Copy the generated token (it will only be shown once)
 5. Use the token in API requests: `Authorization: Bearer <token>`
 
@@ -873,7 +1145,7 @@ config:
   falkordb:
     host: "falkordb"
     port: "6379"
-    graphName: "acme_corp"
+    graphName: "acme-corp"
     existingSecret: "falkordb-secret"  # Kubernetes secret for password
     secretKey: "password"              # Key within the secret
   
@@ -1017,51 +1289,32 @@ uv run ruff format .
 
 ### Security Testing
 
-```bash
-# Bandit static security analysis (SAST)
-uv run bandit -r src/ -c pyproject.toml
-
-# Snyk Code analysis (SAST)
-snyk code test --severity-threshold=medium
-
-# Snyk SCA (requires requirements.txt - see below)
-uv export --no-hashes --no-editable > requirements.txt
-snyk test --file=requirements.txt
-
-# Ruff linting
-uv run ruff check src/
-```
-
-#### SonaType IQ (SCA) Scanning
-
-The project uses `uv` for dependency management with `uv.lock`. Since Nexus IQ CLI doesn't natively support `uv.lock` format, the CI/CD pipeline generates a `requirements.txt` file for SCA scanning:
+CI (`.github/workflows/ci.yml`) runs every gate; the root
+[`AGENTS.md`](../AGENTS.md#quality-gates) lists them with their local
+commands. For this sub-project, from the repository root:
 
 ```bash
-# Generate requirements.txt from uv.lock
-uv export --no-hashes --no-editable > requirements.txt
-```
+# ruff, ruff format, Bandit (SAST) and pytest with coverage, in a fresh venv;
+# also writes the resolved dependency set to sbom-graph-api/.ci/requirements.lock.txt
+scripts/ci/check-project.sh sbom-graph-api
 
-This is done automatically in the Jenkinsfile's "Generate requirements.txt" stage before the build. The `requirements.txt` file is added to `.gitignore` since it's generated.
+# SCA over that dependency set (OSV-Scanner)
+osv-scanner scan source --no-resolve \
+  --lockfile requirements.txt:sbom-graph-api/.ci/requirements.lock.txt
 
-**Manual SonaType IQ scan:**
-```bash
-java -jar nexus-iq-cli.jar \
-  -i "sbom-graph-api" \
-  -s YOUR_IQ_SERVER_URL \
-  -a YOUR_AUTH_TOKEN \
-  -t build \
-  .
+# Pattern SAST over all sub-projects (Opengrep with the pinned opengrep-rules)
+scripts/ci/sast-opengrep.sh /path/to/opengrep /path/to/opengrep-rules
 ```
 
 ### Demo Data (ACME Corp Graph)
 
-A demonstration graph named `acme_corp` can be populated for testing and experimentation:
+A demonstration graph named `acme-corp` can be populated for testing and experimentation:
 
 ```bash
 uv run python scripts/populate_acme_corp.py
 ```
 
-Set `FALKORDB_GRAPH_NAME=acme_corp` and `FALKORDB_INTERNAL_LABEL=INTERNAL` to use this graph.
+Set `FALKORDB_GRAPH_NAME=acme-corp` and `FALKORDB_INTERNAL_LABEL=INTERNAL` to use this graph.
 
 #### Understanding Multi-Version Reports
 
@@ -1080,7 +1333,7 @@ The application provides **two different reports** for analyzing multiple versio
 
 #### Multi-Version Dependencies Demo (Library Adoption)
 
-The `acme_corp` graph includes multiple versions of common libraries used across different applications. This demonstrates the **Multi-Version Dependencies Report** - useful for understanding library adoption patterns and vulnerability remediation planning.
+The `acme-corp` graph includes multiple versions of common libraries used across different applications. This demonstrates the **Multi-Version Dependencies Report** - useful for understanding library adoption patterns and vulnerability remediation planning.
 
 **Demo Libraries for `/reports/multi-version-deps`:**
 
@@ -1102,7 +1355,7 @@ This shows which applications use which version of jackson-databind, helping ide
 
 #### Multi-Version Sources Demo (Diamond Dependencies)
 
-The `acme_corp` graph includes diamond dependency scenarios where a library's transitive dependency tree contains multiple versions of the same package. This demonstrates the **Multi-Version Sources Report** - useful for identifying potential runtime issues (NoSuchMethodError, ClassNotFoundException).
+The `acme-corp` graph includes diamond dependency scenarios where a library's transitive dependency tree contains multiple versions of the same package. This demonstrates the **Multi-Version Sources Report** - useful for identifying potential runtime issues (NoSuchMethodError, ClassNotFoundException).
 
 **Demo Libraries for `/reports/multi-version-sources`:**
 
@@ -1133,7 +1386,7 @@ The `acme_corp` graph includes diamond dependency scenarios where a library's tr
 
 #### Cyclic Dependencies Demo (Self-Referential Libraries)
 
-The `acme_corp` graph includes self-referential libraries that create simple cycles. These are useful for demonstrating cycle detection and the **Self-Dependencies Report**.
+The `acme-corp` graph includes self-referential libraries that create simple cycles. These are useful for demonstrating cycle detection and the **Self-Dependencies Report**.
 
 **Self-Referential Libraries:**
 

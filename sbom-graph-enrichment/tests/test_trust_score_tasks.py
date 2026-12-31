@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
-from sbom_graph_enrichment.tasks import (
-    _propagate,
-    _reverse_topological_sort,
-    _serialise_findings,
-    _deserialise_findings,
-)
+import pytest
+
 from sbom_graph_enrichment.certifiers.base import Finding, FindingKind
+from sbom_graph_enrichment.tasks import (
+    _deserialise_findings,
+    _propagate,
+    _serialise_findings,
+)
+
+# A -> B -> C, shared by the max_depth tests.
+_CHAIN: dict[str, float] = {"A": 9.0, "B": 8.0, "C": 1.0}
+_CHAIN_CHILDREN: dict[str, list[str]] = {"A": ["B"], "B": ["C"]}
 
 
 class TestPropagate:
@@ -39,7 +44,7 @@ class TestPropagate:
 
         assert eff["C"] == 4.0
         assert mp["A"] <= 4.0
-        assert dc["A"] >= 2
+        assert dc["A"] == 2
 
     def test_diamond_dependency(self) -> None:
         """A -> B, A -> C, B -> D, C -> D  (diamond)."""
@@ -52,16 +57,14 @@ class TestPropagate:
 
         assert eff["D"] == 3.0
         assert mp["A"] <= 3.0
-        assert dc["A"] >= 3
+        assert dc["A"] == 3
 
     def test_no_scored_deps_treated_as_leaf(self) -> None:
         """A -> B where B has no TrustScore."""
         direct = {"A": 7.0}
         children = {"A": ["B"]}
 
-        eff, _, _, dc = _propagate(
-            direct, children, alpha=0.4, decay=0.8, max_depth=20
-        )
+        eff, _, _, dc = _propagate(direct, children, alpha=0.4, decay=0.8, max_depth=20)
 
         assert eff["A"] == 7.0
         assert dc["A"] == 0
@@ -71,9 +74,7 @@ class TestPropagate:
         direct = {"A": 10.0, "B": 2.0}
         children = {"A": ["B"]}
 
-        eff, _, _, _ = _propagate(
-            direct, children, alpha=0.0, decay=0.8, max_depth=20
-        )
+        eff, _, _, _ = _propagate(direct, children, alpha=0.0, decay=0.8, max_depth=20)
 
         assert eff["B"] == 2.0
         assert abs(eff["A"] - 2.0) < 0.01
@@ -83,9 +84,7 @@ class TestPropagate:
         direct = {"A": 10.0, "B": 0.0}
         children = {"A": ["B"]}
 
-        eff, _, _, _ = _propagate(
-            direct, children, alpha=1.0, decay=0.8, max_depth=20
-        )
+        eff, _, _, _ = _propagate(direct, children, alpha=1.0, decay=0.8, max_depth=20)
 
         assert eff["A"] == 10.0
 
@@ -94,51 +93,169 @@ class TestPropagate:
         direct = {"A": 7.0, "B": 5.0}
         children = {"A": ["B"], "B": ["A"]}
 
-        eff, _, _, _ = _propagate(
-            direct, children, alpha=0.4, decay=0.8, max_depth=20
-        )
+        eff, _, _, _ = _propagate(direct, children, alpha=0.4, decay=0.8, max_depth=20)
 
         assert "A" in eff
         assert "B" in eff
 
-
-class TestReverseTopologicalSort:
-    """Tests for _reverse_topological_sort."""
-
-    def test_linear_chain(self) -> None:
-        nodes = {"A", "B", "C"}
+    def test_decay_changes_result(self) -> None:
+        """Regression: decay must affect scores (it previously cancelled out)."""
+        direct = {"A": 9.0, "B": 8.0, "C": 1.0}
         children = {"A": ["B"], "B": ["C"]}
 
-        order = _reverse_topological_sort(nodes, children)
+        results = {
+            d: _propagate(direct, children, alpha=0.4, decay=d, max_depth=20)[0]
+            for d in (0.0, 0.5, 0.8, 1.0)
+        }
 
-        assert order.index("C") < order.index("B")
-        assert order.index("B") < order.index("A")
+        assert len({r["A"] for r in results.values()}) == 4
+        # Less attenuation lets the weak transitive dep drag A down further.
+        assert results[1.0]["A"] < results[0.8]["A"] < results[0.0]["A"]
 
-    def test_diamond(self) -> None:
-        nodes = {"A", "B", "C", "D"}
+    def test_decay_exact_values(self) -> None:
+        """A -> B -> C: only C's influence via B is attenuated."""
+        direct = {"A": 9.0, "B": 8.0, "C": 1.0}
+        children = {"A": ["B"], "B": ["C"]}
+
+        eff, inh, _, _ = _propagate(
+            direct, children, alpha=0.4, decay=0.5, max_depth=20
+        )
+
+        # B: 0.4*8 + 0.6*1 = 3.8 (decay never affects a node's own score)
+        assert eff["B"] == 3.8
+        # upstream(B) = 8 + 0.5*(3.8 - 8) = 5.9
+        assert inh["A"] == 5.9
+        # A: 0.4*9 + 0.6*5.9 = 7.14
+        assert eff["A"] == 7.14
+
+    def test_decay_one_is_unattenuated_mean(self) -> None:
+        """decay=1 passes each dependency's full effective score upward."""
+        direct = {"A": 9.0, "B": 8.0, "C": 1.0}
+        children = {"A": ["B"], "B": ["C"]}
+
+        eff, inh, _, _ = _propagate(
+            direct, children, alpha=0.4, decay=1.0, max_depth=20
+        )
+
+        assert inh["A"] == eff["B"]
+
+    def test_decay_zero_uses_only_direct_dep_scores(self) -> None:
+        """decay=0 ignores everything below the direct dependencies."""
+        direct = {"A": 9.0, "B": 8.0, "C": 1.0}
+        children = {"A": ["B"], "B": ["C"]}
+
+        _, inh, _, _ = _propagate(direct, children, alpha=0.4, decay=0.0, max_depth=20)
+
+        assert inh["A"] == 8.0
+
+    def test_invalid_decay_rejected(self) -> None:
+        """Decay outside [0, 1] raises ValueError."""
+        for bad in (-0.1, 1.5):
+            with pytest.raises(ValueError, match="TRUST_SCORE_DECAY"):
+                _propagate({"A": 5.0}, {}, alpha=0.4, decay=bad, max_depth=20)
+
+    def test_invalid_alpha_rejected(self) -> None:
+        """Alpha outside [0, 1] raises ValueError."""
+        with pytest.raises(ValueError, match="TRUST_SCORE_ALPHA"):
+            _propagate({"A": 5.0}, {}, alpha=2.0, decay=0.8, max_depth=20)
+
+    def test_invalid_max_depth_rejected(self) -> None:
+        """max_depth below 1 raises ValueError."""
+        for bad in (0, -3):
+            with pytest.raises(ValueError, match="TRUST_SCORE_MAX_DEPTH"):
+                _propagate({"A": 5.0}, {}, alpha=0.4, decay=0.8, max_depth=bad)
+
+
+class TestMaxDepth:
+    """TRUST_SCORE_MAX_DEPTH bounds how far down influence reaches."""
+
+    def test_depth_one_ignores_grandchildren(self) -> None:
+        """max_depth=1: A sees only B's own score, not C through B."""
+        eff, inh, mp, dc = _propagate(
+            _CHAIN, _CHAIN_CHILDREN, alpha=0.4, decay=1.0, max_depth=1
+        )
+
+        assert inh["A"] == 8.0
+        assert eff["A"] == 8.4  # 0.4 * 9 + 0.6 * 8
+        assert mp["A"] == 8.0
+        assert dc["A"] == 1
+        # B is one level above C, so it is unaffected by the bound.
+        assert eff["B"] == 3.8
+
+    def test_depth_two_matches_unbounded_on_short_chain(self) -> None:
+        """A bound at or beyond the graph height changes nothing."""
+        bounded = _propagate(_CHAIN, _CHAIN_CHILDREN, alpha=0.4, decay=0.8, max_depth=2)
+        unbounded = _propagate(
+            _CHAIN, _CHAIN_CHILDREN, alpha=0.4, decay=0.8, max_depth=20
+        )
+
+        assert bounded == unbounded
+        assert bounded[2]["A"] == 1.0
+
+    def test_max_depth_changes_result_on_long_chain(self) -> None:
+        """Regression: max_depth was accepted but ignored."""
+        direct = {f"N{i}": 9.0 for i in range(6)}
+        direct["N6"] = 0.0
+        children = {f"N{i}": [f"N{i + 1}"] for i in range(6)}
+
+        scores = {
+            d: _propagate(direct, children, alpha=0.4, decay=1.0, max_depth=d)
+            for d in (1, 3, 5, 6, 20)
+        }
+
+        # The bad leaf is 6 levels below N0: invisible until max_depth >= 6.
+        for d in (1, 3, 5):
+            assert scores[d][2]["N0"] == 9.0
+            assert scores[d][0]["N0"] == 9.0
+        assert scores[6][2]["N0"] == 0.0
+        assert scores[6][0]["N0"] < 9.0
+        assert scores[6] == scores[20]
+        assert scores[5][3]["N0"] == 5
+        assert scores[6][3]["N0"] == 6
+
+    def test_dep_count_is_distinct_not_paths(self) -> None:
+        """A diamond counts its shared bottom once."""
+        direct = {"A": 8.0, "B": 7.0, "C": 6.0, "D": 3.0}
         children = {"A": ["B", "C"], "B": ["D"], "C": ["D"]}
 
-        order = _reverse_topological_sort(nodes, children)
+        _, _, _, dc = _propagate(direct, children, alpha=0.4, decay=0.8, max_depth=20)
 
-        assert order.index("D") < order.index("B")
-        assert order.index("D") < order.index("C")
-        assert order.index("B") < order.index("A")
+        # Path counting gave A = 4 (B, C, and D twice).
+        assert dc == {"A": 3, "B": 1, "C": 1, "D": 0}
 
-    def test_disconnected_nodes(self) -> None:
-        nodes = {"A", "B", "C"}
-        children: dict[str, list[str]] = {}
+    def test_dep_count_stays_small_on_layered_lattice(self) -> None:
+        """Regression: path counting grew as width ** depth (overflow risk)."""
+        width, depth = 4, 12
+        layers = [[f"L{d}_{i}" for i in range(width)] for d in range(depth)]
+        direct = {p: 5.0 for layer in layers for p in layer}
+        children = {p: list(layers[d + 1]) for d in range(depth - 1) for p in layers[d]}
 
-        order = _reverse_topological_sort(nodes, children)
+        _, _, _, dc = _propagate(direct, children, alpha=0.4, decay=0.8, max_depth=20)
 
-        assert set(order) == nodes
+        # Each top node reaches every node in the 11 layers below it,
+        # not 4 ** 11 paths.
+        assert dc["L0_0"] == width * (depth - 1)
 
-    def test_cycle_includes_all_nodes(self) -> None:
-        nodes = {"A", "B"}
+    def test_dep_count_respects_max_depth(self) -> None:
+        """Only packages within max_depth levels are counted."""
+        _, _, _, dc = _propagate(_CHAIN, _CHAIN_CHILDREN, 0.4, 0.8, max_depth=1)
+
+        assert dc["A"] == 1
+
+    def test_cycle_is_bounded_and_deterministic(self) -> None:
+        """A cycle is unrolled max_depth levels, independent of dict order."""
         children = {"A": ["B"], "B": ["A"]}
+        one = _propagate(
+            {"A": 7.0, "B": 5.0}, children, alpha=0.4, decay=0.8, max_depth=4
+        )
+        two = _propagate(
+            {"B": 5.0, "A": 7.0}, children, alpha=0.4, decay=0.8, max_depth=4
+        )
 
-        order = _reverse_topological_sort(nodes, children)
-
-        assert set(order) == nodes
+        assert one == two
+        # A reaches only B; the cycle back to A itself is not a dependency.
+        assert one[3] == {"A": 1, "B": 1}
+        assert one[2]["A"] == 5.0
 
 
 class TestSerialiseFindingsRoundTrip:

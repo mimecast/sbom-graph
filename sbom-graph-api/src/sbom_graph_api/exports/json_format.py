@@ -172,8 +172,13 @@ def dependants_json(
     longest_only: bool,
     project_name: str,
     version_name: str,
+    scope_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Build the JSON payload for the *dependants* report."""
+    """Build the JSON payload for the *dependants* report.
+
+    ``scope_meta`` (``version_scope``, ``internal_only``,
+    ``version_flags_complete``) is recorded at the top level.
+    """
     safe_name = _safe_name(project_name)
     safe_ver = _safe_name(version_name)
     suffix = "_longest" if longest_only else "_all_paths"
@@ -187,6 +192,7 @@ def dependants_json(
         "target": report_data.get("target", {}),
         "stats": report_data.get("stats", {}),
         "dependants": report_data.get("dependants", []),
+        **(scope_meta or {}),
     }
     return payload, filename
 
@@ -199,8 +205,12 @@ def vulnerability_dependants_json(
     max_partition: int,
     unique_projects: int,
     partition_counts: dict[int, int],
+    scope_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Build the JSON payload for *vulnerability-dependants*."""
+    """Build the JSON payload for *vulnerability-dependants*.
+
+    ``scope_meta`` is recorded at the top level (see :func:`dependants_json`).
+    """
     payload = {
         "report_type": "vulnerability-dependants",
         "generated_at": _ts(),
@@ -213,6 +223,7 @@ def vulnerability_dependants_json(
             "by_partition": partition_counts,
         },
         "dependants": dependants,
+        **(scope_meta or {}),
     }
     filename = f"vulnerability_dependants_{defect_id}.json"
     return payload, filename
@@ -223,8 +234,12 @@ def incident_response_json(
     blast_radius: dict[str, Any],
     patch_plan: list[dict[str, Any]],
     internal_only: bool,
+    scope_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Build the JSON payload for *incident-response* report."""
+    """Build the JSON payload for *incident-response* report.
+
+    ``scope_meta`` is recorded at the top level (see :func:`dependants_json`).
+    """
     payload = {
         "report_type": "incident-response",
         "generated_at": _ts(),
@@ -237,6 +252,7 @@ def incident_response_json(
             "affected_applications": len(blast_radius.get("affected_applications", [])),
             "patch_plan_items": len(patch_plan),
         },
+        **(scope_meta or {}),
     }
     filename = f"incident_response_{_safe_name(defect_id)}.json"
     return payload, filename
@@ -249,11 +265,18 @@ def centrality_json(
     total_out_degree: int,
     max_in_degree: int,
     max_out_degree: int,
+    *,
+    mode: str = "latest",
 ) -> tuple[dict[str, Any], str]:
-    """Build the JSON payload for the *centrality* report."""
+    """Build the JSON payload for the *centrality* report.
+
+    ``mode`` is ``latest`` (each project's latest release) or ``library``
+    (version-agnostic); the stats describe every row of that mode.
+    """
     payload = {
         "report_type": "centrality",
         "generated_at": _ts(),
+        "mode": mode,
         "stats": {
             "total_libraries": total_libs,
             "total_in_degree": total_in_degree,
@@ -409,8 +432,12 @@ def source_repos_json(
 def source_impact_json(
     impact: dict[str, Any],
     repo_url: str,
+    scope_meta: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], str]:
-    """Build the JSON payload for *source-impact* report."""
+    """Build the JSON payload for *source-impact* report.
+
+    ``scope_meta`` is recorded at the top level (see :func:`dependants_json`).
+    """
     filename = _safe_name(repo_url) + "_source_impact.json"
     payload = {
         "report_type": "source-impact",
@@ -422,5 +449,6 @@ def source_impact_json(
         "affected_applications": impact.get("affected_applications", []),
         "graph_nodes": impact.get("graph_nodes", []),
         "graph_edges": impact.get("graph_edges", []),
+        **(scope_meta or {}),
     }
     return payload, filename

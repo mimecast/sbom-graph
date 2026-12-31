@@ -1,7 +1,7 @@
 """Unit tests for license model and CycloneDX license extraction."""
 
-from sbom_graph_model.model import License, LicenseRiskCategory, VersionLicense
 from sbom_graph_model.cyclonedx.processor import CycloneDXProcessor
+from sbom_graph_model.model import License, LicenseRiskCategory, VersionLicense
 
 
 class TestLicenseModel:
@@ -52,9 +52,7 @@ class TestParseLicensesFromComponent:
     def test_freetext_license(self) -> None:
         component = {
             "name": "my-lib",
-            "licenses": [
-                {"license": {"name": "Custom License v2"}}
-            ],
+            "licenses": [{"license": {"name": "Custom License v2"}}],
         }
         licenses = CycloneDXProcessor.parse_licenses_from_component(component)
         assert len(licenses) == 1
@@ -99,9 +97,7 @@ class TestParseLicensesFromComponent:
     def test_empty_name_and_no_id(self) -> None:
         component = {
             "name": "lib",
-            "licenses": [
-                {"license": {"url": "https://example.com/lic"}}
-            ],
+            "licenses": [{"license": {"url": "https://example.com/lic"}}],
         }
         licenses = CycloneDXProcessor.parse_licenses_from_component(component)
         assert licenses == []

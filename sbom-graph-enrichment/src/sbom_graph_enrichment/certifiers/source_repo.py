@@ -13,7 +13,9 @@ import time
 from urllib.parse import quote, urlparse
 
 import httpx
+from sbom_graph_model.identity_text import IdentityTypeError, coerce_identity
 
+from . import outbound
 from .base import Certifier, Finding, FindingKind
 from .depsdev import purl_to_depsdev_params
 
@@ -72,14 +74,19 @@ def _extract_source_repo_url(links: list[dict]) -> str | None:
         label = (link.get("label") or "").upper()
         if label != "SOURCE_REPO":
             continue
-        url = link.get("url") or ""
+        # The stored form first (review L1, decision F2), and the allow-list
+        # check on that same value: urlparse ignores leading whitespace, so a
+        # padded URL passed the check and was returned padded.
+        try:
+            url = coerce_identity(link.get("url"))
+        except IdentityTypeError:
+            continue
         if not url:
             continue
         parsed = urlparse(url)
         host = (parsed.hostname or "").lower()
         # Normalise: github.com and www.github.com
-        if host.startswith("www."):
-            host = host[4:]
+        host = host.removeprefix("www.")
         if host in _ALLOWED_REPO_HOSTS:
             return url
         # Subdomains: e.g. gist.github.com
@@ -100,15 +107,23 @@ class SourceRepoCertifier(Certifier):
         return "source_repo"
 
     def enrich(self, purl: str, *, client: httpx.Client) -> list[Finding]:
+        # Never name an internal package to deps.dev source-repo; fails closed. Checked
+        # before the purl is parsed or logged: it may be the internal name.
+        if outbound.refuses_internal(purl):
+            logger.info(
+                "deps.dev source-repo lookup skipped: internal package or rules unavailable"
+            )
+            return []
+
         params = purl_to_depsdev_params(purl)
-        if params is None:
-            logger.debug("Unsupported PURL type for source repo: %s", purl)
+        if params is None or params["version"] is None:
+            logger.debug("Unsupported or versionless PURL for source repo: %s", purl)
             return []
 
         _bucket.acquire()
 
         system = params["system"]
-        package = quote(params["package"], safe="")
+        package = quote(params["package"] or "", safe="")
         version = quote(params["version"], safe="")
 
         version_url = (

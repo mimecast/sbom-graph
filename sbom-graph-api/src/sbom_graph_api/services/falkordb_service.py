@@ -4,9 +4,12 @@ This module provides a service layer for interacting with FalkorDB,
 including connection management and common query operations.
 
 OPTIMIZATION NOTES:
-- FalkorDB enforces a hard limit (typically 10,000) on nodes/entities matched
-  before WHERE clause filtering. This means queries like MATCH (a)-[*1..]->(b)
-  can hit this limit even with WHERE filters.
+- FalkorDB cuts a result set at RESULTSET_SIZE rows without an error (10,000
+  in the falkordb-server image and the Helm chart's default). Traversals and
+  bulk reads therefore keyset-page at PAGE_ROWS (5,000) or return one row
+  per key, and execute_query raises ResultCapReached when a result reaches
+  the configured cap (FALKORDB_RESULTSET_CAP), so a cut result is never used
+  (threat model D4; docs/design/falkordb-query-limits.md).
 - Cyclic dependencies in the graph can cause query timeouts with unbounded
   traversals.
 - To address both issues, transitive queries use an iterative breadth-first
@@ -17,6 +20,7 @@ OPTIMIZATION NOTES:
 """
 
 import fnmatch
+import logging
 import re
 import ssl
 import uuid
@@ -31,12 +35,50 @@ import networkx as nx
 from falkordb import FalkorDB, Graph
 from redis.exceptions import ResponseError
 from sbom_graph_model import LicenseRiskCategory
+from sbom_graph_model.falkordb_tls import hostname_check_kwargs
+from sbom_graph_model.result_cap import (
+    DEFAULT_RESULT_CAP,
+    PAGE_ROWS,
+    check_result_cap,
+)
 
-from sbom_graph_api.config import FalkorDBConfig, get_config
+from sbom_graph_api.config import (
+    FalkorDBConfig,
+    freshness_precomputed_max_age_seconds,
+    get_config,
+)
+from sbom_graph_api.services.dependency_freshness import (
+    FreshnessReader,
+    PrecomputedFreshnessReader,
+)
 from sbom_graph_api.utils.validation import (
+    ALLOWED_VERSION_SCOPES,
+    VERSION_SCOPE_ALL,
     defect_id_match_prefix_for_starts_with,
     defect_id_match_uses_glob,
 )
+from sbom_graph_api.utils.version_scope import (
+    NOT_EXPOSED_VEX,
+    STATUS_PATCHED_IN_LATEST,
+    STATUS_UNKNOWN,
+    STATUS_VULNERABLE_IN_LATEST,
+    affected_project_statuses,
+    consumer_columns,
+    consumer_predicate,
+    consumer_status,
+    consumer_summary,
+    direct_columns,
+    direct_status,
+    direct_summary,
+    flag_fields,
+    in_scope,
+    project_key,
+    reached_project_statuses,
+    scope_predicate,
+    summarise_statuses,
+)
+
+logger = logging.getLogger(__name__)
 
 # FalkorDB returns this error when a read query targets a graph key that does
 # not yet exist in Redis.  An empty graph is a valid initial state for a fresh
@@ -57,6 +99,7 @@ MAX_TRANSITIVE_NODES = 50000
 # Optionally allows 'v' prefix (e.g., v1.0.0)
 # Also allows 2-part versions like 1.0 (common in some ecosystems)
 # Also allows Maven-style suffixes like .RELEASE, .Final, .GA, .SNAPSHOT
+# nosemgrep: regex_dos -- linear on adversarial input, see tests/test_semver_pattern_redos.py
 SEMVER_PATTERN = re.compile(
     r"^v?"  # Optional 'v' prefix
     r"(0|[1-9]\d*)"  # Major version
@@ -132,6 +175,14 @@ def iterate_pages(
         offset += chunk
 
 
+_SEVERITY_RANK = {"CRITICAL": 1, "HIGH": 2, "MEDIUM": 3, "LOW": 4}
+
+
+def _severity_rank(severity: Any) -> int:
+    """Sort key: CRITICAL first, then HIGH, MEDIUM, LOW, anything else."""
+    return _SEVERITY_RANK.get(str(severity or "").upper(), 5)
+
+
 class FalkorDBService:
     """Service for FalkorDB graph database operations."""
 
@@ -156,6 +207,8 @@ class FalkorDBService:
             }
             if self.config.password:
                 connection_kwargs["password"] = self.config.password
+            if self.config.username:
+                connection_kwargs["username"] = self.config.username
             if self.config.ssl:
                 connection_kwargs["ssl"] = True
                 connection_kwargs["ssl_cert_reqs"] = ssl.CERT_REQUIRED
@@ -165,6 +218,16 @@ class FalkorDBService:
                     connection_kwargs["ssl_certfile"] = self.config.ssl_certfile
                 if self.config.ssl_keyfile:
                     connection_kwargs["ssl_keyfile"] = self.config.ssl_keyfile
+                # The falkordb client defaults ssl_check_hostname=False and
+                # overrides redis-py's secure default; set it from the shared
+                # rule (DNS hosts verified, IPv4 literal needs mTLS; CWE-297).
+                connection_kwargs.update(
+                    hostname_check_kwargs(
+                        self.config.host,
+                        ssl=True,
+                        mutual_tls=bool(self.config.ssl_certfile and self.config.ssl_keyfile),
+                    )
+                )
             self._db = FalkorDB(**connection_kwargs)
         return self._db
 
@@ -172,6 +235,12 @@ class FalkorDBService:
     def graph(self) -> Graph:
         """Get the graph instance."""
         return self.db.select_graph(self.config.graph_name)
+
+    @property
+    def _result_cap(self) -> int:
+        """The configured result-set cap; the default if the config has none."""
+        cap = getattr(self.config, "resultset_cap", None)
+        return cap if isinstance(cap, int) and cap > 0 else DEFAULT_RESULT_CAP
 
     @property
     def internal_label(self) -> str:
@@ -191,6 +260,30 @@ class FalkorDBService:
             return f"Version:{self.internal_label}"
         return "Version"
 
+    def version_flags_complete(self) -> bool:
+        """Return True once the version-flag backfill has completed at least once.
+
+        Reads the ``(:GraphMeta {key: 'version_flags'})`` marker written by
+        ``Persistence.refresh_all_version_flags``. Before that, the latest view
+        includes unflagged versions (``coalesce(flag, true)``) and responses
+        say so (docs/design/version-scope-filtering.md §5). It is also
+        ``False`` while ``consumers_stale`` is set: an ingest-time consumer
+        refresh failed or was skipped, so a consumer count may be too low
+        until the next backfill (§3.3). Any error reads as ``False``: the
+        flag only adds a warning, never hides rows.
+        """
+        try:
+            result = self.execute_query(
+                "MATCH (m:GraphMeta {key: 'version_flags'})"
+                " RETURN m.backfilled_at, coalesce(m.consumers_stale, false) LIMIT 1"
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            logger.exception("Could not read the version-flag marker")
+            return False
+        if not result or not result[0] or not result[0][0]:
+            return False
+        return not (len(result[0]) > 1 and result[0][1])
+
     @staticmethod
     def _page_clause(limit: int | None, offset: int = 0) -> tuple[str, dict[str, Any]]:
         """Build a parameterised ``SKIP/LIMIT`` clause for paginated list queries.
@@ -208,7 +301,9 @@ class FalkorDBService:
         """Context manager for graph operations."""
         yield self.graph
 
-    def execute_query(self, query: str, params: dict[str, Any] | None = None) -> list[Any]:
+    def execute_query(
+        self, query: str, params: dict[str, Any] | None = None, *, check_cap: bool = True
+    ) -> list[Any]:
         """Execute a read-only query and return results.
 
         An empty graph (no nodes ever written) is treated as a valid empty
@@ -218,15 +313,22 @@ class FalkorDBService:
         Args:
             query: Cypher query string
             params: Query parameters
+            check_cap: Raise :class:`ResultCapReached` when the result
+                reaches the result-set cap (default). Pass ``False`` only
+                for a query whose own ``LIMIT`` is below the cap.
 
         Returns:
             List of result rows.  Returns ``[]`` when the target graph key
             does not yet exist in FalkorDB.
 
         Raises:
+            ResultCapReached: the result has ``config.resultset_cap`` rows or
+                more, so FalkorDB may have cut it without saying so (threat
+                model D4; docs/design/falkordb-query-limits.md). Routes let
+                it propagate to the generic 500 with the request ID.
             redis.exceptions.ResponseError: For any FalkorDB error other than
                 the "empty graph key" condition (e.g. syntax errors, auth
-                failures, server-side faults).
+                failures, server-side faults, ``Query timed out``).
         """
         try:
             result = self.graph.ro_query(query, params or {})
@@ -234,9 +336,14 @@ class FalkorDBService:
             if _EMPTY_GRAPH_ERROR_FRAGMENT in str(exc).lower():
                 return []
             raise
-        return result.result_set
+        rows = result.result_set
+        if check_cap:
+            check_result_cap(len(rows or []), self._result_cap)
+        return rows
 
-    def execute_write(self, query: str, params: dict[str, Any] | None = None) -> list[Any]:
+    def execute_write(
+        self, query: str, params: dict[str, Any] | None = None, *, check_cap: bool = True
+    ) -> list[Any]:
         """Execute a write query (MERGE, CREATE, DELETE, SET) and return results.
 
         ``CREATE`` / ``MERGE`` against an empty graph implicitly create the
@@ -253,6 +360,8 @@ class FalkorDBService:
             does not yet exist in FalkorDB.
 
         Raises:
+            ResultCapReached: the returned rows reached the result-set cap
+                (see :meth:`execute_query`; the write itself is not cut).
             redis.exceptions.ResponseError: For any FalkorDB error other than
                 the "empty graph key" condition.
         """
@@ -262,7 +371,10 @@ class FalkorDBService:
             if _EMPTY_GRAPH_ERROR_FRAGMENT in str(exc).lower():
                 return []
             raise
-        return result.result_set if hasattr(result, "result_set") else []
+        rows = result.result_set if hasattr(result, "result_set") else []
+        if check_cap:
+            check_result_cap(len(rows or []), self._result_cap)
+        return rows
 
     def find_version(
         self,
@@ -314,8 +426,12 @@ class FalkorDBService:
         query = """
             MATCH (v:Version {package_url: $purl})
             RETURN v.project_name, v.name, v.project_group
+            ORDER BY id(v)
             LIMIT 1
         """
+        # ORDER BY: since decision F1 several package versions can share a
+        # purl (a no-group twin and a grouped one); the oldest is returned,
+        # so the answer does not change between calls.
         result = self.execute_query(query, {"purl": purl})
         if result:
             return {
@@ -376,23 +492,38 @@ class FalkorDBService:
         predicate = FalkorDBService._name_predicate(node_var, name, params)
         return f"WHERE {predicate}" if predicate else ""
 
-    def count_all_projects(self, internal_only: bool = False, name: str | None = None) -> int:
+    def _projects_where(self, name: str | None, version_scope: str, params: dict[str, Any]) -> str:
+        """WHERE clause of the projects report: name filter and version scope."""
+        params["version_scope"] = version_scope
+        predicate = self._name_predicate("v", name, params)
+        scope = scope_predicate("v")
+        return f"WHERE {predicate} AND {scope}" if predicate else f"WHERE {scope}"
+
+    def count_all_projects(
+        self,
+        internal_only: bool = False,
+        name: str | None = None,
+        version_scope: str = VERSION_SCOPE_ALL,
+    ) -> int:
         """Count Version nodes for the projects report (same filter as the page query)."""
         node_label = self.get_node_label(internal_only)
         params: dict[str, Any] = {}
-        name_clause = self._name_filter("v", name, params)
-        result = self.execute_query(
-            f"MATCH (v:{node_label}) {name_clause} RETURN count(v) AS n", params
-        )
+        where = self._projects_where(name, version_scope, params)
+        result = self.execute_query(f"MATCH (v:{node_label}) {where} RETURN count(v) AS n", params)
         return int(result[0][0]) if result and result[0] and result[0][0] is not None else 0
 
-    def count_unique_projects(self, internal_only: bool = False, name: str | None = None) -> int:
+    def count_unique_projects(
+        self,
+        internal_only: bool = False,
+        name: str | None = None,
+        version_scope: str = VERSION_SCOPE_ALL,
+    ) -> int:
         """Count distinct project names (same filter as the page query)."""
         node_label = self.get_node_label(internal_only)
         params: dict[str, Any] = {}
-        name_clause = self._name_filter("v", name, params)
+        where = self._projects_where(name, version_scope, params)
         result = self.execute_query(
-            f"MATCH (v:{node_label}) {name_clause} RETURN count(DISTINCT v.project_name) AS n",
+            f"MATCH (v:{node_label}) {where} RETURN count(DISTINCT [coalesce(v.project_group, ''), v.project_name]) AS n",
             params,
         )
         return int(result[0][0]) if result and result[0] and result[0][0] is not None else 0
@@ -403,12 +534,15 @@ class FalkorDBService:
         internal_only: bool = False,
         offset: int = 0,
         name: str | None = None,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> list[dict[str, Any]]:
         """Get all projects with their versions and licence info.
 
         Args:
             limit: Maximum number of results
             internal_only: If True, only include internal-labeled nodes
+            version_scope: ``all``, ``latest`` or ``latest_minor``, applied to
+                the listed versions before paging (design §9, R2)
 
         Returns:
             List of project/version dicts with optional spdx_id and
@@ -420,10 +554,10 @@ class FalkorDBService:
 
         node_label = self.get_node_label(internal_only)
         params: dict[str, Any] = {"limit": limit, "offset": offset}
-        name_clause = self._name_filter("v", name, params)
+        where = self._projects_where(name, version_scope, params)
         query = f"""
             MATCH (v:{node_label})
-            {name_clause}
+            {where}
             OPTIONAL MATCH (v)-[:HAS_LICENSE]->(l:License)
             OPTIONAL MATCH (v)-[:HAS_SOURCE]->(r:SourceRepository)
             OPTIONAL MATCH (v)-[:HAS_TRUST_SCORE]->(t:TrustScore)
@@ -480,20 +614,46 @@ class FalkorDBService:
         """Single source of the Application label filter (page + count parity)."""
         return f"Application:{self.internal_label}" if internal_only else "Application"
 
+    @staticmethod
+    def _scope_from_latest_only(latest_only: bool, version_scope: str | None) -> str:
+        """Map the legacy ``latest_only`` flag onto a version scope.
+
+        An explicit ``version_scope`` wins; ``latest_only=True`` means
+        ``latest``; otherwise ``all`` (the historical service default).
+        """
+        if version_scope:
+            return version_scope
+        return "latest" if latest_only else VERSION_SCOPE_ALL
+
+    def _application_where(
+        self, name: str | None, version_scope: str, params: dict[str, Any]
+    ) -> str:
+        """WHERE clause shared by the applications page and count (parity)."""
+        params["version_scope"] = version_scope
+        predicates = [scope_predicate("app")]
+        name_predicate = self._name_predicate("app", name, params)
+        if name_predicate:
+            predicates.append(name_predicate)
+        return "WHERE " + " AND ".join(predicates)
+
     def count_all_applications(
-        self, internal_only: bool = False, latest_only: bool = False, name: str | None = None
+        self,
+        internal_only: bool = False,
+        latest_only: bool = False,
+        name: str | None = None,
+        version_scope: str | None = None,
     ) -> int:
-        """Count Application nodes (or distinct apps when latest_only) — same filter as page."""
+        """Count Application nodes matching the same filter as the page query.
+
+        ``version_scope`` (``all``/``latest``/``latest_minor``) is applied in
+        the query (docs/design/version-scope-filtering.md §4); ``latest_only``
+        is the legacy alias for ``latest``.
+        """
+        scope = self._scope_from_latest_only(latest_only, version_scope)
         label_filter = self._application_label(internal_only)
         params: dict[str, Any] = {}
-        name_clause = self._name_filter("app", name, params)
-        if latest_only:
-            query = (
-                f"MATCH (app:{label_filter}) {name_clause} "
-                "RETURN count(DISTINCT app.project_name) AS n"
-            )
-        else:
-            query = f"MATCH (app:{label_filter}) {name_clause} RETURN count(app) AS n"
+        where = self._application_where(name, scope, params)
+        query = f"MATCH (app:{label_filter}) {where} RETURN count(app) AS n"
         result = self.execute_query(query, params)
         return int(result[0][0]) if result and result[0] and result[0][0] is not None else 0
 
@@ -518,6 +678,7 @@ class FalkorDBService:
         latest_only: bool = False,
         offset: int = 0,
         name: str | None = None,
+        version_scope: str | None = None,
     ) -> list[dict[str, Any]]:
         """Get all applications with their versions.
 
@@ -526,10 +687,18 @@ class FalkorDBService:
         Args:
             limit: Maximum number of results
             internal_only: If True, only include internal-labeled nodes
-            latest_only: If True, only return the latest version per application
+            latest_only: Legacy alias for ``version_scope="latest"``.
+            offset: Rows to skip (pagination).
+            name: Optional case-insensitive project_name substring filter.
+            version_scope: ``all``, ``latest`` or ``latest_minor``, applied in
+                the query before ``SKIP/LIMIT`` so pages and
+                :meth:`count_all_applications` agree. Replaces the old
+                post-query filter that ran one extra query per project.
 
         Returns:
-            List of application dicts with project_name, version, and metadata
+            List of application dicts with project_name, version, metadata
+            and the version flags (``is_latest``, ``is_latest_minor``,
+            ``latest_version``, ``latest_approximate``).
         """
         # Local import avoids a circular import with utils.purl, which imports
         # get_falkordb_service from this module at load time.
@@ -541,11 +710,12 @@ class FalkorDBService:
         else:
             label_filter = "Application"
 
+        scope = self._scope_from_latest_only(latest_only, version_scope)
         params: dict[str, Any] = {"limit": limit, "offset": offset}
-        name_clause = self._name_filter("app", name, params)
+        where = self._application_where(name, scope, params)
         query = f"""
             MATCH (app:{label_filter})
-            {name_clause}
+            {where}
             OPTIONAL MATCH (app)-[:HAS_LICENSE]->(l:License)
             OPTIONAL MATCH (app)-[:HAS_TRUST_SCORE]->(t:TrustScore)
             WITH app.project_name AS project_name,
@@ -561,11 +731,16 @@ class FalkorDBService:
                  collect(DISTINCT l.risk_category) AS risk_categories,
                  head(collect(t.direct_score)) AS direct_score,
                  head(collect(t.effective_score)) AS effective_score,
-                 head(collect(t.confidence)) AS confidence
+                 head(collect(t.confidence)) AS confidence,
+                 app.is_latest AS is_latest,
+                 app.is_latest_minor AS is_latest_minor,
+                 app.latest_version AS latest_version,
+                 app.latest_approximate AS latest_approximate
             RETURN project_name, version, scan_id, app_id, public_id,
                    repo_url, labels, spdx_ids, risk_categories,
                    direct_score, effective_score, confidence,
-                   project_group, package_url
+                   project_group, package_url,
+                   is_latest, is_latest_minor, latest_version, latest_approximate
             ORDER BY project_name, version
             SKIP $offset LIMIT $limit
         """
@@ -604,37 +779,12 @@ class FalkorDBService:
                     "direct_score": direct_score,
                     "effective_score": effective_score,
                     "confidence": confidence,
+                    "is_latest": row[14] if len(row) > 14 else None,
+                    "is_latest_minor": row[15] if len(row) > 15 else None,
+                    "latest_version": row[16] if len(row) > 16 else None,
+                    "latest_approximate": row[17] if len(row) > 17 else None,
                 }
             )
-
-        if latest_only:
-            # Group by project_name and get the latest version for each
-            project_versions: dict[str, list[dict[str, Any]]] = {}
-            for app in applications:
-                project_name = app["project_name"]
-                if project_name not in project_versions:
-                    project_versions[project_name] = []
-                project_versions[project_name].append(app)
-
-            # For each project, try to get the latest semver version
-            latest_apps = []
-            for project_name, versions in project_versions.items():
-                # Try to find the latest semver version
-                latest_version = self.get_latest_semver_version(project_name, internal_only)
-
-                if latest_version:
-                    # Find the app with the latest version
-                    for app in versions:
-                        if app["version"] == latest_version:
-                            latest_apps.append(app)
-                            break
-                else:
-                    # Not semver compliant, use the last version alphabetically
-                    # (already sorted by version in the query)
-                    if versions:
-                        latest_apps.append(versions[-1])
-
-            return sorted(latest_apps, key=lambda x: x["project_name"])
 
         return applications
 
@@ -643,6 +793,7 @@ class FalkorDBService:
         project_name: str,
         version_name: str | None = None,
         internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> list[dict[str, Any]]:
         """Get direct dependants of a project version.
 
@@ -650,6 +801,7 @@ class FalkorDBService:
             project_name: The project name
             version_name: Optional specific version
             internal_only: If True, only include internal-labeled nodes
+            version_scope: Applied to the dependant (design §9, R2)
 
         Returns:
             List of dependant project/version dicts
@@ -661,23 +813,29 @@ class FalkorDBService:
             query = f"""
                 MATCH (dep:{dep_label})-[r]->(v:{target_label}
                     {{project_name: $project_name, name: $version_name}})
+                WHERE {scope_predicate("dep")}
                 RETURN DISTINCT dep.project_name as dependant_project,
                        dep.name as dependant_version,
                        v.project_name as target_project,
                        v.name as target_version
                 ORDER BY dep.project_name, dep.name
             """
-            params = {"project_name": project_name, "version_name": version_name}
+            params = {
+                "project_name": project_name,
+                "version_name": version_name,
+                "version_scope": version_scope,
+            }
         else:
             query = f"""
                 MATCH (dep:{dep_label})-[r]->(v:{target_label} {{project_name: $project_name}})
+                WHERE {scope_predicate("dep")}
                 RETURN DISTINCT dep.project_name as dependant_project,
                        dep.name as dependant_version,
                        v.project_name as target_project,
                        v.name as target_version
                 ORDER BY dep.project_name, dep.name
             """
-            params = {"project_name": project_name}
+            params = {"project_name": project_name, "version_scope": version_scope}
 
         result = self.execute_query(query, params)
         return [
@@ -813,9 +971,7 @@ class FalkorDBService:
             Tuple ``(latest, prev)``; either element may be ``None`` when there
             are too few versions.
         """
-        return self._latest_and_prev(
-            self.get_all_versions_of_project(project_name, internal_only)
-        )
+        return self._latest_and_prev(self.get_all_versions_of_project(project_name, internal_only))
 
     def get_transitive_dependencies_for_report(
         self,
@@ -910,10 +1066,31 @@ class FalkorDBService:
         Returns:
             List of dependency purls
         """
+        purls, _ = self.walk_transitive_dependency_purls(purl, max_depth=max_depth)
+        return purls
+
+    def walk_transitive_dependency_purls(
+        self, purl: str, max_depth: int | None = None
+    ) -> tuple[list[str], bool]:
+        """Transitive dependency purls of a package, and whether the walk was cut.
+
+        As :meth:`get_transitive_dependency_purls`, plus the ``truncated``
+        flag of :meth:`walk_transitive_dependencies` (the walk stopped at
+        ``max_depth`` or the node cap with a frontier left), so a caller can
+        say the list may be incomplete (review finding M1 of the result-cap
+        fixes, threat model D4).
+
+        Args:
+            purl: Package URL of the root package
+            max_depth: Maximum traversal depth (defaults to DEFAULT_MAX_DEPTH)
+
+        Returns:
+            ``(purls, truncated)``; ``([], False)`` if the purl is unknown.
+        """
         resolved = self.find_version_by_purl(purl)
         if not resolved:
-            return []
-        nodes, _ = self.get_transitive_dependencies(
+            return [], False
+        nodes, _, truncated = self.walk_transitive_dependencies(
             resolved["project_name"],
             resolved["version_name"],
             max_depth=max_depth,
@@ -921,13 +1098,15 @@ class FalkorDBService:
         )
         root_id = f"{resolved['project_name']}:{resolved['version_name']}"
         purls: list[str] = []
+        seen: set[str] = set()  # list membership was O(n^2) at 10,000+ purls
         for node in nodes:
             if node["id"] == root_id:
                 continue
             p = node.get("properties", {}).get("package_url")
-            if p and p not in purls:
+            if p and p not in seen:
+                seen.add(p)
                 purls.append(p)
-        return purls
+        return purls, truncated
 
     def get_transitive_dependant_purls(self, purl: str, max_depth: int | None = None) -> list[str]:
         """Get transitive dependant purls (packages that depend on this one).
@@ -961,6 +1140,77 @@ class FalkorDBService:
             if p and p not in purls:
                 purls.append(p)
         return purls
+
+    def get_transitive_dependants_scoped(
+        self,
+        purl: str,
+        max_depth: int | None = None,
+        internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
+    ) -> list[dict[str, Any]]:
+        """Transitive dependants of a purl with version flags and status.
+
+        Same walk as :meth:`get_transitive_dependant_purls` (structural, no
+        scan_id filter). The walk always crosses external nodes;
+        ``internal_only`` and ``version_scope`` select the listed dependants
+        after it (docs/design/version-scope-filtering.md §4).
+
+        Returns:
+            One dict per distinct dependant purl: ``purl``, ``project_name``,
+            ``project_group``, ``version``, the four flag fields and
+            ``latest_status``. Sorted by project then version.
+
+        Benchmark (2026-12-30, same graph as :meth:`compute_blast_radius`;
+        ``tests/test_version_scope_benchmark.py``): ≈ 100 ms for ``all`` and
+        ``latest`` on v4.24.1 and v4.18.11. It was ≈ 50 ms when the walk was
+        restricted to INTERNAL nodes; it now crosses external nodes (review
+        finding 1).
+        """
+        resolved = self.find_version_by_purl(purl)
+        if not resolved:
+            return []
+        nodes, _, truncated = self.walk_transitive_dependants(
+            resolved["project_name"],
+            resolved["version_name"],
+            max_depth=max_depth,
+            internal_only=False,  # walk everything; internal_only filters the listing
+            skip_scan_filter=True,
+            project_group=resolved.get("project_group"),
+        )
+        root_id = f"{resolved['project_name']}:{resolved['version_name']}"
+        reached: dict[str, dict[str, Any]] = {}
+        internal: set[str] = set()
+        # Every reached node decides its project's status, including ones
+        # without a purl (often the latest Application release); only the
+        # listing is keyed by purl (review 2, finding 7).
+        status_props: list[dict[str, Any]] = []
+        for node in nodes:
+            if node["id"] == root_id:
+                continue
+            props = node.get("properties", {}) or {}
+            status_props.append(props)
+            p = props.get("package_url")
+            if not p or p in reached:
+                continue
+            reached[p] = {
+                "purl": p,
+                "project_name": props.get("project_name") or "",
+                "project_group": props.get("project_group") or "",
+                "version": props.get("name") or "",
+                **flag_fields(props),
+            }
+            if self.internal_label in (node.get("labels") or []):
+                internal.add(p)
+        statuses = reached_project_statuses(status_props, truncated=truncated)
+        listed = []
+        for p, entry in reached.items():
+            entry["latest_status"] = statuses.get(project_key(entry))
+            if internal_only and p not in internal:
+                continue
+            if in_scope(entry, version_scope):
+                listed.append(entry)
+        listed.sort(key=lambda e: (e["project_group"], e["project_name"], e["version"]))
+        return listed
 
     def _get_node_id(self, node: Any) -> str:
         """Generate a unique string ID for a node."""
@@ -1061,7 +1311,13 @@ class FalkorDBService:
     def _build_dependants_query(
         self, target_conditions: list[str], filter_mode: str, internal_only: bool = False
     ) -> str:
-        """Build the Cypher query for finding dependants.
+        """Build the Cypher query for one page of dependants of a batch.
+
+        One row per edge ``(src, tgt, rel_type, rid)``, keyset-paged by the
+        edge id (``$after`` / ``$query_limit``): a batch with more edges than
+        one page is read page by page, never cut (audit finding H2). The text
+        is built from parameter names and the configured, validated label
+        only; every value is a parameter (AGENTS.md rule 9).
 
         Args:
             target_conditions: WHERE conditions for target nodes
@@ -1076,30 +1332,48 @@ class FalkorDBService:
 
         if filter_mode == "single":
             # Application node: filter by single scan_id
-            return f"""
-                MATCH (src:{node_label})-[r]->(tgt:{node_label})
-                WHERE ({where_clause})
-                AND $scan_id IN src.scan_ids
-                RETURN src, tgt, type(r) as rel_type
-                LIMIT $query_limit
-            """
-        if filter_mode == "any":
+            scan_filter = "AND $scan_id IN src.scan_ids"
+        elif filter_mode == "any":
             # Library node: filter by ANY of the scan_ids
             # Include dependants that share at least one scan_id with root
-            return f"""
-                MATCH (src:{node_label})-[r]->(tgt:{node_label})
-                WHERE ({where_clause})
-                AND ANY(sid IN $scan_ids WHERE sid IN src.scan_ids)
-                RETURN src, tgt, type(r) as rel_type
-                LIMIT $query_limit
-            """
-        # No filtering - include all dependants
+            scan_filter = "AND ANY(sid IN $scan_ids WHERE sid IN src.scan_ids)"
+        else:
+            # No filtering - include all dependants
+            scan_filter = ""
         return f"""
             MATCH (src:{node_label})-[r]->(tgt:{node_label})
-            WHERE {where_clause}
-            RETURN src, tgt, type(r) as rel_type
+            WHERE ({where_clause})
+            {scan_filter}
+            AND id(r) > $after
+            RETURN src, tgt, type(r) as rel_type, id(r) AS rid
+            ORDER BY rid
             LIMIT $query_limit
         """
+
+    def _edge_pages(
+        self, query: str, params: dict[str, Any], state: dict[str, Any]
+    ) -> Iterator[list[Any]]:
+        """Rows of an edge query keyset-paged by ``rid`` (its fourth column).
+
+        Pages hold at most :data:`PAGE_ROWS` rows, below the result-set cap,
+        and a short page is the last (audit findings H2, M8). A page that
+        fails (``Query timed out``, a lost connection, ``ResultCapReached``)
+        raises: the request fails with the generic 500 rather than answer
+        from a walk with a hole in it. The old code skipped a failed batch
+        silently.
+        """
+        after = -1
+        while True:
+            page = self.execute_query(query, {**params, "after": after, "query_limit": PAGE_ROWS})
+            yield from page
+            if len(page) < PAGE_ROWS:
+                return
+            last = list(page[-1])
+            if len(last) < 4:
+                # No edge id to page on: the rest cannot be read safely.
+                state["truncated"] = True
+                return
+            after = last[3]
 
     def get_transitive_dependencies(
         self,
@@ -1110,6 +1384,26 @@ class FalkorDBService:
         project_group: str | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """Get transitive dependencies as nodes and edges.
+
+        :meth:`walk_transitive_dependencies` without the ``truncated`` flag;
+        a truncated walk is logged. See that method for the behaviour.
+        """
+        nodes, edges, truncated = self.walk_transitive_dependencies(
+            project_name, version_name, max_depth, internal_only, project_group
+        )
+        if truncated:
+            logger.warning("Transitive dependency walk was truncated (depth or node cap)")
+        return nodes, edges
+
+    def walk_transitive_dependencies(
+        self,
+        project_name: str,
+        version_name: str,
+        max_depth: int | None = None,
+        internal_only: bool = False,
+        project_group: str | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        """Get transitive dependencies as nodes and edges, and whether the walk was cut.
 
         Uses iterative breadth-first traversal to avoid FalkorDB's node limit
         and handle cyclic dependencies gracefully.
@@ -1129,11 +1423,21 @@ class FalkorDBService:
             internal_only: Only include internal-labeled nodes
             project_group: Optional group for root node disambiguation
 
+        Each batch of 100 frontier nodes is read in keyset pages of
+        :data:`PAGE_ROWS` edges ordered by edge id (audit finding M8: one
+        unpaged query per batch was cut at FalkorDB's result-set cap).
+        Measured 2026-12-30 on v4.24.1: 10,500 direct dependencies of one
+        application in 0.4 s (``tests/test_query_limits_integration.py``).
+
         Returns:
-            Tuple of (nodes list, edges list)
+            Tuple of (nodes list, edges list, truncated). ``truncated`` is
+            True when the walk stopped at ``max_depth`` or the node cap with
+            a frontier left. A failed batch query raises
+            (:meth:`_edge_pages`).
         """
         effective_max_depth = max_depth if max_depth is not None else DEFAULT_MAX_DEPTH
         node_label = self.get_node_label(internal_only)
+        state: dict[str, Any] = {"truncated": False}
 
         # Track visited nodes to handle cycles
         visited_ids: set[str] = set()
@@ -1223,7 +1527,9 @@ class FalkorDBService:
                         MATCH (src:{node_label})-[r]->(tgt:{node_label})
                         WHERE ({where_clause})
                         AND $scan_id IN tgt.scan_ids
-                        RETURN DISTINCT src, tgt, type(r) as rel_type
+                        AND id(r) > $after
+                        RETURN src, tgt, type(r) as rel_type, id(r) AS rid
+                        ORDER BY rid LIMIT $query_limit
                     """
                 elif filter_mode == "any":
                     # Library node: filter by ANY of the scan_ids
@@ -1234,24 +1540,23 @@ class FalkorDBService:
                         MATCH (src:{node_label})-[r]->(tgt:{node_label})
                         WHERE ({where_clause})
                         AND ANY(sid IN $scan_ids WHERE sid IN tgt.scan_ids)
-                        RETURN DISTINCT src, tgt, type(r) as rel_type
+                        AND id(r) > $after
+                        RETURN src, tgt, type(r) as rel_type, id(r) AS rid
+                        ORDER BY rid LIMIT $query_limit
                     """
                 else:
                     # No filtering - include all dependencies
                     query = f"""
                         MATCH (src:{node_label})-[r]->(tgt:{node_label})
-                        WHERE {where_clause}
-                        RETURN DISTINCT src, tgt, type(r) as rel_type
+                        WHERE ({where_clause})
+                        AND id(r) > $after
+                        RETURN src, tgt, type(r) as rel_type, id(r) AS rid
+                        ORDER BY rid LIMIT $query_limit
                     """
 
-                try:
-                    result = self.execute_query(query, batch_params)
-                except (TimeoutError, ConnectionError, RuntimeError):
-                    # If query fails (e.g., timeout), continue with what we have
-                    continue
-
-                for row in result:
-                    src_node, tgt_node, rel_type = row
+                # Every page of the batch (a failed page raises).
+                for row in self._edge_pages(query, batch_params, state):
+                    src_node, tgt_node, rel_type = row[0], row[1], row[2]
 
                     src_id = self._get_node_id(src_node)
                     tgt_id = self._get_node_id(tgt_node)
@@ -1283,7 +1588,12 @@ class FalkorDBService:
 
             current_frontier = next_frontier
 
-        return list(nodes_dict.values()), edges
+        truncated = (
+            bool(current_frontier)
+            or len(nodes_dict) >= MAX_TRANSITIVE_NODES
+            or bool(state["truncated"])
+        )
+        return list(nodes_dict.values()), edges, truncated
 
     def get_transitive_dependants(
         self,
@@ -1321,6 +1631,39 @@ class FalkorDBService:
         Returns:
             Tuple of (nodes list, edges list)
         """
+        nodes, edges, _ = self.walk_transitive_dependants(
+            project_name,
+            version_name,
+            max_depth=max_depth,
+            internal_only=internal_only,
+            skip_scan_filter=skip_scan_filter,
+            project_group=project_group,
+        )
+        return nodes, edges
+
+    def walk_transitive_dependants(
+        self,
+        project_name: str,
+        version_name: str,
+        max_depth: int | None = None,
+        internal_only: bool = False,
+        skip_scan_filter: bool = False,
+        project_group: str | None = None,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+        """:meth:`get_transitive_dependants` plus whether the walk was cut short.
+
+        Returns:
+            ``(nodes, edges, truncated)``. ``truncated`` is True when the walk
+            stopped at ``max_depth`` or the node cap with an unexplored
+            frontier left: a project's latest release may lie beyond it, so
+            callers report "unknown" rather than "patched in latest release".
+            A failed batch query raises (see :meth:`_edge_pages`).
+
+        Each batch of 50 frontier nodes is read in keyset pages of
+        :data:`PAGE_ROWS` edges (audit finding H2). Measured 2026-12-30 on
+        v4.24.1: 10,500 direct dependants of one version in 0.5 s (three pages of about 0.15 s)
+        (``tests/test_query_limits_integration.py``).
+        """
         effective_max_depth = max_depth if max_depth is not None else DEFAULT_MAX_DEPTH
 
         # Initialize traversal state (includes scan_id filtering info)
@@ -1340,7 +1683,16 @@ class FalkorDBService:
             if len(next_frontier) == 0:
                 break
 
-        return list(state["nodes_dict"].values()), state["edges"]
+        # A frontier left over means the depth or node cap stopped the walk.
+        # It may contain nodes with no dependants (the next level would have
+        # been empty); counting that as truncated only turns "patched" into
+        # "unknown", never the other way round.
+        truncated = (
+            bool(state["current_frontier"])
+            or self._is_at_capacity(state["nodes_dict"])
+            or bool(state.get("truncated"))
+        )
+        return list(state["nodes_dict"].values()), state["edges"], truncated
 
     def _init_dependants_traversal_state(
         self,
@@ -1409,6 +1761,7 @@ class FalkorDBService:
             "scan_id": scan_id,
             "scan_ids": scan_ids,
             "internal_only": internal_only,
+            "truncated": False,
         }
 
     def _is_at_capacity(self, nodes_dict: dict[str, Any]) -> bool:
@@ -1469,9 +1822,6 @@ class FalkorDBService:
         if not target_conditions:
             return batch_frontier
 
-        # Set query limit
-        batch_params["query_limit"] = min(self._get_remaining_capacity(state["nodes_dict"]), 5000)
-
         # Add scan_id filtering parameters based on filter mode
         filter_mode = state.get("filter_mode", "none")
         internal_only = state.get("internal_only", False)
@@ -1480,21 +1830,18 @@ class FalkorDBService:
         elif filter_mode == "any":
             batch_params["scan_ids"] = state.get("scan_ids", [])
 
-        # Execute query
+        # Every page of the batch (audit finding H2: one LIMIT 5000 query
+        # with no ORDER BY lost an arbitrary subset of a wider batch).
         query = self._build_dependants_query(target_conditions, filter_mode, internal_only)
-        try:
-            result = self.execute_query(query, batch_params)
-        except (TimeoutError, ConnectionError, RuntimeError, MemoryError):
-            return batch_frontier
 
         # Use set to deduplicate results by (src_id, tgt_id) pair
         seen_in_batch: set[tuple[str, str]] = set()
 
-        for row in result:
+        for row in self._edge_pages(query, batch_params, state):
             if self._is_at_capacity(state["nodes_dict"]):
                 break
 
-            src_node, tgt_node, rel_type = row
+            src_node, tgt_node, rel_type = row[0], row[1], row[2]
             src_id = self._get_node_id(src_node)
             tgt_id = self._get_node_id(tgt_node)
             # Skip duplicates within this batch
@@ -1564,8 +1911,17 @@ class FalkorDBService:
         longest_only: bool = True,
         project_group: str | None = None,
         name: str | None = None,
+        version_scope: str = VERSION_SCOPE_ALL,
+        with_paths: bool = True,
     ) -> dict[str, Any]:
         """Get dependants with partition levels and dependency paths.
+
+        ``with_paths=False`` skips the simple-path enumeration (the costly
+        part) for callers that only need partitions and statuses, such as
+        :meth:`get_vulnerability_dependants`; ``paths`` is then empty and
+        ``max_path_edges`` equals the partition. ``stats.truncated`` says
+        whether the walk stopped at ``max_depth`` or the node cap; statuses
+        are then "unknown" rather than "patched in latest release".
 
         For each dependant, calculates:
         - Partition level (longest path from target - for vulnerability prioritization)
@@ -1581,17 +1937,26 @@ class FalkorDBService:
             name: Optional case-insensitive substring filter on the dependant's
                 project_name. Applied to the listed dependants (and the derived
                 stats); the full graph is still traversed for path analysis.
+            version_scope: ``all``, ``latest`` or ``latest_minor``. Selects the
+                listed dependants the same way as ``name``: the walk must visit
+                every version, because a project's latest release can depend on
+                an old version of an intermediate library
+                (docs/design/version-scope-filtering.md §4). Each dependant
+                carries ``latest_status`` computed from the full walk.
 
         Returns:
             Dict with target info, stats, and dependants list
         """
         name_lower = name.lower() if name else None
-        # Get transitive dependants
-        nodes, edges = self.get_transitive_dependants(
+        # Get transitive dependants. The walk always crosses external nodes:
+        # an internal app can reach the target through an external package.
+        # internal_only selects the listed dependants below (security review
+        # 2026-12-30, finding 1).
+        nodes, edges, truncated = self.walk_transitive_dependants(
             project_name,
             version_name,
             max_depth,
-            internal_only,
+            False,
             project_group=project_group,
         )
 
@@ -1688,10 +2053,22 @@ class FalkorDBService:
                         partitions[successor] = new_dist
                         changed = True
 
+        # Per-project status from every reachable dependant, before the scope
+        # selects which ones are listed.
+        statuses = reached_project_statuses(
+            (
+                data.get("properties") or {}
+                for node_id, data in node_data.items()
+                if node_id != root_id and partitions.get(node_id, -1) >= 0
+            ),
+            truncated=truncated,
+        )
+
         # Build dependants list with partition and paths
         dependants_list = []
         max_partition = 0
         unique_projects = set()
+        hidden_by_scope = 0
 
         for node_id, data in node_data.items():
             if node_id == root_id:
@@ -1704,48 +2081,57 @@ class FalkorDBService:
             if name_lower and name_lower not in data.get("project_name", "").lower():
                 continue  # Doesn't match the name filter
 
+            if internal_only and self.internal_label not in (data.get("labels") or []):
+                continue  # External node: walked through, not listed
+
+            props = data.get("properties") or {}
+            if not in_scope(props, version_scope):
+                hidden_by_scope += 1
+                continue  # Older release; skipped before the costly path search
+
             max_partition = max(max_partition, partition)
             unique_projects.add(data.get("project_name", ""))
 
             # Find paths from dependant to target
             # The partition value is the longest path length, so use it as cutoff
             paths = []
-            max_path_edges = 0
-            try:
-                # Use partition as the cutoff - this is the known longest path length
-                # Add small buffer in case of rounding/edge cases
-                path_cutoff = partition + 2
-                all_paths = nx.all_simple_paths(graph, node_id, root_id, cutoff=path_cutoff)
-                # Collect paths, sort by length descending (longest first)
-                raw_paths = list(all_paths)
-                raw_paths.sort(key=len, reverse=True)
+            max_path_edges = 0 if with_paths else partition
+            if with_paths:
+                try:
+                    # Use partition as the cutoff - this is the known longest path length
+                    # Add small buffer in case of rounding/edge cases
+                    path_cutoff = partition + 2
+                    all_paths = nx.all_simple_paths(graph, node_id, root_id, cutoff=path_cutoff)
+                    # Collect paths, sort by length descending (longest first)
+                    raw_paths = list(all_paths)
+                    raw_paths.sort(key=len, reverse=True)
 
-                if raw_paths:
-                    max_path_edges = len(raw_paths[0]) - 1  # Longest path edges
+                    if raw_paths:
+                        max_path_edges = len(raw_paths[0]) - 1  # Longest path edges
 
-                    if longest_only:
-                        # Only include paths with the maximum length (the longest paths)
-                        longest_len = len(raw_paths[0])
-                        for path in raw_paths:
-                            if len(path) < longest_len:
-                                break  # Sorted descending, so stop when shorter
-                            path_str = [
-                                f"{node_data.get(p, {}).get('project_name', p)}@"
-                                f"{node_data.get(p, {}).get('version', '')}"
-                                for p in path
-                            ]
-                            paths.append(path_str)
-                    else:
-                        # Include up to 50 paths (longest first)
-                        for path in raw_paths[:50]:
-                            path_str = [
-                                f"{node_data.get(p, {}).get('project_name', p)}@"
-                                f"{node_data.get(p, {}).get('version', '')}"
-                                for p in path
-                            ]
-                            paths.append(path_str)
-            except nx.NetworkXError:
-                pass
+                        if longest_only:
+                            # Only include paths with the maximum length (the longest paths)
+                            longest_len = len(raw_paths[0])
+                            for path in raw_paths:
+                                if len(path) < longest_len:
+                                    break  # Sorted descending, so stop when shorter
+                                path_str = [
+                                    f"{node_data.get(p, {}).get('project_name', p)}@"
+                                    f"{node_data.get(p, {}).get('version', '')}"
+                                    for p in path
+                                ]
+                                paths.append(path_str)
+                        else:
+                            # Include up to 50 paths (longest first)
+                            for path in raw_paths[:50]:
+                                path_str = [
+                                    f"{node_data.get(p, {}).get('project_name', p)}@"
+                                    f"{node_data.get(p, {}).get('version', '')}"
+                                    for p in path
+                                ]
+                                paths.append(path_str)
+                except nx.NetworkXError:
+                    pass
 
             dependants_list.append(
                 {
@@ -1757,6 +2143,9 @@ class FalkorDBService:
                     "labels": data.get("labels", []),
                     "paths": paths,
                     "path_count": len(paths),
+                    "project_group": props.get("project_group") or "",
+                    **flag_fields(props),
+                    "latest_status": statuses.get(project_key(props)),
                 }
             )
 
@@ -1776,6 +2165,9 @@ class FalkorDBService:
                 "total_dependants": len(dependants_list),
                 "max_partition": max_partition,
                 "unique_projects": len(unique_projects),
+                "version_scope": version_scope,
+                "hidden_by_scope": hidden_by_scope,
+                "truncated": truncated,
             },
             "dependants": dependants_list,
         }
@@ -1862,12 +2254,18 @@ class FalkorDBService:
         ]
 
     def find_snapshot_dependencies(
-        self, internal_only: bool = False, limit: int | None = None, offset: int = 0
+        self,
+        internal_only: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> list[dict[str, Any]]:
         """Find all applications with SNAPSHOT dependencies.
 
         Args:
             internal_only: If True, only include internal-labeled nodes
+            version_scope: Applied to the depending application version
+                (design §9, R2)
             limit: Page size for paginated reads (``None`` returns all rows)
             offset: Number of rows to skip (paginated reads)
 
@@ -1876,9 +2274,10 @@ class FalkorDBService:
         """
         node_label = self.get_node_label(internal_only)
         page_clause, params = self._page_clause(limit, offset)
+        params["version_scope"] = version_scope
         query = f"""
             MATCH (app:{node_label})-[r]->(dep:{node_label})
-            WHERE dep.name CONTAINS 'SNAPSHOT'
+            WHERE dep.name CONTAINS 'SNAPSHOT' AND {scope_predicate("app")}
             RETURN app.project_name as application,
                    app.name as app_version,
                    dep.project_name as dependency,
@@ -1897,16 +2296,18 @@ class FalkorDBService:
             for row in result
         ]
 
-    def count_snapshot_dependencies(self, internal_only: bool = False) -> int:
+    def count_snapshot_dependencies(
+        self, internal_only: bool = False, version_scope: str = VERSION_SCOPE_ALL
+    ) -> int:
         """Count SNAPSHOT dependency edges (same filter as the page query)."""
         node_label = self.get_node_label(internal_only)
         result = self.execute_query(
             f"""
             MATCH (app:{node_label})-[r]->(dep:{node_label})
-            WHERE dep.name CONTAINS 'SNAPSHOT'
+            WHERE dep.name CONTAINS 'SNAPSHOT' AND {scope_predicate("app")}
             RETURN count(r) AS n
             """,
-            {},
+            {"version_scope": version_scope},
         )
         return int(result[0][0]) if result and result[0] and result[0][0] is not None else 0
 
@@ -1972,9 +2373,7 @@ class FalkorDBService:
     def count_self_dependencies(self, internal_only: bool = False) -> int:
         """Count self-dependency edges (same filter as the page query)."""
         node_label = self.get_node_label(internal_only)
-        result = self.execute_query(
-            f"MATCH (v:{node_label})-[r]->(v) RETURN count(r) AS n", {}
-        )
+        result = self.execute_query(f"MATCH (v:{node_label})-[r]->(v) RETURN count(r) AS n", {})
         return int(result[0][0]) if result and result[0] and result[0][0] is not None else 0
 
     def count_self_dependency_projects(self, internal_only: bool = False) -> int:
@@ -2337,7 +2736,11 @@ class FalkorDBService:
         return len(self.get_ecosystem_breakdown(internal_only=internal_only))
 
     def get_unreleased_in_production(
-        self, internal_only: bool = False, limit: int | None = None, offset: int = 0
+        self,
+        internal_only: bool = False,
+        limit: int | None = None,
+        offset: int = 0,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> list[dict[str, Any]]:
         """Find applications depending on unreleased dependency versions.
 
@@ -2350,15 +2753,15 @@ class FalkorDBService:
             internal_only: If True, only include internal-labeled nodes.
             limit: Max rows to return (``None`` = all); ``offset`` to skip.
             offset: Rows to skip (pagination).
+            version_scope: Applied to the depending application version
+                (design §9, R2).
 
         Returns:
             List of dicts: ``application``, ``application_version``,
             ``dependency``, ``dependency_version``, ``reason``.
         """
         suspects = [
-            s
-            for s in self.find_non_semver_versions(internal_only)
-            if not s.get("released", True)
+            s for s in self.find_non_semver_versions(internal_only) if not s.get("released", True)
         ]
         if not suspects:
             return []
@@ -2369,14 +2772,16 @@ class FalkorDBService:
         node_label = self.get_node_label(internal_only)
         query = f"""
             MATCH (dep:{node_label})-[r]->(v:{node_label})
-            WHERE v.project_name IN $projects
+            WHERE v.project_name IN $projects AND {scope_predicate("dep")}
             RETURN DISTINCT dep.project_name AS application,
                    dep.name AS application_version,
                    v.project_name AS dependency,
                    v.name AS dependency_version
             ORDER BY dep.project_name, dep.name, v.project_name, v.name
         """
-        result = self.execute_query(query, {"projects": target_projects})
+        result = self.execute_query(
+            query, {"projects": target_projects, "version_scope": version_scope}
+        )
 
         rows: list[dict[str, Any]] = []
         for row in result:
@@ -2400,77 +2805,94 @@ class FalkorDBService:
             return rows[offset : offset + limit]
         return rows
 
-    def count_unreleased_in_production(self, internal_only: bool = False) -> int:
+    def count_unreleased_in_production(
+        self, internal_only: bool = False, version_scope: str = VERSION_SCOPE_ALL
+    ) -> int:
         """Count application→unreleased-dependency edges (see sibling method)."""
-        return len(self.get_unreleased_in_production(internal_only=internal_only))
+        return len(
+            self.get_unreleased_in_production(
+                internal_only=internal_only, version_scope=version_scope
+            )
+        )
 
     def get_dependency_freshness(
         self, internal_only: bool = False, limit: int | None = None, offset: int = 0
     ) -> list[dict[str, Any]]:
-        """Fleet-wide dependency-freshness: consumers on latest / latest-1 / stale.
+        """Fleet-wide dependency freshness (``scope=all``): latest / latest-1 / stale.
 
         For every dependency library with at least one consumer, rank its
         versions (semver-aware) to find latest / latest-1, then classify each
-        consuming edge and aggregate. Ordered by fan-in (consumer count) so the
-        highest-impact upgrade targets sort first. Libraries with no consumers
-        are omitted (nothing to upgrade).
+        consuming edge and aggregate. A library is a ``(project_group,
+        project_name)`` pair, so same-named libraries in different groups stay
+        apart, and only ``DEPENDENCY_VERSION`` edges count (design
+        ``dependency-freshness-upstream.md`` §1, §4.5). Ordered by fan-in
+        (consumer count), then name and group, in Cypher, so a page reads only
+        its own libraries' versions. Libraries with no consumers are omitted.
 
         Args:
-            internal_only: If True, only include internal-labeled nodes.
-            limit: Max rows to return (``None`` = all); ``offset`` to skip.
+            internal_only: If True, both ends must carry the internal label.
+            limit: Max rows to return (``None`` = all, read in pages of
+                ``DB_STREAM_CHUNK``); ``offset`` to skip.
             offset: Rows to skip (pagination).
 
         Returns:
-            List of dicts: ``target_project``, ``latest``, ``prev``,
-            ``consumers``, ``on_latest``, ``on_latest_or_prev``, ``stale``,
-            ``pct_stale``.
+            List of dicts: ``project_group``, ``target_project``, ``latest``,
+            ``prev``, ``consumers``, ``on_latest``, ``on_latest_or_prev``,
+            ``stale``, ``pct_stale``.
         """
+        if limit is None:
+            return [
+                row
+                for page in iterate_pages(
+                    lambda off, lim: self.get_dependency_freshness(internal_only, lim, off)
+                )
+                for row in page
+            ]
         node_label = self.get_node_label(internal_only)
-
-        # All versions per library, to establish the true latest / latest-1
-        # (the latest version may itself have zero consumers).
-        versions_by_lib: dict[str, list[str]] = {}
-        for row in self.execute_query(
-            f"""
-            MATCH (v:{node_label})
-            WITH v.project_name AS lib, collect(DISTINCT v.name) AS versions
-            RETURN lib, versions
-            """,
-            {},
-        ):
-            versions_by_lib[row[0]] = [v for v in (row[1] or []) if v]
-
-        # Consumer (fan-in) counts per (library, target version).
         consumer_rows = self.execute_query(
             f"""
-            MATCH (dep:{node_label})-[r]->(v:{node_label})
-            WITH v.project_name AS lib, v.name AS target_version,
-                 count(DISTINCT dep) AS consumers
-            RETURN lib, target_version, consumers
+            MATCH (dep:{node_label})-[:DEPENDENCY_VERSION]->(v:{node_label})
+            WITH coalesce(v.project_group, '') AS grp, v.project_name AS lib,
+                 v.name AS target_version, count(DISTINCT dep) AS consumers
+            WITH grp, lib, sum(consumers) AS total, collect([target_version, consumers]) AS edges
+            RETURN grp, lib, total, edges
+            ORDER BY total DESC, lib ASC, grp ASC
+            SKIP $offset LIMIT $limit
             """,
-            {},
+            {"offset": int(offset), "limit": int(limit)},
         )
+        if not consumer_rows:
+            return []
 
-        by_lib: dict[str, list[tuple[str, int]]] = {}
-        for row in consumer_rows:
-            lib, target_version = row[0], row[1]
-            consumers = int(row[2]) if row[2] is not None else 0
-            by_lib.setdefault(lib, []).append((target_version, consumers))
+        # Every version of each library on this page, to establish the true
+        # latest / latest-1 (the latest version may itself have no consumers).
+        keys = [[row[0], row[1]] for row in consumer_rows]
+        versions_by_lib: dict[tuple[str, str], list[str]] = {}
+        for row in self.execute_query(
+            f"""
+            UNWIND $keys AS k
+            MATCH (v:{node_label} {{project_name: k[1]}})
+            WHERE coalesce(v.project_group, '') = k[0]
+            RETURN k[0], k[1], collect(DISTINCT v.name)
+            """,
+            {"keys": keys},
+        ):
+            versions_by_lib[(row[0], row[1])] = [v for v in (row[2] or []) if v]
 
         rows: list[dict[str, Any]] = []
-        for lib, edges in by_lib.items():
-            latest, prev = self._latest_and_prev(versions_by_lib.get(lib, []))
+        for grp, lib, _total, raw_edges in consumer_rows:
+            edges = [(e[0], int(e[1] or 0)) for e in (raw_edges or [])]
+            latest, prev = self._latest_and_prev(versions_by_lib.get((grp, lib), []))
             total_consumers = sum(c for _, c in edges)
             on_latest = sum(c for tv, c in edges if latest is not None and tv == latest)
             on_prev = sum(c for tv, c in edges if prev is not None and tv == prev)
             on_latest_or_prev = on_latest + on_prev
             stale = total_consumers - on_latest_or_prev
-            pct_stale = (
-                round(stale / total_consumers * 100, 1) if total_consumers else 0.0
-            )
+            pct_stale = round(stale / total_consumers * 100, 1) if total_consumers else 0.0
             rows.append(
                 {
-                    "target_project": lib,
+                    "project_group": grp or "",
+                    "target_project": lib or "",
                     "latest": latest or "",
                     "prev": prev or "",
                     "consumers": total_consumers,
@@ -2480,16 +2902,39 @@ class FalkorDBService:
                     "pct_stale": pct_stale,
                 }
             )
-
-        rows.sort(key=lambda r: (-r["consumers"], -r["pct_stale"], r["target_project"]))
-
-        if limit is not None:
-            return rows[offset : offset + limit]
         return rows
 
     def count_dependency_freshness(self, internal_only: bool = False) -> int:
-        """Count libraries with at least one consumer (see sibling method)."""
-        return len(self.get_dependency_freshness(internal_only=internal_only))
+        """Count libraries (group and name) with at least one consumer, in Cypher."""
+        node_label = self.get_node_label(internal_only)
+        rows = self.execute_query(
+            f"""
+            MATCH (:{node_label})-[:DEPENDENCY_VERSION]->(v:{node_label})
+            WITH DISTINCT coalesce(v.project_group, '') AS grp, v.project_name AS lib
+            RETURN count(*)
+            """,
+            {},
+        )
+        return int(rows[0][0] or 0) if rows else 0
+
+    def dependency_freshness_reader(self) -> FreshnessReader:
+        """Queries of the latest-scope dependency-freshness report (design §4.5).
+
+        See :mod:`sbom_graph_api.services.dependency_freshness`.
+        """
+        return FreshnessReader(self.execute_query, self.internal_label)
+
+    def dependency_freshness_report_reader(self) -> PrecomputedFreshnessReader:
+        """The report's reader: precomputed rows if usable, else the live query.
+
+        Create one per request (it reads the precomputed marker once). Design
+        §15; see :class:`~sbom_graph_api.services.dependency_freshness.PrecomputedFreshnessReader`.
+        """
+        return PrecomputedFreshnessReader(
+            self.execute_query,
+            self.internal_label,
+            freshness_precomputed_max_age_seconds(),
+        )
 
     def _categorize_non_semver_version(self, version: str) -> str:
         """Categorize why a version doesn't follow SemVer.
@@ -2672,6 +3117,7 @@ class FalkorDBService:
         project_name: str,
         internal_only: bool = False,
         name: str | None = None,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> dict[str, Any]:
         """Get usage statistics for all versions of a library across the org.
 
@@ -2688,6 +3134,10 @@ class FalkorDBService:
             name: Optional case-insensitive substring filter on the dependant's
                 project_name. Versions with no matching dependant are dropped and
                 per-version / total counts are recomputed from the matches.
+            version_scope: ``all``, ``latest`` or ``latest_minor``, applied to
+                the *dependants* (the projects being reported); every version
+                of the library is still listed (design §9, R2). Each
+                dependant carries its version flags.
 
         Returns:
             Dict with:
@@ -2699,17 +3149,14 @@ class FalkorDBService:
         internal_label = self.config.internal_label
         name_lower = name.lower() if name else None
 
-        # Build the internal filter clause
-        internal_filter = ""
-        if internal_only:
-            internal_filter = f" AND '{internal_label}' IN labels(dependant)"
-
-        # Query to find all versions and their direct dependants
+        # Constant text; the label, internal_only and scope are parameters
+        # (AGENTS.md rule 9).
         query = f"""
             MATCH (v:Version {{project_name: $project_name}})
             OPTIONAL MATCH (dependant:Version)-[:DEPENDENCY_VERSION]->(v)
-            WHERE dependant IS NULL OR dependant.project_name <> $project_name
-            {internal_filter}
+            WHERE dependant IS NULL OR (dependant.project_name <> $project_name
+              AND (NOT $internal_only OR $internal_label IN labels(dependant))
+              AND {scope_predicate("dependant")})
             WITH v, collect(DISTINCT dependant) as dependants
             RETURN v.name as version,
                    v.project_group as project_group,
@@ -2719,16 +3166,27 @@ class FalkorDBService:
                     {{project_name: d.project_name,
                       version: d.name,
                       project_group: d.project_group,
+                      is_latest: d.is_latest,
+                      is_latest_minor: d.is_latest_minor,
                       labels: labels(d)}}] as dependants
             ORDER BY v.name DESC
         """
 
-        result = self.graph.query(query, {"project_name": project_name})
+        # Through execute_query, so the result-set backstop applies.
+        result = self.execute_query(
+            query,
+            {
+                "project_name": project_name,
+                "internal_only": internal_only,
+                "internal_label": internal_label,
+                "version_scope": version_scope,
+            },
+        )
 
         versions: list[dict[str, Any]] = []
         total_dependants = 0
 
-        for row in result.result_set:
+        for row in result:
             version_name = row[0]
             project_group = row[1]
             labels = row[2] if row[2] else []
@@ -2748,6 +3206,8 @@ class FalkorDBService:
                             "version": dep.get("version", ""),
                             "project_group": dep.get("project_group", ""),
                             "is_internal": internal_label in dep_labels,
+                            "is_latest": dep.get("is_latest"),
+                            "is_latest_minor": dep.get("is_latest_minor"),
                         }
                     )
 
@@ -2806,6 +3266,7 @@ class FalkorDBService:
         """
         effective_max_depth = max_depth if max_depth is not None else DEFAULT_MAX_DEPTH
         node_label = self.get_node_label(internal_only)
+        state: dict[str, Any] = {"truncated": False}
 
         # Track visited nodes to handle cycles
         visited_ids: set[str] = set()
@@ -2871,17 +3332,14 @@ class FalkorDBService:
                 # Query for direct dependencies only (depth 1) - no scan_id filter
                 query = f"""
                     MATCH (src:{node_label})-[r]->(tgt:{node_label})
-                    WHERE {where_clause}
-                    RETURN DISTINCT src, tgt, type(r) as rel_type
+                    WHERE ({where_clause}) AND id(r) > $after
+                    RETURN src, tgt, type(r) as rel_type, id(r) AS rid
+                    ORDER BY rid LIMIT $query_limit
                 """
 
-                try:
-                    result = self.execute_query(query, batch_params)
-                except (TimeoutError, ConnectionError, RuntimeError):
-                    continue
-
-                for row in result:
-                    src_node, tgt_node, rel_type = row
+                # Keyset-paged like walk_transitive_dependencies (audit M8).
+                for row in self._edge_pages(query, batch_params, state):
+                    src_node, tgt_node, rel_type = row[0], row[1], row[2]
 
                     src_id = self._get_node_id(src_node)
                     tgt_id = self._get_node_id(tgt_node)
@@ -2913,6 +3371,8 @@ class FalkorDBService:
 
             current_frontier = next_frontier
 
+        if state["truncated"]:
+            logger.warning("Unfiltered dependency walk could not page a batch")
         return list(nodes_dict.values()), edges
 
     @staticmethod
@@ -2923,191 +3383,220 @@ class FalkorDBService:
         """Case-insensitive fnmatch on ``defect_id`` (FalkorDB has no ``=~``)."""
         pat = pattern.strip().lower()
         return [
-            v
-            for v in items
-            if fnmatch.fnmatch((v.get("defect_id") or "").strip().lower(), pat)
+            v for v in items if fnmatch.fnmatch((v.get("defect_id") or "").strip().lower(), pat)
         ]
+
+    #: Severity ordering shared by the vulnerability report queries.
+    #: Rows per page when the whole vulnerability list is needed.
+    _VULN_FETCH_PAGE = 5000
+
+    _SEVERITY_ORDER = """
+                CASE d.severity
+                    WHEN 'CRITICAL' THEN 1
+                    WHEN 'critical' THEN 1
+                    WHEN 'HIGH' THEN 2
+                    WHEN 'high' THEN 2
+                    WHEN 'MEDIUM' THEN 3
+                    WHEN 'medium' THEN 3
+                    WHEN 'LOW' THEN 4
+                    WHEN 'low' THEN 4
+                    ELSE 5
+                END,
+                COALESCE(d.cvss_score, d.cvss) DESC,
+                id(d)"""
+
+    def _vulnerability_defect_filter(
+        self, defect_id_match: str | None, params: dict[str, Any]
+    ) -> tuple[str, bool]:
+        """Return ``(WHERE clause on d, use_glob_postfilter)`` for defect_id_match."""
+        if not defect_id_match:
+            return "", False
+        if defect_id_match_uses_glob(defect_id_match):
+            return "", True
+        params["defect_id_prefix"] = defect_id_match_prefix_for_starts_with(defect_id_match)
+        return (
+            "            WHERE toLower(toString(COALESCE(d.defect_id, d.id, '')))"
+            " STARTS WITH $defect_id_prefix\n",
+            False,
+        )
+
+    def _vulnerability_rows_query(self, where_d: str, page_clause: str) -> str:
+        """Vulnerability report query: one row per defect.
+
+        ``version_scope`` and ``internal_only`` (both parameters) select
+        defects by the applications that *consume* an affected version
+        (:func:`~sbom_graph_api.utils.version_scope.consumer_predicate`;
+        maintainer decision 2026-12-30). Every affected version is collected
+        with a ``listed`` flag, so the per-project status (is the vulnerable
+        project's own latest release affected?) still sees all of them, and a
+        defect is returned when at least one version is listed. Each version
+        carries its flags, consumer counts and its own VEX statements, so the
+        statuses need no extra query (docs/design/version-scope-filtering.md
+        §4).
+        """
+        return f"""
+            MATCH (v:Version)-[:VERSION_DEFECT]->(d:Defect)
+            OPTIONAL MATCH (v)-[:HAS_VEX]->(s:VexStatement)-[:REFERS_TO]->(d)
+            WITH d, v, collect({{status: s.status, timestamp: s.timestamp}}) AS v_vex
+            WITH d,
+                 collect(DISTINCT {{
+                     project_name: v.project_name,
+                     version: v.name,
+                     project_group: v.project_group,
+                     is_latest: v.is_latest,
+                     is_latest_minor: v.is_latest_minor,
+                     latest_version: v.latest_version,
+                     latest_approximate: v.latest_approximate,
+                     listed: {consumer_predicate("v")},
+                     {consumer_columns("v")},
+                     {direct_columns("v")},
+                     vex: v_vex
+                 }}) AS entries
+            WHERE any(e IN entries WHERE e.listed)
+            WITH d, entries,
+                 reduce(acc = [], e IN [x IN entries WHERE x.listed] | acc + e.vex)
+                     AS vex_statements
+{where_d}            RETURN COALESCE(d.defect_id, d.id) AS defect_id,
+                   COALESCE(d.title, d.description) AS title,
+                   d.description AS description,
+                   d.severity AS severity,
+                   COALESCE(d.cvss_score, d.cvss) AS cvss_score,
+                   d.cwe_id AS cwe_id,
+                   d.published_date AS published_date,
+                   d.last_enriched_at AS last_enriched_at,
+                   d.aliases AS aliases,
+                   d.enrichment_source AS enrichment_source,
+                   entries,
+                   vex_statements
+            ORDER BY {self._SEVERITY_ORDER}
+            {page_clause}
+        """
+
+    def _vulnerability_row_to_dict(self, row: list[Any]) -> dict[str, Any]:
+        """Convert a :meth:`_vulnerability_rows_query` row to the report dict.
+
+        ``affected_versions`` lists the versions in scope (consumed by an
+        application in scope). ``project_status`` uses every affected version.
+        ``consumer_status`` says whether a latest application release still
+        ships an exposed affected version, explained by ``consuming_apps``.
+        """
+        everything: list[dict[str, Any]] = []
+        for entry in row[10] or []:
+            if not isinstance(entry, dict):
+                continue
+            item = {k: v for k, v in entry.items() if k != "vex"}
+            item["vex_status"] = self._latest_vex_status(entry.get("vex") or [])
+            everything.append(item)
+        affected = [
+            {k: v for k, v in e.items() if k != "listed"} for e in everything if e.get("listed")
+        ]
+        project_status = affected_project_statuses(everything)
+        counts = summarise_statuses(project_status)
+        return {
+            "defect_id": row[0],
+            "title": row[1],
+            "description": row[2],
+            "severity": row[3],
+            "cvss_score": row[4],
+            "cwe_id": row[5],
+            "published_date": row[6],
+            "last_enriched_at": row[7],
+            "aliases": row[8] or [],
+            "enrichment_source": row[9],
+            "affected_versions": affected,
+            "vex_status": self._latest_vex_status(row[11] or []),
+            "project_status": project_status,
+            "vulnerable_in_latest_count": counts["vulnerable_in_latest"],
+            "patched_in_latest_count": counts["patched_in_latest"],
+            "consumer_status": consumer_status(everything),
+            **consumer_summary(affected),
+            "direct_status": direct_status(everything),
+            **direct_summary(affected),
+        }
 
     def get_all_vulnerabilities(
         self,
         internal_only: bool = False,
         defect_id_match: str | None = None,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> list[dict[str, Any]]:
         """Get all vulnerabilities with their affected versions and VEX status.
-
-        Includes vex_status (most recent VEX statement status, or null) per
-        vulnerability via OPTIONAL MATCH to VexStatement nodes.
 
         Args:
             internal_only: If True, only include vulnerabilities affecting
                           internal-labeled nodes
             defect_id_match: Optional validated prefix or ``*``-glob filter
                 (matched case-insensitively against defect id / primary id).
+            version_scope: ``all``, ``latest`` or ``latest_minor``; applied to
+                the affected versions inside the query. A defect with no
+                affected version in scope is not returned.
 
         Returns:
-            List of vulnerability dicts with severity, affected versions,
-            vex_status, etc.
+            List of vulnerability dicts with severity, affected versions (with
+            version flags and per-version VEX status), vex_status, and
+            ``project_status`` (one entry per affected project).
         """
-        where_prefix = ""
-        query_params: dict[str, Any] = {}
-        use_glob_postfilter = False
-        if defect_id_match:
-            use_glob_postfilter = defect_id_match_uses_glob(defect_id_match)
-            if not use_glob_postfilter:
-                where_prefix = """
-                WHERE toLower(toString(COALESCE(d.defect_id, d.id, ''))) STARTS WITH $defect_id_prefix
-"""
-                query_params["defect_id_prefix"] = (
-                    defect_id_match_prefix_for_starts_with(defect_id_match)
-                )
-
-        version_label = self.get_node_label(internal_only)
-        if internal_only:
-            query = f"""
-                MATCH (v:{version_label})-[:VERSION_DEFECT]->(d:Defect)
-                OPTIONAL MATCH (v)-[:HAS_VEX]->(s:VexStatement)-[:REFERS_TO]->(d)
-                WITH d,
-                     collect(DISTINCT {{
-                         project_name: v.project_name,
-                         version: v.name,
-                         project_group: v.project_group
-                     }}) AS affected_versions,
-                     collect(DISTINCT {{
-                         status: s.status,
-                         timestamp: s.timestamp
-                     }}) AS vex_statements
-{where_prefix}                RETURN COALESCE(d.defect_id, d.id) AS defect_id,
-                       COALESCE(d.title, d.description) AS title,
-                       d.description AS description,
-                       d.severity AS severity,
-                       COALESCE(d.cvss_score, d.cvss) AS cvss_score,
-                       d.cwe_id AS cwe_id,
-                       d.published_date AS published_date,
-                       d.last_enriched_at AS last_enriched_at,
-                       d.aliases AS aliases,
-                       d.enrichment_source AS enrichment_source,
-                       affected_versions,
-                       vex_statements
-                ORDER BY
-                    CASE d.severity
-                        WHEN 'CRITICAL' THEN 1
-                        WHEN 'critical' THEN 1
-                        WHEN 'HIGH' THEN 2
-                        WHEN 'high' THEN 2
-                        WHEN 'MEDIUM' THEN 3
-                        WHEN 'medium' THEN 3
-                        WHEN 'LOW' THEN 4
-                        WHEN 'low' THEN 4
-                        ELSE 5
-                    END,
-                    COALESCE(d.cvss_score, d.cvss) DESC
-            """
-        else:
-            query = f"""
-                MATCH (v:Version)-[:VERSION_DEFECT]->(d:Defect)
-                OPTIONAL MATCH (v)-[:HAS_VEX]->(s:VexStatement)-[:REFERS_TO]->(d)
-                WITH d,
-                     collect(DISTINCT {{
-                         project_name: v.project_name,
-                         version: v.name,
-                         project_group: v.project_group
-                     }}) AS affected_versions,
-                     collect(DISTINCT {{
-                         status: s.status,
-                         timestamp: s.timestamp
-                     }}) AS vex_statements
-{where_prefix}                RETURN COALESCE(d.defect_id, d.id) AS defect_id,
-                       COALESCE(d.title, d.description) AS title,
-                       d.description AS description,
-                       d.severity AS severity,
-                       COALESCE(d.cvss_score, d.cvss) AS cvss_score,
-                       d.cwe_id AS cwe_id,
-                       d.published_date AS published_date,
-                       d.last_enriched_at AS last_enriched_at,
-                       d.aliases AS aliases,
-                       d.enrichment_source AS enrichment_source,
-                       affected_versions,
-                       vex_statements
-                ORDER BY
-                    CASE d.severity
-                        WHEN 'CRITICAL' THEN 1
-                        WHEN 'critical' THEN 1
-                        WHEN 'HIGH' THEN 2
-                        WHEN 'high' THEN 2
-                        WHEN 'MEDIUM' THEN 3
-                        WHEN 'medium' THEN 3
-                        WHEN 'LOW' THEN 4
-                        WHEN 'low' THEN 4
-                        ELSE 5
-                    END,
-                    COALESCE(d.cvss_score, d.cvss) DESC
-            """
-
-        result = self.execute_query(query, query_params)
-
-        vulnerabilities = []
-        for row in result:
-            vex_statements = row[11] or []
-            vex_status = self._latest_vex_status(vex_statements)
-
-            vulnerabilities.append(
-                {
-                    "defect_id": row[0],
-                    "title": row[1],
-                    "description": row[2],
-                    "severity": row[3],
-                    "cvss_score": row[4],
-                    "cwe_id": row[5],
-                    "published_date": row[6],
-                    "last_enriched_at": row[7],
-                    "aliases": row[8] or [],
-                    "enrichment_source": row[9],
-                    "affected_versions": row[10] if row[10] else [],
-                    "vex_status": vex_status,
-                }
+        query_params: dict[str, Any] = {
+            "version_scope": version_scope,
+            "internal_only": internal_only,
+        }
+        where_d, use_glob = self._vulnerability_defect_filter(defect_id_match, query_params)
+        # Paged below FalkorDB's result-set cap (10,000 rows by default), which
+        # would otherwise cut the list silently (review finding HIGH 1). The
+        # order ends in id(d), so pages neither overlap nor skip.
+        page_clause, _ = self._page_clause(self._VULN_FETCH_PAGE, 0)
+        query = self._vulnerability_rows_query(where_d, page_clause)
+        vulnerabilities: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            page = self.execute_query(
+                query, {**query_params, "offset": offset, "limit": self._VULN_FETCH_PAGE}
             )
-
-        if defect_id_match and use_glob_postfilter:
+            vulnerabilities.extend(self._vulnerability_row_to_dict(row) for row in page)
+            if len(page) < self._VULN_FETCH_PAGE:
+                break
+            offset += self._VULN_FETCH_PAGE
+        if defect_id_match and use_glob:
             vulnerabilities = self._filter_vulnerabilities_defect_glob(
                 vulnerabilities,
                 defect_id_match,
             )
-
         return vulnerabilities
 
     def get_vulnerability_summary_stats(
         self,
         internal_only: bool = False,
         defect_id_match: str | None = None,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> dict[str, Any]:
         """Return aggregate stats (severity counts, VEX coverage) in a single query.
 
         Used to build the stats block on the paginated HTML report without
-        fetching all row data (PERF-001).
+        fetching all row data (PERF-001). ``version_scope`` filters the
+        affected versions exactly as the page query does. Measured
+        2026-12-30 on v4.24.1: 10,522 defects in 0.2 s
+        (``tests/test_query_limits_integration.py``).
         """
-        where_clause = ""
-        query_params: dict[str, Any] = {}
-
-        if defect_id_match and not defect_id_match_uses_glob(defect_id_match):
-            where_clause = (
-                "                WHERE toLower(toString(COALESCE(d.defect_id, d.id, '')))"
-                " STARTS WITH $defect_id_prefix\n"
-            )
-            query_params["defect_id_prefix"] = defect_id_match_prefix_for_starts_with(
-                defect_id_match
-            )
-
-        version_label = self.get_node_label(internal_only)
+        query_params: dict[str, Any] = {
+            "version_scope": version_scope,
+            "internal_only": internal_only,
+        }
+        where_d, use_glob = self._vulnerability_defect_filter(defect_id_match, query_params)
         query = f"""
-            MATCH (v:{version_label})-[:VERSION_DEFECT]->(d:Defect)
+            MATCH (v:Version)-[:VERSION_DEFECT]->(d:Defect)
+            WHERE {consumer_predicate("v")}
             OPTIONAL MATCH (v)-[:HAS_VEX]->(s:VexStatement)-[:REFERS_TO]->(d)
             WITH d,
                  collect(DISTINCT {{version: v.name}}) AS affected_versions,
                  collect(DISTINCT s.status) AS statuses
-{where_clause}            RETURN d.severity AS severity,
-                   size(affected_versions) AS affected_count,
-                   size([x IN statuses WHERE x IS NOT NULL]) AS vex_count
+{where_d}            WITH toUpper(coalesce(d.severity, 'UNKNOWN')) AS severity,
+                 size(affected_versions) AS affected_count,
+                 size([x IN statuses WHERE x IS NOT NULL]) AS vex_count
+            RETURN severity, count(*) AS defects, sum(affected_count) AS affected,
+                   sum(CASE WHEN vex_count > 0 THEN 1 ELSE 0 END) AS with_vex
         """
+        # Aggregated in Cypher: one row per severity (audit finding M14: one
+        # row per defect was cut at the result-set cap past 10,000 defects).
         result = self.execute_query(query, query_params)
 
         severity_counts: dict[str, int] = {}
@@ -3115,15 +3604,14 @@ class FalkorDBService:
         total_with_vex = 0
 
         for row in result:
-            sev = (row[0] or "UNKNOWN").upper()
-            severity_counts[sev] = severity_counts.get(sev, 0) + 1
-            total_affected += row[1] or 0
-            if row[2]:
-                total_with_vex += 1
+            sev = row[0] or "UNKNOWN"
+            severity_counts[sev] = severity_counts.get(sev, 0) + int(row[1] or 0)
+            total_affected += int(row[2] or 0)
+            total_with_vex += int(row[3] or 0)
 
-        if defect_id_match and defect_id_match_uses_glob(defect_id_match):
+        if defect_id_match and use_glob:
             # glob: must fall back to the full list for accurate counts
-            all_vulns = self.get_all_vulnerabilities(internal_only, defect_id_match)
+            all_vulns = self.get_all_vulnerabilities(internal_only, defect_id_match, version_scope)
             severity_counts = {}
             total_affected = 0
             total_with_vex = 0
@@ -3149,101 +3637,59 @@ class FalkorDBService:
         vex_filter: str | None = None,
         offset: int = 0,
         limit: int | None = None,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> list[dict[str, Any]]:
-        """Paged fetch of vulnerabilities with optional VEX/defect_id filters (PERF-001/SEC-003)."""
-        where_prefix = ""
-        query_params: dict[str, Any] = {}
-        use_glob_postfilter = False
+        """Paged fetch of vulnerabilities with optional VEX/defect_id/scope filters.
 
-        if defect_id_match:
-            use_glob_postfilter = defect_id_match_uses_glob(defect_id_match)
-            if not use_glob_postfilter:
-                where_prefix = (
-                    "                WHERE toLower(toString(COALESCE(d.defect_id, d.id, '')))"
-                    " STARTS WITH $defect_id_prefix\n"
-                )
-                query_params["defect_id_prefix"] = defect_id_match_prefix_for_starts_with(
-                    defect_id_match
-                )
+        ``version_scope`` is a query parameter applied before ``SKIP/LIMIT``,
+        and :meth:`count_all_vulnerabilities` applies the same predicate, so
+        page counts stay correct (PERF-001/SEC-003, todo.md 18.2).
 
+        Benchmark (2026-12-30, FalkorDB v4.24.1, 12,000 Version nodes:
+        3,000 internal projects × 4 versions, 1,000 affected versions over
+        300 defects, 33,200 edges; ``tests/test_version_scope_benchmark.py``):
+        first page of 100 ≈ 31 ms (``all``) / 29 ms (``latest``); the count
+        ≈ 10 ms / 7 ms. Every affected version is now collected per defect
+        (so the per-project status sees all of them) and filtered by its
+        precomputed consumer counts; before that change (filter on the
+        vulnerable node's own flags, v4.18.11) the page took 20 / 10 ms.
+        """
+        query_params: dict[str, Any] = {
+            "version_scope": version_scope,
+            "internal_only": internal_only,
+        }
+        where_d, use_glob = self._vulnerability_defect_filter(defect_id_match, query_params)
+        if (defect_id_match and use_glob) or vex_filter in (
+            "hide_not_affected",
+            "under_investigation",
+        ):
+            # These filters run in Python (fnmatch; the latest-VEX rule), so
+            # they must run before paging or pages come back short and drift
+            # from count_all_vulnerabilities, which filters the same full
+            # list (review 2, finding 8). Only these filtered requests pay for
+            # the full fetch.
+            filtered = self._apply_vex_filter(
+                self.get_all_vulnerabilities(internal_only, defect_id_match, version_scope),
+                vex_filter,
+            )
+            if limit is None:
+                return filtered[offset:]
+            return filtered[offset : offset + limit]
         page_clause, page_params = self._page_clause(limit, offset)
         query_params.update(page_params)
-
-        version_label = self.get_node_label(internal_only)
-        query = f"""
-            MATCH (v:{version_label})-[:VERSION_DEFECT]->(d:Defect)
-            OPTIONAL MATCH (v)-[:HAS_VEX]->(s:VexStatement)-[:REFERS_TO]->(d)
-            WITH d,
-                 collect(DISTINCT {{
-                     project_name: v.project_name,
-                     version: v.name,
-                     project_group: v.project_group
-                 }}) AS affected_versions,
-                 collect(DISTINCT {{
-                     status: s.status,
-                     timestamp: s.timestamp
-                 }}) AS vex_statements
-{where_prefix}            RETURN COALESCE(d.defect_id, d.id) AS defect_id,
-                   COALESCE(d.title, d.description) AS title,
-                   d.description AS description,
-                   d.severity AS severity,
-                   COALESCE(d.cvss_score, d.cvss) AS cvss_score,
-                   d.cwe_id AS cwe_id,
-                   d.published_date AS published_date,
-                   d.last_enriched_at AS last_enriched_at,
-                   d.aliases AS aliases,
-                   d.enrichment_source AS enrichment_source,
-                   affected_versions,
-                   vex_statements
-            ORDER BY
-                CASE d.severity
-                    WHEN 'CRITICAL' THEN 1
-                    WHEN 'critical' THEN 1
-                    WHEN 'HIGH' THEN 2
-                    WHEN 'high' THEN 2
-                    WHEN 'MEDIUM' THEN 3
-                    WHEN 'medium' THEN 3
-                    WHEN 'LOW' THEN 4
-                    WHEN 'low' THEN 4
-                    ELSE 5
-                END,
-                COALESCE(d.cvss_score, d.cvss) DESC
-            {page_clause}
-        """
-
+        query = self._vulnerability_rows_query(where_d, page_clause)
         result = self.execute_query(query, query_params)
+        return [self._vulnerability_row_to_dict(row) for row in result]
 
-        vulnerabilities: list[dict[str, Any]] = []
-        for row in result:
-            vex_statements = row[11] or []
-            vex_status = self._latest_vex_status(vex_statements)
-            vulnerabilities.append({
-                "defect_id": row[0],
-                "title": row[1],
-                "description": row[2],
-                "severity": row[3],
-                "cvss_score": row[4],
-                "cwe_id": row[5],
-                "published_date": row[6],
-                "last_enriched_at": row[7],
-                "aliases": row[8] or [],
-                "enrichment_source": row[9],
-                "affected_versions": row[10] if row[10] else [],
-                "vex_status": vex_status,
-            })
-
-        if defect_id_match and use_glob_postfilter:
-            vulnerabilities = self._filter_vulnerabilities_defect_glob(
-                vulnerabilities, defect_id_match
-            )
-
+    @staticmethod
+    def _apply_vex_filter(
+        vulnerabilities: list[dict[str, Any]], vex_filter: str | None
+    ) -> list[dict[str, Any]]:
+        """Apply the report's VEX filter to rows (by their latest VEX status)."""
         if vex_filter == "hide_not_affected":
-            vulnerabilities = [v for v in vulnerabilities if v.get("vex_status") != "not_affected"]
-        elif vex_filter == "under_investigation":
-            vulnerabilities = [
-                v for v in vulnerabilities if v.get("vex_status") == "under_investigation"
-            ]
-
+            return [v for v in vulnerabilities if v.get("vex_status") != "not_affected"]
+        if vex_filter == "under_investigation":
+            return [v for v in vulnerabilities if v.get("vex_status") == "under_investigation"]
         return vulnerabilities
 
     def count_all_vulnerabilities(
@@ -3251,41 +3697,32 @@ class FalkorDBService:
         internal_only: bool = False,
         defect_id_match: str | None = None,
         vex_filter: str | None = None,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> int:
-        """Count vulnerabilities matching filters (PERF-001 — backs pagination)."""
+        """Count vulnerabilities matching filters (PERF-001 — backs pagination).
+
+        Applies the same ``version_scope`` predicate as the page query.
+        """
         if vex_filter and vex_filter != "all":
-            all_vulns = self.get_all_vulnerabilities(internal_only, defect_id_match)
-            if vex_filter == "hide_not_affected":
-                return sum(1 for v in all_vulns if v.get("vex_status") != "not_affected")
-            if vex_filter == "under_investigation":
-                return sum(1 for v in all_vulns if v.get("vex_status") == "under_investigation")
-            return len(all_vulns)
+            all_vulns = self.get_all_vulnerabilities(internal_only, defect_id_match, version_scope)
+            return len(self._apply_vex_filter(all_vulns, vex_filter))
 
-        where_clause = ""
-        query_params: dict[str, Any] = {}
+        query_params: dict[str, Any] = {
+            "version_scope": version_scope,
+            "internal_only": internal_only,
+        }
+        where_d, use_glob = self._vulnerability_defect_filter(defect_id_match, query_params)
+        if defect_id_match and use_glob:
+            return len(self.get_all_vulnerabilities(internal_only, defect_id_match, version_scope))
 
-        if defect_id_match and not defect_id_match_uses_glob(defect_id_match):
-            where_clause = (
-                "                WHERE toLower(toString(COALESCE(d.defect_id, d.id, '')))"
-                " STARTS WITH $defect_id_prefix\n"
-            )
-            query_params["defect_id_prefix"] = defect_id_match_prefix_for_starts_with(
-                defect_id_match
-            )
-
-        version_label = self.get_node_label(internal_only)
         query = f"""
-            MATCH (v:{version_label})-[:VERSION_DEFECT]->(d:Defect)
-            WITH d
-{where_clause}            RETURN COUNT(DISTINCT d) AS total
+            MATCH (v:Version)-[:VERSION_DEFECT]->(d:Defect)
+            WHERE {consumer_predicate("v")}
+            WITH DISTINCT d
+{where_d}            RETURN COUNT(d) AS total
         """
         result = self.execute_query(query, query_params)
         raw = result[0][0] if result else 0
-
-        if defect_id_match and defect_id_match_uses_glob(defect_id_match):
-            all_vulns = self.get_all_vulnerabilities(internal_only, defect_id_match)
-            return len(all_vulns)
-
         return int(raw) if raw is not None else 0
 
     def _latest_vex_status(
@@ -3306,10 +3743,13 @@ class FalkorDBService:
         if not valid:
             return None
 
-        # Sort by timestamp descending; null timestamps go last
+        # Sort by timestamp descending; null timestamps go last. With
+        # reverse=True the first tuple element must be HIGHER for statements
+        # that have a timestamp (security review 2026-12-30, finding 3: the
+        # old key put undated statements first).
         def _sort_key(s: dict[str, Any]) -> tuple[int, str]:
             ts = s.get("timestamp")
-            return (0 if ts else 1, str(ts) if ts else "")
+            return (1 if ts else 0, str(ts) if ts else "")
 
         sorted_stmts = sorted(valid, key=_sort_key, reverse=True)
         return sorted_stmts[0].get("status")
@@ -3365,11 +3805,280 @@ class FalkorDBService:
             "affected_versions": affected,
         }
 
+    #: Node columns shared by the CVE impact queries (constant text).
+    _IMPACT_NODE_COLUMNS = (
+        "id({n}) AS id, {n}.project_name AS project_name,"
+        " {n}.project_group AS project_group, {n}.name AS version,"
+        " {n}.package_url AS purl, labels({n}) AS labels,"
+        " {n}.is_latest AS is_latest, {n}.is_latest_minor AS is_latest_minor,"
+        " {n}.latest_version AS latest_version,"
+        " {n}.latest_approximate AS latest_approximate"
+    )
+    #: Affected versions with their VEX statements, paged by node id (one row
+    #: per version, at most ``$limit``: FalkorDB cuts results at 10,000 rows).
+    #: ``WITH d`` makes the walk start at the defect, not an id-range scan of
+    #: every Version (same planner behaviour as the hop query below).
+    _IMPACT_AFFECTED_QUERY = (
+        """
+        MATCH (d:Defect) WHERE d.defect_id = $defect_id OR d.id = $defect_id
+        WITH d
+        MATCH (v:Version)-[:VERSION_DEFECT]->(d)
+        WHERE id(v) > $after
+        OPTIONAL MATCH (v)-[:HAS_VEX]->(s:VexStatement)-[:REFERS_TO]->(d)
+        WITH v, collect({status: s.status, timestamp: s.timestamp}) AS vex
+        RETURN """
+        + _IMPACT_NODE_COLUMNS.format(n="v")
+        + """, vex
+        ORDER BY id LIMIT $limit"""
+    )
+    #: One reverse hop from a batch of node ids, one row per dependant ``u``
+    #: with the batch ids it depends on (``vias``), paged by ``id(u)`` so no
+    #: page reaches FalkorDB's result-set cap (review finding HIGH 1). The
+    #: ``WITH v, i`` keeps the planner starting from ``v``: without it the
+    #: ``id(u) > $after`` filter turns into an id-range scan of every ``u``
+    #: per batch id, which timed out at 2,000 ids (measured 2026-12-30).
+    _IMPACT_DEPENDANTS_QUERY = (
+        """
+        UNWIND $ids AS i
+        MATCH (v:Version) WHERE id(v) = i
+        WITH v, i
+        MATCH (u:Version)-[:DEPENDENCY_VERSION]->(v)
+        WHERE id(u) > $after
+        WITH u, collect(i) AS vias
+        RETURN """
+        + _IMPACT_NODE_COLUMNS.format(n="u")
+        + """, vias
+        ORDER BY id LIMIT $limit"""
+    )
+    #: Node cap of the walk, both sections (threat model D4).
+    MAX_IMPACT_NODES = 20_000
+    #: Edge cap of the walk: rows for already-visited nodes cost work too.
+    MAX_IMPACT_EDGES = 200_000
+    _IMPACT_BATCH = 2000
+    #: Rows per page; well under FalkorDB's default RESULTSET_SIZE (10,000).
+    _IMPACT_PAGE = 5000
+    _IMPACT_COLUMNS = (
+        "id",
+        "project_name",
+        "project_group",
+        "version",
+        "purl",
+        "labels",
+        "is_latest",
+        "is_latest_minor",
+        "latest_version",
+        "latest_approximate",
+        "extra",
+    )
+
+    @staticmethod
+    def _impact_node(row: dict[str, Any], internal_label: str) -> dict[str, Any]:
+        labels = list(row.get("labels") or [])
+        return {
+            "project_name": row.get("project_name") or "",
+            "project_group": row.get("project_group") or "",
+            "version": row.get("version") or "",
+            "purl": row.get("purl") or "",
+            "is_internal": internal_label in labels,
+            "is_application": "Application" in labels,
+            "is_latest": row.get("is_latest"),
+            "is_latest_minor": row.get("is_latest_minor"),
+            "latest_version": row.get("latest_version"),
+            "latest_approximate": row.get("latest_approximate"),
+        }
+
+    def _impact_pages(self, query: str, params: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        """Rows of a keyset-paged impact query (``$after`` / ``$limit`` on ``id``).
+
+        The last column is returned as ``extra`` (``vex`` or ``vias``).
+        """
+        after = -1
+        while True:
+            page = self.execute_query(query, {**params, "after": after, "limit": self._IMPACT_PAGE})
+            for row in page:
+                yield dict(zip(self._IMPACT_COLUMNS, list(row), strict=False))
+            if len(page) < self._IMPACT_PAGE:
+                return
+            after = list(page[-1])[0]
+
+    def _impact_hop(self, ids: list[int]) -> Iterator[dict[str, Any]]:
+        """Dependants of ``ids``: one row per dependant, ``extra`` = its vias."""
+        for begin in range(0, len(ids), self._IMPACT_BATCH):
+            yield from self._impact_pages(
+                self._IMPACT_DEPENDANTS_QUERY, {"ids": ids[begin : begin + self._IMPACT_BATCH]}
+            )
+
+    def get_cve_impact(
+        self,
+        defect_id: str,
+        version_scope: str = VERSION_SCOPE_ALL,
+        internal_only: bool = False,
+        max_depth: int = 25,
+    ) -> dict[str, Any] | None:
+        """Direct dependants and affected applications of a CVE (design §9, R3/R4).
+
+        Args:
+            defect_id: A validated defect id.
+            version_scope: ``all``, ``latest`` or ``latest_minor``; filters the
+                reported endpoints only (the direct dependant, the
+                application). Paths may pass through older versions.
+            internal_only: List only INTERNAL-labelled endpoints. The walk
+                still crosses external nodes.
+            max_depth: Reverse-walk depth bound for the applications section.
+
+        Returns:
+            ``None`` when the defect is unknown. Otherwise a dict with
+            ``affected_versions`` (each with ``vex_status`` and ``exposed``),
+            ``direct_dependants`` (each with ``via`` and ``latest_status``),
+            ``affected_applications`` (each with ``path``, ``depth`` and
+            ``latest_status``) and ``stats`` (``truncated``,
+            ``nodes_visited``, ``edges_read``, ``max_depth``). Both sections
+            take ``latest_status`` from the whole walk: a project is
+            ``vulnerable_in_latest`` when its latest release reaches an
+            exposed affected version by any path. A walk cut by
+            ``max_depth``, :data:`MAX_IMPACT_NODES` or
+            :data:`MAX_IMPACT_EDGES` sets ``truncated`` and reports projects
+            without a reached latest release as ``unknown``, never
+            ``patched_in_latest``.
+
+        Every query is constant text with parameters (AGENTS.md rule 9), and
+        every result is keyset-paged below FalkorDB's result-set cap.
+        Measured 2026-12-30 on v4.24.1 (benchmark graph, 800+ dependants):
+        about 23 ms; 10,500 dependants of one version: see
+        tests/test_version_scope_benchmark.py.
+        """
+        label = self.internal_label
+        nodes: dict[int, dict[str, Any]] = {}
+        affected: list[dict[str, Any]] = []
+        exposed_ids: list[int] = []
+        truncated = False
+        for row in self._impact_pages(self._IMPACT_AFFECTED_QUERY, {"defect_id": defect_id}):
+            if len(nodes) >= self.MAX_IMPACT_NODES:
+                truncated = True
+                break
+            node = self._impact_node(row, label)
+            vex_status = self._latest_vex_status(row.get("extra") or [])
+            node["vex_status"] = vex_status
+            node["exposed"] = vex_status not in NOT_EXPOSED_VEX
+            nodes[row["id"]] = node
+            affected.append(node)
+            if node["exposed"]:
+                exposed_ids.append(row["id"])
+        if not affected and not self.get_vulnerability_by_id(defect_id):
+            return None
+
+        def selected(node: dict[str, Any]) -> bool:
+            if internal_only and not node["is_internal"]:
+                return False
+            return in_scope(node, version_scope)
+
+        def label_of(node: dict[str, Any]) -> str:
+            return f"{node['project_name']}@{node['version']}"
+
+        # One bounded, multi-source reverse BFS. Level 1 is section (a);
+        # every reached application is section (b). The first parent of each
+        # node is kept (smallest via id), so each path is a shortest one.
+        parent: dict[int, int | None] = dict.fromkeys(exposed_ids)
+        depth: dict[int, int] = dict.fromkeys(exposed_ids, 0)
+        direct_vias: dict[int, list[int]] = {}
+        edges = 0
+        frontier = sorted(set(exposed_ids))
+        level = 0
+        while frontier and not truncated:
+            if level >= max_depth:
+                # Cut off only if the next hop would reach something new.
+                truncated = any(row["id"] not in parent for row in self._impact_hop(frontier))
+                break
+            level += 1
+            nxt: list[int] = []
+            for row in self._impact_hop(frontier):
+                nid = row["id"]
+                # A self-dependency is not a dependant (review finding LOW 7).
+                vias = [v for v in row.get("extra") or [] if v != nid]
+                if not vias:
+                    continue
+                edges += len(vias)
+                if edges > self.MAX_IMPACT_EDGES:
+                    truncated = True
+                    break
+                if level == 1:
+                    direct_vias[nid] = vias
+                if nid in parent:
+                    continue
+                if len(parent) >= self.MAX_IMPACT_NODES:
+                    truncated = True
+                    break
+                parent[nid] = min(vias)
+                depth[nid] = level
+                nodes.setdefault(nid, self._impact_node(row, label))
+                nxt.append(nid)
+            frontier = nxt
+
+        statuses = reached_project_statuses([nodes[i] for i in parent], truncated=truncated)
+
+        def status_of(node: dict[str, Any]) -> str:
+            return statuses.get(project_key(node), STATUS_UNKNOWN)
+
+        public = ("vex_status", "exposed")
+        direct_listed = []
+        for nid, vias in direct_vias.items():
+            node = nodes.get(nid)
+            if node is None:
+                continue
+            entry = {k: v for k, v in node.items() if k not in public}
+            entry["via"] = sorted({label_of(nodes[v]) for v in vias if v in nodes})
+            entry["latest_status"] = status_of(node)
+            if selected(entry):
+                direct_listed.append(entry)
+
+        apps = []
+        for nid in parent:
+            node = nodes[nid]
+            if not node["is_application"]:
+                continue
+            path = []
+            cur: int | None = nid
+            while cur is not None:
+                path.append(label_of(nodes[cur]))
+                cur = parent[cur]
+            entry = {
+                **{k: v for k, v in node.items() if k not in public},
+                "depth": depth[nid],
+                "path": path,
+                "latest_status": status_of(node),
+            }
+            if selected(entry):
+                apps.append(entry)
+
+        def order(n: dict[str, Any]) -> tuple[str, str, str]:
+            return (n["project_group"], n["project_name"], n["version"])
+
+        direct_listed.sort(key=order)
+        apps.sort(key=order)
+        affected.sort(key=order)
+        return {
+            "affected_versions": affected,
+            "direct_dependants": direct_listed,
+            "affected_applications": apps,
+            "stats": {
+                "affected_versions": len(affected),
+                "exposed_versions": len(exposed_ids),
+                "direct_dependants": len(direct_listed),
+                "affected_applications": len(apps),
+                "nodes_visited": len(parent),
+                "edges_read": edges,
+                "max_depth": max_depth,
+                "truncated": truncated,
+            },
+        }
+
     def get_vulnerability_dependants(
         self,
         defect_id: str,
         max_depth: int | None = None,
         internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
+        vuln: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Get all dependants affected by a vulnerability.
 
@@ -3381,12 +4090,22 @@ class FalkorDBService:
             defect_id: The vulnerability ID
             max_depth: Maximum traversal depth
             internal_only: If True, only include internal-labeled nodes
+            version_scope: ``all``, ``latest`` or ``latest_minor``; selects the
+                listed dependants after the full walk (design §4). Every
+                dependant carries ``latest_status``: ``vulnerable_in_latest``
+                when its project's latest release is also exposed,
+                ``patched_in_latest`` when only older releases are.
+            vuln: The vulnerability as returned by
+                :meth:`get_vulnerability_by_id`, when the caller already has
+                it (saves a query); fetched otherwise.
 
         Returns:
             List of dependant dicts with partition info, ordered by partition ASC
         """
         # First, get the vulnerability and its directly affected versions
-        vuln = self.get_vulnerability_by_id(defect_id, internal_only=False)
+        # (callers that already hold it pass ``vuln``; review finding 7).
+        if vuln is None:
+            vuln = self.get_vulnerability_by_id(defect_id, internal_only=False)
         if not vuln:
             return []
 
@@ -3396,6 +4115,7 @@ class FalkorDBService:
 
         # Collect all dependants from all affected versions
         all_dependants: dict[str, dict[str, Any]] = {}
+        truncated = False
 
         for affected in affected_versions:
             project_name = affected.get("project_name")
@@ -3405,13 +4125,18 @@ class FalkorDBService:
                 continue
 
             # Get dependants with partition info for this affected version
+            # Only partitions and flags are used here: skip path enumeration
+            # (security review 2026-12-30, finding 7).
             result = self.get_dependants_with_partitions_and_paths(
                 project_name=project_name,
                 version_name=version,
                 max_depth=max_depth,
                 internal_only=internal_only,
                 longest_only=True,
+                project_group=affected.get("project_group"),
+                with_paths=False,
             )
+            truncated = truncated or bool(result.get("stats", {}).get("truncated"))
 
             dependants = result.get("dependants", [])
 
@@ -3430,6 +4155,11 @@ class FalkorDBService:
                         "partition": partition,
                         "is_internal": is_internal,
                         "labels": labels,
+                        "project_group": dep.get("project_group") or "",
+                        "is_latest": dep.get("is_latest"),
+                        "is_latest_minor": dep.get("is_latest_minor"),
+                        "latest_version": dep.get("latest_version"),
+                        "latest_approximate": dep.get("latest_approximate"),
                         "affected_by": [
                             {
                                 "project_name": project_name,
@@ -3447,83 +4177,190 @@ class FalkorDBService:
                     if new_affected not in existing_affected:
                         existing_affected.append(new_affected)
 
+        statuses = reached_project_statuses(all_dependants.values(), truncated=truncated)
+        listed = []
+        for dep_entry in all_dependants.values():
+            dep_entry["latest_status"] = statuses.get(project_key(dep_entry))
+            if in_scope(dep_entry, version_scope):
+                listed.append(dep_entry)
+
         # Sort by partition ascending (closest to vulnerability first)
         sorted_dependants = sorted(
-            all_dependants.values(),
+            listed,
             key=lambda x: (x["partition"], x["project_name"], x["version"]),
         )
 
         return sorted_dependants
+
+    #: Centrality modes (maintainer decision 2026-12-30). ``latest``: each
+    #: internal project's latest released version. ``library``: the library as
+    #: a whole, across every version.
+    CENTRALITY_MODES = ("latest", "library")
+
+    #: Same project test for a neighbour ``x`` of a node in project
+    #: (``grp``, ``name``): a dependency on another release of one's own
+    #: project (shading, bridges) is not a dependant and not a dependency.
+    _SAME_PROJECT = "(x.project_name = name AND coalesce(x.project_group, '') = grp)"
+
+    def _centrality_core(self, mode: str) -> str:
+        """Return the shared MATCH/aggregation text for a centrality mode.
+
+        Only ``DEPENDENCY_VERSION`` edges count: before 2026-12-30 the report
+        counted every relationship, so SBOM records, licences, trust scores,
+        defects, source repositories and the project node inflated both
+        degrees. Neighbours are counted as distinct projects
+        (``[group, name]``), so a project that depends on three versions counts
+        once; ``dependant_versions`` keeps the raw count of depending versions.
+
+        The text is constant per mode apart from the configured internal label
+        (a validated config value, as everywhere in this service); no request
+        data is formatted into it (AGENTS.md rule 9).
+
+        Raises:
+            ValueError: ``mode`` is not one of :data:`CENTRALITY_MODES`.
+        """
+        if mode not in self.CENTRALITY_MODES:
+            raise ValueError("mode must be 'latest' or 'library'")
+        label = self.get_node_label(True)
+        same_in = self._SAME_PROJECT.replace("x.", "u.")
+        same_out = self._SAME_PROJECT.replace("x.", "c.")
+        in_key = (
+            "count(DISTINCT CASE WHEN u IS NULL THEN NULL"
+            " ELSE [coalesce(u.project_group, ''), u.project_name] END)"
+        )
+        out_key = (
+            "count(DISTINCT CASE WHEN c IS NULL THEN NULL"
+            " ELSE [coalesce(c.project_group, ''), c.project_name] END)"
+        )
+        if mode == "latest":
+            # A node whose flags are not computed yet counts as latest, so the
+            # view shows more rows, never fewer (version-scope design §5).
+            return f"""
+            MATCH (v:{label})
+            WHERE coalesce(v.is_latest, true)
+            WITH v, coalesce(v.project_group, '') AS grp, v.project_name AS name
+            OPTIONAL MATCH (u:Version)-[:DEPENDENCY_VERSION]->(v)
+            WHERE NOT {same_in}
+            WITH v, grp, name, count(DISTINCT u) AS dependant_versions, {in_key} AS inDegree
+            OPTIONAL MATCH (v)-[:DEPENDENCY_VERSION]->(c:Version)
+            WHERE NOT {same_out}
+            WITH v, grp, name, dependant_versions, inDegree, {out_key} AS outDegree
+            WITH grp, name, v.name AS version_name, v.package_url AS purl, 1 AS versions,
+                 dependant_versions, inDegree, outDegree
+            """
+        return f"""
+            MATCH (v:{label})
+            WITH coalesce(v.project_group, '') AS grp, v.project_name AS name, collect(v) AS vs
+            UNWIND vs AS v
+            OPTIONAL MATCH (u:Version)-[:DEPENDENCY_VERSION]->(v)
+            WHERE NOT {same_in}
+            WITH grp, name, vs, count(DISTINCT u) AS dependant_versions, {in_key} AS inDegree
+            UNWIND vs AS v
+            OPTIONAL MATCH (v)-[:DEPENDENCY_VERSION]->(c:Version)
+            WHERE NOT {same_out}
+            WITH grp, name, vs, dependant_versions, inDegree, {out_key} AS outDegree
+            WITH grp, name, size(vs) AS versions, [x IN vs WHERE x.is_latest = true] AS lv,
+                 dependant_versions, inDegree, outDegree
+            WITH grp, name, versions, dependant_versions, inDegree, outDegree,
+                 CASE WHEN size(lv) > 0 THEN lv[0].name ELSE NULL END AS version_name,
+                 CASE WHEN size(lv) > 0 THEN lv[0].package_url ELSE NULL END AS purl
+            """
 
     def get_internal_centrality(
         self,
         sort_by: str = "inDegree",
         sort_order: str = "desc",
         limit: int = 1000,
+        mode: str = "latest",
     ) -> list[dict[str, Any]]:
-        """Get centrality metrics for internal libraries.
+        """Get dependency centrality for internal projects.
 
-        Returns inDegree and outDegree for all internal ``Version`` nodes,
-        suitable for analyzing which libraries are most depended upon (high
-        inDegree) or have the most dependencies (high outDegree). Counts are
-        derived from live relationship patterns (``size``), so they do not
-        rely on precomputed ``inDegree`` / ``outDegree`` node properties.
+        ``inDegree`` is the number of distinct projects that depend on the
+        project, ``outDegree`` the number of distinct libraries it depends on,
+        and ``dependant_versions`` the number of versions that depend on it.
+        Only ``DEPENDENCY_VERSION`` edges count, and edges between releases of
+        the same project are ignored.
 
         Args:
-            sort_by: Field to sort by - "inDegree" or "outDegree" (default: inDegree)
-            sort_order: Sort direction - "asc" or "desc" (default: desc)
-            limit: Maximum number of results (default: 1000)
+            sort_by: ``inDegree`` (default), ``outDegree``, ``project_name`` or
+                ``version_name``; anything else falls back to ``inDegree``.
+            sort_order: ``asc`` or ``desc`` (default).
+            limit: Maximum rows (callers validate it; at most
+                ``validation.MAX_LIMIT``, below the result-set cap).
+            mode: ``latest`` (default): one row per internal project for its
+                latest released version, counting what depends on that
+                version. ``library``: one row per internal library (group and
+                name), counting dependants and dependencies across all its
+                versions, so a library's importance is not split between its
+                releases; ``version_name`` is then its latest release, for
+                reference, and ``versions`` how many versions it has.
 
         Returns:
-            List of dicts with project_group, project_name, version_name,
-            inDegree, and outDegree
+            Dicts with ``project_group``, ``project_name``, ``version_name``,
+            ``purl``, ``versions``, ``inDegree``, ``outDegree`` and
+            ``dependant_versions``.
+
+        Performance (2026-12-30, FalkorDB v4.24.1, 12,000 versions and about
+        33,000 dependency edges, limit 1000, medians of 5): latest 60 ms,
+        library 202 ms; the stats query 54 ms / 193 ms. Bounds in
+        tests/test_centrality_integration.py.
+
+        Raises:
+            ValueError: ``mode`` is not ``latest`` or ``library``.
         """
-        # Validate sort_by
-        valid_sort_fields = {"inDegree", "outDegree", "project_name", "version_name"}
-        if sort_by not in valid_sort_fields:
-            sort_by = "inDegree"
-
-        # Validate sort_order
-        sort_direction = "DESC" if sort_order.lower() == "desc" else "ASC"
-
-        # Map sort_by to aliases / properties (degrees computed per query)
-        sort_field_map = {
+        sort_field = {
             "inDegree": "inDegree",
             "outDegree": "outDegree",
-            "project_name": "v.project_name",
-            "version_name": "v.name",
-        }
-        sort_field = sort_field_map.get(sort_by, "inDegree")
-
-        version_label = self.get_node_label(True)
-        query = f"""
-            MATCH (v:{version_label})
-            WITH v, size((v)<--()) AS inDegree, size((v)-->()) AS outDegree
-            RETURN
-                v.project_group AS project_group,
-                v.project_name AS project_name,
-                v.name AS version_name,
-                inDegree,
-                outDegree
-            ORDER BY {sort_field} {sort_direction}, v.project_name ASC, v.name ASC
+            "project_name": "name",
+            "version_name": "version_name",
+        }.get(sort_by, "inDegree")
+        sort_direction = "DESC" if str(sort_order).lower() == "desc" else "ASC"
+        query = (
+            self._centrality_core(mode)
+            + f"""
+            RETURN grp, name, version_name, purl, versions, inDegree, outDegree,
+                   dependant_versions
+            ORDER BY {sort_field} {sort_direction}, name ASC, grp ASC, version_name ASC
             LIMIT $limit
+            """
+        )
+        rows = self.execute_query(query, {"limit": int(limit)})
+        return [
+            {
+                "project_group": row[0] or "",
+                "project_name": row[1] or "",
+                "version_name": row[2] or "",
+                "purl": row[3] or "",
+                "versions": int(row[4] or 0),
+                "inDegree": int(row[5] or 0),
+                "outDegree": int(row[6] or 0),
+                "dependant_versions": int(row[7] or 0),
+            }
+            for row in rows
+        ]
+
+    def get_internal_centrality_stats(self, mode: str = "latest") -> dict[str, int]:
+        """Totals and maxima over every centrality row of ``mode``.
+
+        Computed in Cypher over the whole set, so they do not depend on the
+        page size the report asked for (query-limits audit row 19).
+
+        Returns:
+            ``total``, ``total_in``, ``total_out``, ``max_in``, ``max_out``.
+
+        Raises:
+            ValueError: ``mode`` is not ``latest`` or ``library``.
         """
-
-        result = self.execute_query(query, {"limit": limit})
-
-        centrality_data = []
-        for row in result:
-            centrality_data.append(
-                {
-                    "project_group": row[0] or "",
-                    "project_name": row[1] or "",
-                    "version_name": row[2] or "",
-                    "inDegree": row[3] or 0,
-                    "outDegree": row[4] or 0,
-                }
-            )
-
-        return centrality_data
+        query = (
+            self._centrality_core(mode)
+            + """
+            RETURN count(*), sum(inDegree), sum(outDegree), max(inDegree), max(outDegree)
+            """
+        )
+        rows = self.execute_query(query, {})
+        row = rows[0] if rows else [0, 0, 0, 0, 0]
+        keys = ("total", "total_in", "total_out", "max_in", "max_out")
+        return {key: int(value or 0) for key, value in zip(keys, row, strict=True)}
 
     # ---- License queries ----
 
@@ -4205,23 +5042,25 @@ class FalkorDBService:
         batch_size = 500
         for i in range(0, len(purls), batch_size):
             batch = purls[i : i + batch_size]
+            # One row per purl (audit finding M9: one row per (version,
+            # defect) reached the cap for 500 purls and lost badges).
             query = """
                 MATCH (v:Version)-[:VERSION_DEFECT]->(d:Defect)
                 WHERE v.package_url IN $purls AND d.severity IS NOT NULL
                 RETURN v.package_url AS purl,
-                       d.severity AS severity
+                       collect(DISTINCT toUpper(d.severity)) AS severities
             """
             rows = self.execute_query(query, {"purls": batch})
             for row in rows:
                 purl = row[0]
-                severity = (row[1] or "").upper()
-                if not purl or not severity:
+                if not purl:
                     continue
-                if severity not in severity_order:
-                    continue
-                current = result_map.get(purl)
-                if current is None or severity_order[severity] < severity_order[current]:
-                    result_map[purl] = severity
+                for severity in row[1] or []:
+                    if severity not in severity_order:
+                        continue
+                    current = result_map.get(purl)
+                    if current is None or severity_order[severity] < severity_order[current]:
+                        result_map[purl] = severity
 
         return result_map
 
@@ -4251,42 +5090,39 @@ class FalkorDBService:
         batch_size = 500
         for i in range(0, len(purls), batch_size):
             batch = purls[i : i + batch_size]
+            # One row per purl with its (severity, status, timestamp)
+            # candidates collected (audit finding M9).
             query = """
                 MATCH (v:Version)-[:VERSION_DEFECT]->(d:Defect)
                 WHERE v.package_url IN $purls
                 MATCH (v)-[:HAS_VEX]->(s:VexStatement)-[:REFERS_TO]->(d)
                 WHERE s.status IS NOT NULL
                 RETURN v.package_url AS purl,
-                       d.severity AS severity,
-                       s.status AS vex_status,
-                       s.timestamp AS vex_timestamp
+                       collect([d.severity, s.status, s.timestamp]) AS candidates
             """
             rows = self.execute_query(query, {"purls": batch})
 
             purl_candidates: dict[str, list[tuple[int, str, str | None]]] = {}
             for row in rows:
                 purl = row[0]
-                severity = (row[1] or "").upper()
-                vex_status = row[2]
-                vex_timestamp = row[3]
-                if not purl or not vex_status or severity not in severity_order:
-                    continue
-                sev_ord = severity_order[severity]
-                if purl not in purl_candidates:
-                    purl_candidates[purl] = []
-                purl_candidates[purl].append((sev_ord, vex_status, vex_timestamp))
+                for raw_severity, vex_status, vex_timestamp in row[1] or []:
+                    severity = (raw_severity or "").upper()
+                    if not purl or not vex_status or severity not in severity_order:
+                        continue
+                    purl_candidates.setdefault(purl, []).append(
+                        (severity_order[severity], vex_status, vex_timestamp)
+                    )
 
             for purl, candidates in purl_candidates.items():
-                # Sort by severity (critical first), then by timestamp (recent first)
-                best = sorted(
-                    candidates,
-                    key=lambda x: (
-                        x[0],
-                        (1 if x[2] is None else 0),
-                        str(x[2]) if x[2] else "",
-                    ),
-                    reverse=False,
-                )[0]
+                # Worst severity first; within it the most recent statement
+                # (an undated one counts as oldest). min() over the severity,
+                # max() over the timestamp: the old single ascending sort
+                # picked the OLDEST statement.
+                worst = min(c[0] for c in candidates)
+                best = max(
+                    (c for c in candidates if c[0] == worst),
+                    key=lambda c: (c[2] is not None, str(c[2]) if c[2] else ""),
+                )
                 result_map[purl] = best[1]
 
         return result_map
@@ -4328,6 +5164,32 @@ class FalkorDBService:
 
         return result_map
 
+    #: Distinct child purls of a batch of parent purls, keyset-paged by the
+    #: purl itself (audit finding H6).
+    _CHILD_PURLS_QUERY = """
+        MATCH (p:Version)-[:DEPENDENCY_VERSION]->(c:Version)
+        WHERE p.package_url IN $purls AND c.package_url IS NOT NULL
+        WITH DISTINCT c.package_url AS cpurl
+        WHERE cpurl > $after
+        RETURN cpurl ORDER BY cpurl LIMIT $limit
+    """
+
+    def _child_purls(self, purls: set[str]) -> Iterator[str]:
+        """Distinct dependency purls of ``purls``: batches of 2,000, keyset pages."""
+        ordered = sorted(purls)
+        for begin in range(0, len(ordered), self._LEVEL_BATCH):
+            batch = ordered[begin : begin + self._LEVEL_BATCH]
+            after = ""
+            while True:
+                page = self.execute_query(
+                    self._CHILD_PURLS_QUERY, {"purls": batch, "after": after, "limit": PAGE_ROWS}
+                )
+                for row in page:
+                    yield row[0]
+                if len(page) < PAGE_ROWS:
+                    break
+                after = page[-1][0]
+
     def get_package_vulnerabilities(
         self,
         purl: str,
@@ -4342,8 +5204,16 @@ class FalkorDBService:
             max_depth: Maximum traversal depth for transitive dependencies.
 
         Returns:
-            Dict with ``package``, ``vulnerabilities``, and optionally
-            ``transitive_vulnerabilities`` keys.
+            Dict with ``package``, ``vulnerabilities``, and with
+            ``include_dependencies`` also ``transitive_vulnerabilities``,
+            ``transitive_count`` and ``transitive_truncated`` (the walk
+            stopped at ``max_depth`` or the node cap, so the list may be
+            incomplete).
+
+        Levels are read in batches of 2,000 purls and keyset pages
+        (:meth:`_child_purls`), and transitive vulnerabilities as one row per
+        purl (audit finding H6). Measured 2026-12-30 on v4.24.1: 10,500
+        dependencies, 10,500 defects in 2.1 s, 0.18 s per 2,000-purl batch.
         """
         direct_query = """
             MATCH (v:Version {package_url: $purl})-[:VERSION_DEFECT]->(d:Defect)
@@ -4382,19 +5252,16 @@ class FalkorDBService:
             dep_purls: set[str] = set()
             frontier = {purl}
             visited = {purl}
+            capped = False
 
             for _depth in range(max_depth):
                 if not frontier:
                     break
-                dep_query = """
-                    MATCH (p:Version)-[:DEPENDENCY_VERSION]->(c:Version)
-                    WHERE p.package_url IN $purls AND c.package_url IS NOT NULL
-                    RETURN DISTINCT c.package_url AS cpurl
-                """
-                dep_result = self.execute_query(dep_query, {"purls": list(frontier)})
                 next_frontier: set[str] = set()
-                for dep_row in dep_result:
-                    cpurl = dep_row[0]
+                for cpurl in self._child_purls(frontier):
+                    if len(visited) >= MAX_TRANSITIVE_NODES:  # per row (M3)
+                        capped = True
+                        break
                     if cpurl and cpurl not in visited:
                         visited.add(cpurl)
                         next_frontier.add(cpurl)
@@ -4409,31 +5276,36 @@ class FalkorDBService:
                 dep_purl_list = list(dep_purls)
                 for i in range(0, len(dep_purl_list), batch_size):
                     batch = dep_purl_list[i : i + batch_size]
+                    # One row per purl with its defects collected (audit
+                    # finding H6: one row per (version, defect) reached the
+                    # cap for a batch of well-patched-but-busy packages).
                     tv_query = """
                         MATCH (v:Version)-[:VERSION_DEFECT]->(d:Defect)
                         WHERE v.package_url IN $purls
-                        RETURN v.package_url AS purl,
-                               COALESCE(d.id, d.defect_id) AS id,
-                               d.severity AS severity,
-                               d.description AS description,
-                               d.aliases AS aliases,
-                               d.enrichment_source AS source
+                        WITH v.package_url AS purl, d
+                        WITH purl, collect(DISTINCT d) AS defects
+                        RETURN purl,
+                               [x IN defects | [COALESCE(x.id, x.defect_id), x.severity,
+                                x.description, x.aliases, x.enrichment_source]] AS defects
                     """
-                    tv_result = self.execute_query(tv_query, {"purls": batch})
-                    for tv_row in tv_result:
-                        trans_vulns.append(
-                            {
-                                "package": tv_row[0],
-                                "id": tv_row[1],
-                                "severity": tv_row[2],
-                                "description": tv_row[3],
-                                "aliases": tv_row[4] or [],
-                                "source": tv_row[5],
-                            }
-                        )
+                    for tv_row in self.execute_query(tv_query, {"purls": batch}):
+                        for defect in tv_row[1] or []:
+                            trans_vulns.append(
+                                {
+                                    "package": tv_row[0],
+                                    "id": defect[0],
+                                    "severity": defect[1],
+                                    "description": defect[2],
+                                    "aliases": defect[3] or [],
+                                    "source": defect[4],
+                                }
+                            )
 
             result["transitive_vulnerabilities"] = trans_vulns
             result["transitive_count"] = len(trans_vulns)
+            # The walk stopped at max_depth or the node cap with a frontier
+            # left: the list may be incomplete (review finding M1).
+            result["transitive_truncated"] = capped or bool(frontier)
 
         return result
 
@@ -4503,6 +5375,32 @@ class FalkorDBService:
             )
         return annotations
 
+    #: An annotation applies while it has no expiry or its expiry is later than
+    #: ``$policy_now`` (threat model L2). New expiries are stored normalised to
+    #: UTC ``+00:00`` (``routes/api_v1.py``), so they compare as strings in time
+    #: order; a value from before validation that is not a date (for example
+    #: "never") sorts after every digit and so keeps applying: an unreadable
+    #: expiry never lifts a block.
+    _ACTIVE_ANNOTATION = "(a.expires_at IS NULL OR a.expires_at > $policy_now)"
+
+    @staticmethod
+    def _policy_now() -> str:
+        """The current time in the stored expiry format."""
+        return datetime.now(UTC).isoformat()
+
+    @staticmethod
+    def _annotation_expired(expires_at: Any, now: datetime) -> bool:
+        """Whether a stored expiry has passed; unreadable values never expire."""
+        if not isinstance(expires_at, str) or not expires_at:
+            return False
+        try:
+            when = datetime.fromisoformat(expires_at)
+        except ValueError:
+            return False
+        if when.tzinfo is None:
+            return False
+        return when <= now
+
     def get_policy_violations(
         self,
         internal_only: bool = False,
@@ -4518,7 +5416,7 @@ class FalkorDBService:
         page_clause, page_params = self._page_clause(limit, offset)
         query = f"""
             MATCH (v{label})-[:HAS_POLICY]->(a:PolicyAnnotation {{type: 'bad'}})
-            WHERE v.package_url IS NOT NULL
+            WHERE v.package_url IS NOT NULL AND {self._ACTIVE_ANNOTATION}
             OPTIONAL MATCH (app:Application)-[:DEPENDENCY_VERSION*1..5]->(v)
             WITH a, v, count(DISTINCT app) AS dependant_count
             RETURN a.annotation_id AS annotation_id,
@@ -4533,7 +5431,7 @@ class FalkorDBService:
             ORDER BY dependant_count DESC
             {page_clause}
         """
-        result = self.execute_query(query, page_params)
+        result = self.execute_query(query, {**page_params, "policy_now": self._policy_now()})
         violations: list[dict[str, Any]] = []
         for row in result:
             violations.append(
@@ -4556,10 +5454,10 @@ class FalkorDBService:
         label = f":{self.get_node_label(internal_only)}"
         query = f"""
             MATCH (v{label})-[:HAS_POLICY]->(a:PolicyAnnotation {{type: 'bad'}})
-            WHERE v.package_url IS NOT NULL
+            WHERE v.package_url IS NOT NULL AND {self._ACTIVE_ANNOTATION}
             RETURN COUNT(DISTINCT v) AS total
         """
-        result = self.execute_query(query, {})
+        result = self.execute_query(query, {"policy_now": self._policy_now()})
         return int(result[0][0]) if result else 0
 
     def get_policy_violations_total_dependants(self, internal_only: bool = False) -> int:
@@ -4567,13 +5465,13 @@ class FalkorDBService:
         label = f":{self.get_node_label(internal_only)}"
         query = f"""
             MATCH (v{label})-[:HAS_POLICY]->(a:PolicyAnnotation {{type: 'bad'}})
-            WHERE v.package_url IS NOT NULL
+            WHERE v.package_url IS NOT NULL AND {self._ACTIVE_ANNOTATION}
             WITH DISTINCT v
             OPTIONAL MATCH (app:Application)-[:DEPENDENCY_VERSION*1..5]->(v)
             WITH count(DISTINCT app) AS dependant_count
             RETURN sum(dependant_count) AS total_dependants
         """
-        result = self.execute_query(query, {})
+        result = self.execute_query(query, {"policy_now": self._policy_now()})
         return int(result[0][0]) if result else 0
 
     def add_policy_annotation(
@@ -4645,27 +5543,121 @@ class FalkorDBService:
             "created_at": created_at,
         }
 
-    def remove_policy_annotation(self, purl: str) -> bool:
-        """Remove all policy annotations from a package version.
+    # Deleting an annotation must never erase the record of it (finding R1):
+    # the node is relabelled DeletedPolicyAnnotation and its HAS_POLICY edge
+    # is replaced by HAD_POLICY.  Every reader, the policy gate included,
+    # matches (:Version)-[:HAS_POLICY]->(:PolicyAnnotation), so a tombstone
+    # drops out of all of them without any reader needing a filter it could
+    # forget.  The tombstone keeps type, justification, created_by and
+    # created_at, and gains deleted_by, deleted_at and package_url.
+    _TOMBSTONE_SET = """
+        DELETE r
+        REMOVE a:PolicyAnnotation
+        SET a:DeletedPolicyAnnotation,
+            a.deleted_by = $actor,
+            a.deleted_at = $deleted_at,
+            a.package_url = v.package_url
+        CREATE (v)-[:HAD_POLICY]->(a)
+        RETURN a.annotation_id, a.type, a.created_by, v.package_url
+    """
+
+    @staticmethod
+    def _tombstone_rows(rows: list[Any]) -> list[dict[str, Any]]:
+        """Convert tombstone query rows to dicts for logging and responses."""
+        return [
+            {
+                "annotation_id": row[0],
+                "type": row[1],
+                "created_by": row[2],
+                "purl": row[3],
+            }
+            for row in rows
+        ]
+
+    def get_policy_annotation_owner(self, annotation_id: str) -> str | None:
+        """Return ``created_by`` of a live annotation, or None if there is none.
+
+        Args:
+            annotation_id: The annotation's UUID.
+
+        Returns:
+            The creator recorded on the annotation, ``""`` when it has none,
+            or None when no live annotation has this ID.
+        """
+        rows = self.execute_query(
+            """
+            MATCH (:Version)-[:HAS_POLICY]->(a:PolicyAnnotation {annotation_id: $id})
+            RETURN a.created_by
+            LIMIT 1
+            """,
+            {"id": annotation_id},
+        )
+        if not rows:
+            return None
+        return rows[0][0] or ""
+
+    def delete_policy_annotation(
+        self, annotation_id: str, actor: str, is_admin: bool
+    ) -> list[dict[str, Any]]:
+        """Soft-delete one annotation if the actor created it or is an admin.
+
+        The ownership test runs inside the same write that tombstones the
+        node, so it cannot be raced by a change between a check and the
+        delete.  Callers distinguish "not found" from "forbidden" with
+        :meth:`get_policy_annotation_owner` first.
+
+        Args:
+            annotation_id: The annotation's UUID.
+            actor: Identity of the caller, recorded as ``deleted_by``.
+            is_admin: Whether the caller may delete annotations they did not
+                create.
+
+        Returns:
+            One dict per tombstoned annotation (annotation_id, type,
+            created_by, purl); empty when nothing matched or the actor is
+            not allowed.
+        """
+        rows = self.execute_write(
+            """
+            MATCH (v:Version)-[r:HAS_POLICY]->(a:PolicyAnnotation {annotation_id: $id})
+            WHERE $is_admin OR a.created_by = $actor
+            """
+            + self._TOMBSTONE_SET,
+            {
+                "id": annotation_id,
+                "actor": actor,
+                "is_admin": bool(is_admin),
+                "deleted_at": datetime.now(UTC).isoformat(),
+            },
+        )
+        return self._tombstone_rows(rows)
+
+    def remove_policy_annotation(self, purl: str, actor: str) -> list[dict[str, Any]]:
+        """Soft-delete every live annotation on a package version.
+
+        Used by the admin page, whose route is admin-only.  Like
+        :meth:`delete_policy_annotation`, it leaves tombstones rather than
+        erasing the annotations.
 
         Args:
             purl: Package URL.
+            actor: Identity of the admin, recorded as ``deleted_by``.
 
         Returns:
-            True if at least one annotation was removed, False otherwise.
+            One dict per tombstoned annotation; empty if there were none.
         """
-        result = self.execute_write(
+        rows = self.execute_write(
             """
-            MATCH (v:Version {package_url: $purl})-[:HAS_POLICY]->(a:PolicyAnnotation)
-            WITH count(a) AS to_delete
-            MATCH (v2:Version {package_url: $purl})-[:HAS_POLICY]->(a2:PolicyAnnotation)
-            DETACH DELETE a2
-            RETURN to_delete AS deleted
-            """,
-            {"purl": purl},
+            MATCH (v:Version {package_url: $purl})-[r:HAS_POLICY]->(a:PolicyAnnotation)
+            """
+            + self._TOMBSTONE_SET,
+            {
+                "purl": purl,
+                "actor": actor,
+                "deleted_at": datetime.now(UTC).isoformat(),
+            },
         )
-        deleted = result[0][0] if result else 0
-        return deleted > 0
+        return self._tombstone_rows(rows)
 
     def get_policy_annotations_for_purls(
         self,
@@ -4686,9 +5678,10 @@ class FalkorDBService:
         if not purls:
             return {}
 
-        query = """
+        query = f"""
             UNWIND $purls AS purl
-            MATCH (v:Version {package_url: purl})-[:HAS_POLICY]->(a:PolicyAnnotation)
+            MATCH (v:Version {{package_url: purl}})-[:HAS_POLICY]->(a:PolicyAnnotation)
+            WHERE {self._ACTIVE_ANNOTATION}
             WITH purl, a
             ORDER BY a.created_at DESC
             WITH purl, collect(a.type) AS types
@@ -4697,13 +5690,14 @@ class FalkorDBService:
                         WHEN 'hold' IN types THEN 'hold'
                         ELSE 'good' END AS type
         """
-        result = self.execute_query(query, {"purls": purls})
+        result = self.execute_query(query, {"purls": purls, "policy_now": self._policy_now()})
         return {row[0]: row[1] for row in result}
 
     def check_policy(self, purl: str) -> dict[str, Any]:
         """Check the policy status for a package URL (CI/CD gate).
 
-        Returns pass/fail/hold with all applicable annotations.
+        Returns pass/fail/hold with all annotations. Expired annotations are
+        listed with ``expired: true`` but do not decide the status (L2).
 
         Args:
             purl: The package URL to check.
@@ -4722,6 +5716,7 @@ class FalkorDBService:
             ORDER BY a.created_at DESC
         """
         result = self.execute_query(query, {"purl": purl})
+        now = datetime.now(UTC)
         annotations = []
         for row in result:
             annotations.append(
@@ -4732,12 +5727,14 @@ class FalkorDBService:
                     "created_by": row[3],
                     "created_at": row[4],
                     "expires_at": row[5],
+                    "expired": self._annotation_expired(row[5], now),
                 }
             )
 
-        if any(a["type"] == "bad" for a in annotations):
+        active = [a for a in annotations if not a["expired"]]
+        if any(a["type"] == "bad" for a in active):
             status = "fail"
-        elif any(a["type"] == "hold" for a in annotations):
+        elif any(a["type"] == "hold" for a in active):
             status = "hold"
         else:
             status = "pass"
@@ -4748,11 +5745,132 @@ class FalkorDBService:
             "annotations": annotations,
         }
 
+    _FLAG_COLUMNS = (
+        "{v}.is_latest AS is_latest, {v}.is_latest_minor AS is_latest_minor, "
+        "{v}.latest_version AS latest_version, {v}.latest_approximate AS latest_approximate"
+    )
+
+    @staticmethod
+    def _flag_props(row: list[Any], first: int) -> dict[str, Any]:
+        """Version-flag fields from four consecutive result columns."""
+        cols = list(row[first : first + 4]) + [None] * 4
+        return {
+            "is_latest": cols[0],
+            "is_latest_minor": cols[1],
+            "latest_version": cols[2],
+            "latest_approximate": cols[3],
+        }
+
+    #: Distinct parents (with a purl) of a batch of child purls, one row per
+    #: parent node, keyset-paged by the parent's id (audit findings H3/H4:
+    #: one unbatched, unpaged DISTINCT query per BFS level was cut at the
+    #: result-set cap without the walk noticing). Columns 0-8 are those the
+    #: level loops read; column 9 is the id the pages are keyed on.
+    _PARENTS_OF_PURLS_QUERY = (
+        """
+        MATCH (parent:Version)-[:DEPENDENCY_VERSION]->(child:Version)
+        WHERE child.package_url IN $purls
+          AND parent.package_url IS NOT NULL
+          AND id(parent) > $after
+        WITH DISTINCT parent
+        RETURN parent.project_name AS project_name,
+               parent.name AS version,
+               parent.package_url AS purl,
+               parent.project_group AS project_group,
+               """
+        + _FLAG_COLUMNS.format(v="parent")
+        + """,
+               $internal_label IN labels(parent) AS is_internal,
+               id(parent) AS id
+        ORDER BY id LIMIT $limit
+        """
+    )
+    #: Frontier purls per level query.
+    _LEVEL_BATCH = 2000
+
+    def _parents_of_purls(self, purls: set[str]) -> Iterator[list[Any]]:
+        """Rows of :data:`_PARENTS_OF_PURLS_QUERY` for every purl in ``purls``.
+
+        The frontier is read in batches of :data:`_LEVEL_BATCH` purls and
+        each batch in keyset pages of :data:`PAGE_ROWS` parents, so no
+        result can reach the cap. A parent of two batches comes back twice;
+        the callers skip purls they have already visited.
+        """
+        ordered = sorted(purls)
+        for begin in range(0, len(ordered), self._LEVEL_BATCH):
+            params = {
+                "purls": ordered[begin : begin + self._LEVEL_BATCH],
+                "internal_label": self.internal_label,
+            }
+            after = -1
+            while True:
+                page = self.execute_query(
+                    self._PARENTS_OF_PURLS_QUERY, {**params, "after": after, "limit": PAGE_ROWS}
+                )
+                yield from page
+                if len(page) < PAGE_ROWS:
+                    break
+                after = list(page[-1])[9]
+
+    def package_latest_info(self, purl: str) -> dict[str, Any] | None:
+        """Version flags of the Version node for ``purl``, or None if absent.
+
+        Returns ``project_name``, ``project_group``, ``version`` and the four
+        flag fields (``is_latest``, ``is_latest_minor``, ``latest_version``,
+        ``latest_approximate``).
+        """
+        result = self.execute_query(
+            f"""
+            MATCH (v:Version {{package_url: $purl}})
+            RETURN v.project_name, v.project_group, v.name, {self._FLAG_COLUMNS.format(v="v")}
+            LIMIT 1
+            """,
+            {"purl": purl},
+        )
+        if not result:
+            return None
+        row = result[0]
+        return {
+            "project_name": row[0],
+            "project_group": row[1] or "",
+            "version": row[2],
+            **self._flag_props(row, 3),
+        }
+
+    def annotate_package_vulns_latest_status(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Add the project's latest release and per-vulnerability status.
+
+        For ``/api/v1/package/<purl>/vulns``: a purl names one version, so
+        the version scope is not a filter there. Instead each direct
+        vulnerability gets ``latest_status`` (is the package's latest release
+        still affected?) and the result gets ``latest_version``,
+        ``is_latest`` and ``latest_approximate``. Two small queries.
+        """
+        info = self.package_latest_info(result.get("package", ""))
+        if info is None:
+            return result
+        result["latest_version"] = info.get("latest_version")
+        result["is_latest"] = info.get("is_latest")
+        result["latest_approximate"] = info.get("latest_approximate")
+        vulns = result.get("vulnerabilities") or []
+        pairs = {
+            (info["project_group"], info["project_name"], v["id"])
+            for v in vulns
+            if v.get("id") and info.get("project_name")
+        }
+        statuses = self.latest_defect_statuses(pairs) if pairs else {}
+        for v in vulns:
+            v["latest_status"] = statuses.get(
+                (info["project_group"], info["project_name"], v.get("id")), STATUS_UNKNOWN
+            )
+        return result
+
     def compute_patch_plan(
         self,
         defect_id: str,
         max_depth: int = 10,
         internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> dict[str, Any]:
         """Compute a frontier-level patch plan for a vulnerability.
 
@@ -4764,10 +5882,29 @@ class FalkorDBService:
         Args:
             defect_id: The vulnerability ID (e.g. CVE-2024-xxx).
             max_depth: Maximum BFS depth.
-            internal_only: If True, only include INTERNAL-labelled nodes.
+            internal_only: If True, list only INTERNAL-labelled dependants.
+                The walk itself crosses external nodes, so an internal app
+                that reaches a vulnerable external library through another
+                external package is still found.
+            version_scope: ``all``, ``latest`` or ``latest_minor``. The BFS
+                visits every version (an app's latest release can depend on an
+                old library version); the scope selects which dependants at
+                levels 1..N are listed, and contacts are only fetched for
+                listed packages. Level 0 (the affected versions, "the cause")
+                is always listed, internal or not; its ``latest_status``
+                applies VEX on the project's latest release. Dependants carry
+                ``latest_status`` from the full walk, ``unknown`` when the walk
+                was truncated (docs/design/version-scope-filtering.md §4).
 
         Returns:
-            Dict with defect info, frontiers, total_affected, and contacts.
+            Dict with defect info, frontiers, total_affected, contacts,
+            version_scope and hidden_by_scope.
+
+        Benchmark: see ``tests/test_version_scope_benchmark.py`` (recorded on
+        :meth:`compute_blast_radius`, which shares the level query). With
+        10,501 affected packages (``tests/test_query_limits_integration.py``,
+        v4.24.1, 2026-12-30): 2.2 s, was 14.9 s (contacts were looked up one
+        purl at a time against an unindexed ``package_url``) and cut at 10,000.
         """
         defect_query = """
             MATCH (d:Defect)
@@ -4789,21 +5926,41 @@ class FalkorDBService:
             "description": defect_row[4],
         }
 
-        label = f":{self.get_node_label(internal_only)}"
+        # The affected versions, keyset-paged by node id (audit finding H3).
         level0_query = f"""
-            MATCH (v{label})-[:VERSION_DEFECT]->(d:Defect)
+            MATCH (d:Defect)
             WHERE d.id = $defect_id OR d.defect_id = $defect_id
+            WITH d
+            MATCH (v:Version)-[:VERSION_DEFECT]->(d)
+            WHERE id(v) > $after
+            WITH DISTINCT v
             RETURN v.project_name AS project_name, v.name AS version,
-                   v.package_url AS purl, v.project_group AS project_group
+                   v.package_url AS purl, v.project_group AS project_group,
+                   {self._FLAG_COLUMNS.format(v="v")}, id(v) AS id
+            ORDER BY id LIMIT $limit
         """
-        level0_result = self.execute_query(level0_query, {"defect_id": defect_id})
+        level0_result: list[Any] = []
+        after = -1
+        while True:
+            page = self.execute_query(
+                level0_query, {"defect_id": defect_id, "after": after, "limit": PAGE_ROWS}
+            )
+            level0_result.extend(page)
+            if len(page) < PAGE_ROWS:
+                break
+            after = list(page[-1])[8]
 
         frontiers: list[dict[str, Any]] = []
         all_contacts: list[dict[str, Any]] = []
         visited_purls: set[str] = set()
         current_purls: set[str] = set()
-
         level0_packages: list[dict[str, Any]] = []
+        dependant_packages: list[dict[str, Any]] = []
+        dependant_reached: list[dict[str, Any]] = []
+        hidden_by_scope = 0
+        hidden_external = 0
+        capped = False
+
         for row in level0_result:
             purl = row[2]
             pkg: dict[str, Any] = {
@@ -4812,11 +5969,9 @@ class FalkorDBService:
                 "purl": purl or "",
                 "project_group": row[3] or "",
                 "contacts": [],
+                **self._flag_props(row, 4),
             }
             if purl:
-                contacts = self._get_contacts_for_purl(purl)
-                pkg["contacts"] = contacts
-                all_contacts.extend(contacts)
                 visited_purls.add(purl)
                 current_purls.add(purl)
             level0_packages.append(pkg)
@@ -4828,36 +5983,37 @@ class FalkorDBService:
             if not current_purls:
                 break
 
-            dep_query = f"""
-                MATCH (parent{label})-[:DEPENDENCY_VERSION]->(child:Version)
-                WHERE child.package_url IN $purls
-                  AND parent.package_url IS NOT NULL
-                RETURN DISTINCT parent.project_name AS project_name,
-                       parent.name AS version,
-                       parent.package_url AS purl,
-                       parent.project_group AS project_group
-            """
-            dep_result = self.execute_query(dep_query, {"purls": list(current_purls)})
+            dep_result = self._parents_of_purls(current_purls)
 
             next_purls: set[str] = set()
             level_packages: list[dict[str, Any]] = []
 
             for row in dep_result:
+                # Node cap checked per row, not per level: one level of a hub
+                # package can be far wider than the cap (review finding M3).
+                if len(visited_purls) >= MAX_TRANSITIVE_NODES:
+                    capped = True
+                    break
                 purl = row[2]
                 if purl and purl not in visited_purls:
                     visited_purls.add(purl)
                     next_purls.add(purl)
-                    contacts = self._get_contacts_for_purl(purl)
-                    all_contacts.extend(contacts)
-                    level_packages.append(
-                        {
-                            "project_name": row[0] or "",
-                            "version": row[1] or "",
-                            "purl": purl,
-                            "project_group": row[3] or "",
-                            "contacts": contacts,
-                        }
-                    )
+                    pkg = {
+                        "project_name": row[0] or "",
+                        "version": row[1] or "",
+                        "purl": purl,
+                        "project_group": row[3] or "",
+                        **self._flag_props(row, 4),
+                    }
+                    dependant_reached.append(pkg)
+                    if internal_only and not row[8]:
+                        hidden_external += 1
+                        continue
+                    if not in_scope(pkg, version_scope):
+                        hidden_by_scope += 1
+                        continue
+                    level_packages.append(pkg)
+                    dependant_packages.append(pkg)
 
             if level_packages:
                 frontiers.append({"level": level, "packages": level_packages})
@@ -4866,6 +6022,30 @@ class FalkorDBService:
 
             if len(visited_purls) >= MAX_TRANSITIVE_NODES:
                 break
+
+        # The cause: is each affected project's latest release affected, with
+        # VEX applied (one batched query; security review 2026-12-30, finding 5).
+        # Contacts for every listed package in one batched query (review
+        # finding 7: it was one query per package), kept in frontier order.
+        listed = [pkg for frontier in frontiers for pkg in frontier["packages"]]
+        contacts_by_purl = self._get_contacts_for_purls(
+            [pkg["purl"] for pkg in listed if pkg.get("purl")]
+        )
+        for pkg in listed:
+            pkg["contacts"] = contacts_by_purl.get(pkg.get("purl") or "", [])
+            all_contacts.extend(pkg["contacts"])
+
+        level0_status = self.latest_defect_statuses(
+            {(*project_key(pkg), defect_id) for pkg in level0_packages if pkg["project_name"]}
+        )
+        for pkg in level0_packages:
+            pkg["latest_status"] = level0_status.get((*project_key(pkg), defect_id), STATUS_UNKNOWN)
+        # A frontier left over means the walk stopped at max_depth or the node
+        # cap: a project's latest release may lie beyond it.
+        truncated = bool(current_purls) or capped
+        dependant_status = reached_project_statuses(dependant_reached, truncated=truncated)
+        for pkg in dependant_packages:
+            pkg["latest_status"] = dependant_status.get(project_key(pkg))
 
         seen_emails: set[str] = set()
         unique_contacts: list[dict[str, Any]] = []
@@ -4881,7 +6061,38 @@ class FalkorDBService:
             "frontiers": frontiers,
             "total_affected": total,
             "contacts": unique_contacts,
+            "version_scope": version_scope,
+            "hidden_by_scope": hidden_by_scope,
+            "hidden_external": hidden_external,
+            "truncated": truncated,
         }
+
+    def _get_contacts_for_purls(self, purls: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """PointOfContact nodes for many package versions, 500 purls per query.
+
+        The match starts from the (few) contacts rather than looking each
+        purl up: ``Version.package_url`` has no index, so one lookup per purl
+        scanned every Version. Measured 2026-12-30 on v4.24.1 (21,000
+        Versions, 10,501 purls): 14 s before, see the benchmark in
+        :meth:`compute_patch_plan` after.
+        """
+        out: dict[str, list[dict[str, Any]]] = {}
+        unique = list(dict.fromkeys(purls))
+        for start in range(0, len(unique), 500):
+            rows = self.execute_query(
+                """
+                MATCH (c:PointOfContact)-[:CONTACT_FOR]->(v:Version)
+                WHERE v.package_url IN $purls
+                RETURN v.package_url AS purl, c.email AS email, c.team AS team,
+                       c.slack_channel AS slack_channel
+                """,
+                {"purls": unique[start : start + 500]},
+            )
+            for row in rows:
+                out.setdefault(row[0], []).append(
+                    {"email": row[1] or "", "team": row[2] or "", "slack_channel": row[3] or ""}
+                )
+        return out
 
     def _get_contacts_for_purl(self, purl: str) -> list[dict[str, Any]]:
         """Get PointOfContact nodes linked to a package version."""
@@ -4902,53 +6113,80 @@ class FalkorDBService:
         purl: str,
         max_depth: int = 10,
         internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> dict[str, Any]:
         """Compute blast radius from a specific package outward through dependants.
 
         Args:
             purl: The package URL to analyze.
             max_depth: Maximum BFS depth.
-            internal_only: If True, only include INTERNAL-labelled nodes.
+            internal_only: If True, list only INTERNAL-labelled dependants.
+                The walk crosses external nodes either way.
+            version_scope: ``all``, ``latest`` or ``latest_minor``. Every
+                version is walked; the scope selects which dependants are
+                listed, and each listed dependant carries ``latest_status``
+                (``unknown`` when the walk was truncated;
+                docs/design/version-scope-filtering.md §4).
 
         Returns:
-            Dict with package info, affected dependants by depth, and total count.
+            Dict with package info, affected dependants by depth, total count,
+            version_scope and hidden_by_scope.
+
+        Each level is read in batches of 2,000 purls and keyset pages of
+        5,000 parents (:meth:`_parents_of_purls`; audit finding H4). Measured
+        2026-12-30 on v4.24.1, 21,000 Versions: 10,500 direct dependants in
+        1.2 s, about 0.19 s per 2,000-purl batch (the ``IN $purls`` filter
+        runs over every edge; ``Version.package_url`` has no index); it was
+        1.0 s when the level was one query and silently cut at 10,000.
+
+        Benchmark (2026-12-30, FalkorDB v4.24.1, 12,000 Version nodes,
+        33,200 edges, root with 800 dependants;
+        ``tests/test_version_scope_benchmark.py``): ≈ 155 ms for both
+        ``all`` and ``latest`` (152 / 156 ms on v4.18.11). The scope adds no query (flags come back with
+        each level), so the walk costs the same; only the listing shrinks.
         """
-        label = f":{self.get_node_label(internal_only)}"
         frontiers: list[dict[str, Any]] = []
         visited: set[str] = {purl}
         current: set[str] = {purl}
+        reached: list[dict[str, Any]] = []
+        listed: list[dict[str, Any]] = []
+        hidden_by_scope = 0
+        hidden_external = 0
+        capped = False
 
         for depth in range(1, max_depth + 1):
             if not current:
                 break
 
-            query = f"""
-                MATCH (parent{label})-[:DEPENDENCY_VERSION]->(child:Version)
-                WHERE child.package_url IN $purls
-                  AND parent.package_url IS NOT NULL
-                RETURN DISTINCT parent.project_name AS project_name,
-                       parent.name AS version,
-                       parent.package_url AS purl,
-                       parent.project_group AS project_group
-            """
-            result = self.execute_query(query, {"purls": list(current)})
+            result = self._parents_of_purls(current)
 
             next_frontier: set[str] = set()
             level_packages: list[dict[str, Any]] = []
 
             for row in result:
+                # Node cap per row (review finding M3), as in compute_patch_plan.
+                if len(visited) >= MAX_TRANSITIVE_NODES:
+                    capped = True
+                    break
                 p = row[2]
                 if p and p not in visited:
                     visited.add(p)
                     next_frontier.add(p)
-                    level_packages.append(
-                        {
-                            "project_name": row[0] or "",
-                            "version": row[1] or "",
-                            "purl": p,
-                            "project_group": row[3] or "",
-                        }
-                    )
+                    pkg = {
+                        "project_name": row[0] or "",
+                        "version": row[1] or "",
+                        "purl": p,
+                        "project_group": row[3] or "",
+                        **self._flag_props(row, 4),
+                    }
+                    reached.append(pkg)
+                    if internal_only and not row[8]:
+                        hidden_external += 1
+                    elif in_scope(pkg, version_scope):
+                        level_packages.append(pkg)
+                        listed.append(pkg)
+                    else:
+                        hidden_by_scope += 1
 
             if level_packages:
                 frontiers.append({"depth": depth, "packages": level_packages})
@@ -4958,12 +6196,21 @@ class FalkorDBService:
             if len(visited) >= MAX_TRANSITIVE_NODES:
                 break
 
+        truncated = bool(current) or capped
+        statuses = reached_project_statuses(reached, truncated=truncated)
+        for pkg in listed:
+            pkg["latest_status"] = statuses.get(project_key(pkg))
+
         total = sum(len(f["packages"]) for f in frontiers)
 
         return {
             "package": purl,
             "frontiers": frontiers,
             "total_affected": total,
+            "version_scope": version_scope,
+            "hidden_by_scope": hidden_by_scope,
+            "hidden_external": hidden_external,
+            "truncated": truncated,
         }
 
     def get_blast_radius(
@@ -4971,6 +6218,7 @@ class FalkorDBService:
         defect_id: str,
         max_depth: int = 50,
         internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> dict[str, Any]:
         """Get blast radius for a vulnerability (defect_id).
 
@@ -4981,6 +6229,9 @@ class FalkorDBService:
             defect_id: The vulnerability ID (e.g. CVE-2024-xxx).
             max_depth: Maximum traversal depth.
             internal_only: If True, restrict to internal-labeled nodes.
+            version_scope: Selects the listed dependants and applications
+                (see :meth:`get_vulnerability_dependants`). The directly
+                affected versions are always listed: they are the cause.
 
         Returns:
             Dict with affected_versions, affected_applications,
@@ -5001,6 +6252,8 @@ class FalkorDBService:
             defect_id=defect_id,
             max_depth=max_depth,
             internal_only=internal_only,
+            version_scope=version_scope,
+            vuln=vuln,
         )
 
         max_partition = max((d.get("partition", 0) for d in deps), default=0)
@@ -5010,6 +6263,9 @@ class FalkorDBService:
                 "version": d["version"],
                 "purl": "",
                 "id": f"{d['project_name']}:{d['version']}",
+                "latest_version": d.get("latest_version"),
+                "latest_approximate": d.get("latest_approximate"),
+                "latest_status": d.get("latest_status"),
             }
             for d in deps
             if "Application" in d.get("labels", [])
@@ -5058,12 +6314,14 @@ class FalkorDBService:
             "graph_nodes": graph_nodes,
             "graph_edges": graph_edges,
             "max_partition": max_partition,
+            "version_scope": version_scope,
         }
 
     def get_patch_plan(
         self,
         defect_id: str,
         internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> list[dict[str, Any]]:
         """Get patch plan as list for a vulnerability.
 
@@ -5074,6 +6332,7 @@ class FalkorDBService:
         Args:
             defect_id: The vulnerability ID.
             internal_only: If True, restrict to internal-labeled nodes.
+            version_scope: Passed to :meth:`compute_patch_plan`.
 
         Returns:
             List of patch plan item dicts.
@@ -5082,6 +6341,7 @@ class FalkorDBService:
             defect_id=defect_id,
             max_depth=50,
             internal_only=internal_only,
+            version_scope=version_scope,
         )
         frontiers = result.get("frontiers", [])
         items: list[dict[str, Any]] = []
@@ -5099,6 +6359,8 @@ class FalkorDBService:
                         "is_direct": is_direct,
                         "dependant_count": 0,
                         "recommended_action": "upgrade",
+                        "latest_version": pkg.get("latest_version"),
+                        "latest_status": pkg.get("latest_status"),
                     }
                 )
         return items
@@ -5229,179 +6491,437 @@ class FalkorDBService:
         """Count distinct source repositories (same filter as the page query)."""
         label = f":{self.get_node_label(internal_only)}"
         result = self.execute_query(
-            f"MATCH (v{label})-[:HAS_SOURCE]->(r:SourceRepository) "
-            f"RETURN count(DISTINCT r) AS n",
+            f"MATCH (v{label})-[:HAS_SOURCE]->(r:SourceRepository) RETURN count(DISTINCT r) AS n",
             {},
         )
         return int(result[0][0]) if result and result[0] and result[0][0] is not None else 0
 
-    def get_packages_by_source_repo(self, repo_url: str) -> list[dict[str, Any]]:
-        """Return all packages sourced from a given repository.
+    def get_packages_by_source_repo(
+        self, repo_url: str, version_scope: str = VERSION_SCOPE_ALL
+    ) -> list[dict[str, Any]]:
+        """Return the package versions built from a given repository.
 
         Args:
             repo_url: The canonical source repository URL.
+            version_scope: ``all`` (default): every version. ``latest``: only
+                each project's latest release; ``latest_minor``: the latest of
+                each minor line (maintainer decision 2026-12-30). "Latest" is
+                per project over all its versions, wherever they were built,
+                so a project whose latest release came from another
+                repository has no row here under ``latest``. A version whose
+                flags are not computed yet counts as in scope.
 
         Returns:
-            List of dicts with project_name, project_group, version,
-            purl, and sbom_format.
+            Dicts with project_name, project_group, version, purl,
+            sbom_format, and ``is_latest`` / ``is_latest_minor`` (``None``
+            until the flags are computed), sorted by project name, group and
+            version.
+
+        Raises:
+            ValueError: ``version_scope`` is not ``all``, ``latest`` or
+                ``latest_minor``.
+
+        The read is keyset-paged by node id at :data:`PAGE_ROWS`, so a
+        repository with more versions than the result-set cap is listed in
+        full (query-limits design).
         """
-        query = """
-            MATCH (v:Version)-[:HAS_SOURCE]->(r:SourceRepository {url: $repo_url})
-            RETURN v.project_name AS project_name,
-                   v.project_group AS project_group,
-                   v.name AS version,
-                   v.package_url AS purl,
-                   v.sbom_format AS sbom_format
-            ORDER BY v.project_name, v.name
+        if version_scope not in ALLOWED_VERSION_SCOPES:
+            raise ValueError("version_scope must be all, latest or latest_minor")
+        query = f"""
+            MATCH (v:Version)-[:HAS_SOURCE]->(r:SourceRepository {{url: $repo_url}})
+            WHERE id(v) > $after AND {scope_predicate("v")}
+            WITH DISTINCT v
+            RETURN v.project_name, v.project_group, v.name, v.package_url,
+                   v.sbom_format, v.is_latest, v.is_latest_minor, id(v) AS vid
+            ORDER BY vid
+            LIMIT $page
         """
-        result = self.execute_query(query, {"repo_url": repo_url})
-        packages = []
-        for row in result:
-            packages.append(
+        rows: list[Any] = []
+        after = -1
+        while True:
+            page = self.execute_query(
+                query,
                 {
-                    "project_name": row[0],
-                    "project_group": row[1],
-                    "version": row[2],
-                    "purl": row[3],
-                    "sbom_format": row[4],
-                }
+                    "repo_url": repo_url,
+                    "version_scope": version_scope,
+                    "after": after,
+                    "page": PAGE_ROWS,
+                },
             )
+            rows.extend(page)
+            if len(page) < PAGE_ROWS:
+                break
+            after = page[-1][7]
+        packages = [
+            {
+                "project_name": row[0],
+                "project_group": row[1],
+                "version": row[2],
+                "purl": row[3],
+                "sbom_format": row[4],
+                "is_latest": row[5],
+                "is_latest_minor": row[6],
+            }
+            for row in rows
+        ]
+        # Same order as the old single query (project, then version), with the
+        # group as a tie-break so same-named projects do not interleave.
+        packages.sort(
+            key=lambda p: (
+                p["project_name"] or "",
+                p["project_group"] or "",
+                p["version"] or "",
+            )
+        )
         return packages
 
-    def get_vulnerabilities_by_source_repo(self, repo_url: str) -> list[dict[str, Any]]:
+    def latest_defect_statuses(
+        self, pairs: set[tuple[str, str, str]]
+    ) -> dict[tuple[str, str, str], str]:
+        """Is each project's latest release affected by the given defect?
+
+        Args:
+            pairs: ``(project_group or "", project_name, defect_id)`` triples.
+
+        Returns:
+            Triple -> ``vulnerable_in_latest`` (the latest version has the
+            defect and its latest VEX statement is not ``not_affected``/
+            ``fixed``) or ``patched_in_latest``. Projects without flags are
+            absent (callers report ``unknown``). One query per 500 triples.
+        """
+        statuses: dict[tuple[str, str, str], str] = {}
+        ordered = sorted(pairs)
+        for start in range(0, len(ordered), 500):
+            batch = [{"grp": g, "name": n, "defect": d} for g, n, d in ordered[start : start + 500]]
+            rows = self.execute_query(
+                """
+                UNWIND $pairs AS p
+                MATCH (lv:Version {project_name: p.name})
+                WHERE coalesce(lv.project_group, '') = p.grp AND lv.is_latest = true
+                OPTIONAL MATCH (lv)-[:VERSION_DEFECT]->(d:Defect)
+                WHERE d.id = p.defect OR d.defect_id = p.defect
+                OPTIONAL MATCH (lv)-[:HAS_VEX]->(s:VexStatement)-[:REFERS_TO]->(d)
+                RETURN p.grp, p.name, p.defect, count(d) AS hits,
+                       collect({status: s.status, timestamp: s.timestamp}) AS vex
+                """,
+                {"pairs": batch},
+            )
+            for row in rows:
+                key = (row[0], row[1], row[2])
+                vex = self._latest_vex_status(row[4] or [])
+                if row[3] and vex not in NOT_EXPOSED_VEX:
+                    statuses[key] = STATUS_VULNERABLE_IN_LATEST
+                else:
+                    statuses[key] = STATUS_PATCHED_IN_LATEST
+        return statuses
+
+    def get_vulnerabilities_by_source_repo(
+        self,
+        repo_url: str,
+        internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
+    ) -> list[dict[str, Any]]:
         """Return all vulnerabilities in packages sourced from a repository.
 
         Args:
             repo_url: The canonical source repository URL.
+            internal_only: With ``version_scope``, selects the applications
+                that must consume an affected version for it to be listed
+                (:func:`~sbom_graph_api.utils.version_scope.consumer_predicate`;
+                maintainer decision 2026-12-30). It does not filter the
+                repository's packages by their own label.
+            version_scope: ``all``, ``latest`` or ``latest_minor``.
 
         Returns:
             List of dicts with defect_id, severity, description,
-            affected_project, and affected_version.
+            affected_project, affected_version, project_group, the version
+            flags, ``vex_status``, ``latest_status`` (is the project's own
+            latest release affected), ``consumer_status`` (does a latest
+            application release ship this version), ``consuming_apps``,
+            ``consuming_apps_min_count``, ``consumers_approximate``,
+            ``direct_status``, ``direct_dependants``,
+            ``direct_dependants_min_count`` and ``direct_counts_missing``
+            (design §9, R3).
+
+        Measured 2026-12-30 on v4.24.1: 500 versions x 21 defects (10,500
+        rows) in 0.5 s (``tests/test_query_limits_integration.py``).
         """
-        query = """
-            MATCH (v:Version)-[:HAS_SOURCE]->(r:SourceRepository {url: $repo_url})
+        # One row per repository version with its defects collected, keyset-
+        # paged by the version's id (audit finding H7: one row per (version,
+        # defect) in one query was cut at the result-set cap). Ordered by
+        # severity in Python afterwards, as the query used to.
+        query = f"""
+            MATCH (r:SourceRepository {{url: $repo_url}})
+            WITH r
+            MATCH (v:Version)-[:HAS_SOURCE]->(r)
+            WHERE id(v) > $after AND {consumer_predicate("v")}
+            WITH DISTINCT v
             MATCH (v)-[:VERSION_DEFECT]->(d:Defect)
-            RETURN COALESCE(d.id, d.defect_id) AS defect_id,
-                   d.severity AS severity,
-                   COALESCE(d.description, d.title) AS description,
-                   v.project_name AS affected_project,
-                   v.name AS affected_version
-            ORDER BY
-                CASE severity
-                    WHEN 'CRITICAL' THEN 1 WHEN 'critical' THEN 1
-                    WHEN 'HIGH' THEN 2 WHEN 'high' THEN 2
-                    WHEN 'MEDIUM' THEN 3 WHEN 'medium' THEN 3
-                    WHEN 'LOW' THEN 4 WHEN 'low' THEN 4
-                    ELSE 5
-                END
+            OPTIONAL MATCH (v)-[:HAS_VEX]->(s:VexStatement)-[:REFERS_TO]->(d)
+            WITH v, d, collect({{status: s.status, timestamp: s.timestamp}}) AS vex
+            WITH v, collect([COALESCE(d.id, d.defect_id), d.severity,
+                             COALESCE(d.description, d.title), vex]) AS defects
+            RETURN v.project_name AS affected_project,
+                   v.name AS affected_version,
+                   v.project_group AS project_group,
+                   {self._FLAG_COLUMNS.format(v="v")},
+                   {{{consumer_columns("v")}, {direct_columns("v")}}} AS consumers,
+                   defects, id(v) AS id
+            ORDER BY id LIMIT $limit
         """
-        result = self.execute_query(query, {"repo_url": repo_url})
+        params = {
+            "repo_url": repo_url,
+            "version_scope": version_scope,
+            "internal_only": internal_only,
+        }
         vulns = []
-        for row in result:
-            vulns.append(
-                {
-                    "defect_id": row[0],
-                    "severity": row[1],
-                    "description": row[2],
-                    "affected_project": row[3],
-                    "affected_version": row[4],
-                }
+        after = -1
+        while True:
+            page = self.execute_query(query, {**params, "after": after, "limit": PAGE_ROWS})
+            for row in page:
+                base = dict(row[7]) if isinstance(row[7], dict) else {}
+                for defect_id, severity, description, vex in row[8] or []:
+                    consumers = dict(base)
+                    consumers["vex_status"] = self._latest_vex_status(vex or [])
+                    vulns.append(
+                        {
+                            "defect_id": defect_id,
+                            "severity": severity,
+                            "description": description,
+                            "affected_project": row[0],
+                            "affected_version": row[1],
+                            "project_group": row[2] or "",
+                            **self._flag_props(row, 3),
+                            "vex_status": consumers["vex_status"],
+                            "consumer_status": consumer_status([consumers]),
+                            **consumer_summary([consumers]),
+                            "direct_status": direct_status([consumers]),
+                            **direct_summary([consumers]),
+                        }
+                    )
+            if len(page) < PAGE_ROWS:
+                break
+            after = list(page[-1])[9]
+        vulns.sort(key=lambda v: _severity_rank(v["severity"]))
+        pairs = {
+            (v["project_group"], v["affected_project"], v["defect_id"])
+            for v in vulns
+            if v["affected_project"] and v["defect_id"]
+        }
+        statuses = self.latest_defect_statuses(pairs) if pairs else {}
+        for v in vulns:
+            v["latest_status"] = statuses.get(
+                (v["project_group"], v["affected_project"], v["defect_id"]), STATUS_UNKNOWN
             )
         return vulns
+
+    #: The repository's versions, keyset-paged by node id (same columns as
+    #: the CVE impact queries; ``extra`` is unused).
+    _REPO_VERSIONS_QUERY = (
+        """
+        MATCH (r:SourceRepository {url: $repo_url})
+        WITH r
+        MATCH (v:Version)-[:HAS_SOURCE]->(r)
+        WHERE id(v) > $after
+        WITH DISTINCT v
+        RETURN """
+        + _IMPACT_NODE_COLUMNS.format(n="v")
+        + """, null AS extra
+        ORDER BY id LIMIT $limit"""
+    )
+
+    @staticmethod
+    def _per_seed_reach(
+        seeds: list[int], dependants_of: dict[int, list[int]], max_depth: int
+    ) -> dict[int, int]:
+        """Which seeds reach each node within ``max_depth`` hops, as bitmasks.
+
+        Bit ``i`` of ``reach[u]`` is set when ``u`` depends on ``seeds[i]``
+        through 1..``max_depth`` DEPENDENCY_VERSION edges. One level-
+        synchronous pass for all seeds at once: each level pushes only the
+        bits that are new at a node, so the cost is about ``max_depth`` x
+        edges word operations rather than one BFS per seed.
+        """
+        frontier = {seed: 1 << i for i, seed in enumerate(seeds)}
+        reach: dict[int, int] = {}
+        for _ in range(max_depth):
+            pushed: dict[int, int] = {}
+            for node, bits in frontier.items():
+                for dependant in dependants_of.get(node, ()):
+                    pushed[dependant] = pushed.get(dependant, 0) | bits
+            frontier = {}
+            for node, bits in pushed.items():
+                new = bits & ~reach.get(node, 0)
+                if new:
+                    reach[node] = reach.get(node, 0) | new
+                    frontier[node] = new
+            if not frontier:
+                break
+        return reach
 
     def get_source_repo_impact(
         self,
         repo_url: str,
         max_depth: int = 50,
         internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> dict[str, Any]:
         """Get the impact of a source repository on downstream consumers.
 
         Returns packages from this repo, their dependants (direct and
         transitive), affected applications, and graph data for visualization.
 
+        One bounded reverse BFS seeded with the repository's versions, with
+        every query keyset-paged below the result-set cap and the node and
+        edge caps of :meth:`get_cve_impact` (audit finding H5: variable-length
+        ``*1..50`` paths and ``count(DISTINCT)`` over them, with rows cut at
+        10,000 and statuses taken from the listed rows only). Per-package
+        direct and transitive counts come from the same walk
+        (:meth:`_per_seed_reach`); a package does not count itself.
+
         Args:
             repo_url: The canonical source repository URL.
-            max_depth: Maximum traversal depth for transitive dependants.
-            internal_only: If True, restrict to internal-labeled nodes.
+            max_depth: Maximum traversal depth for transitive dependants
+                (at most 50).
+            internal_only: If True, list only internal-labeled dependants and
+                applications. The repository's packages and the paths are
+                not filtered: an external repository's packages are the
+                cause, and internal consumers reach them through external
+                packages (security review 2026-12-30, finding 1).
+            version_scope: ``all``, ``latest`` or ``latest_minor``, applied to
+                the listed dependants and applications only; the walk visits
+                every version, so an old intermediate version still connects
+                a latest consumer. The repository's own packages are always
+                listed.
 
         Returns:
             Dict with packages, dependants, affected_applications,
-            graph_nodes, graph_edges, and stats.
-        """
-        label = self.get_node_label(internal_only)
-        app_label = f"Application:{self.internal_label}" if internal_only else "Application"
+            graph_nodes, graph_edges, and stats. Every dependant and
+            application carries ``latest_status`` from the whole walk
+            (``unknown`` rather than ``patched_in_latest`` when the walk was
+            truncated). ``stats`` has ``truncated``, ``nodes_visited`` and
+            ``edges_read``.
 
-        # Use parameterised max_depth - FalkorDB requires literal in path
-        depth_param = min(max_depth, 50)
-
-        # Packages from this repo with direct and transitive dependant counts
-        packages_query = f"""
-            MATCH (v:{label})-[:HAS_SOURCE]->(r:SourceRepository {{url: $repo_url}})
-            OPTIONAL MATCH (direct)-[:DEPENDENCY_VERSION]->(v)
-            WHERE (direct:Version OR direct:Application)
-            WITH v, count(DISTINCT direct) AS direct_count
-            OPTIONAL MATCH (any_dep)-[:DEPENDENCY_VERSION*1..{depth_param}]->(v)
-            WHERE (any_dep:Version OR any_dep:Application)
-            WITH v, direct_count,
-                 count(DISTINCT any_dep) AS total_count
-            RETURN v.project_name AS project_name,
-                   v.name AS version,
-                   v.package_url AS purl,
-                   direct_count,
-                   total_count - direct_count AS transitive_count
-            ORDER BY total_count DESC, v.project_name, v.name
+        Measured 2026-12-30 on v4.24.1: 10,500 direct dependants of one
+        repository version in 0.3 s
+        (``tests/test_query_limits_integration.py``).
         """
-        result = self.execute_query(packages_query, {"repo_url": repo_url})
+        label = self.internal_label
+        depth_limit = max(1, min(max_depth, 50))
+
+        nodes: dict[int, dict[str, Any]] = {}
+        seeds: list[int] = []
+        for row in self._impact_pages(self._REPO_VERSIONS_QUERY, {"repo_url": repo_url}):
+            nodes[row["id"]] = self._impact_node(row, label)
+            seeds.append(row["id"])
+
+        # Reverse BFS from every repository version at once (as get_cve_impact).
+        dependants_of: dict[int, list[int]] = {}
+        depth: dict[int, int] = dict.fromkeys(seeds, 0)
+        truncated = False
+        edges = 0
+        frontier = sorted(seeds)
+        level = 0
+        while frontier and not truncated:
+            if level >= depth_limit:
+                # Cut off only if the next hop would reach something new.
+                truncated = any(row["id"] not in depth for row in self._impact_hop(frontier))
+                break
+            level += 1
+            nxt: list[int] = []
+            for row in self._impact_hop(frontier):
+                nid = row["id"]
+                vias = [v for v in row.get("extra") or [] if v != nid]
+                if not vias:
+                    continue
+                edges += len(vias)
+                if edges > self.MAX_IMPACT_EDGES:
+                    truncated = True
+                    break
+                for via in vias:
+                    dependants_of.setdefault(via, []).append(nid)
+                if nid in depth:
+                    continue
+                if len(depth) >= self.MAX_IMPACT_NODES:
+                    truncated = True
+                    break
+                depth[nid] = level
+                nodes.setdefault(nid, self._impact_node(row, label))
+                nxt.append(nid)
+            frontier = nxt
+
+        reach = self._per_seed_reach(seeds, dependants_of, depth_limit)
+        seed_bit = {seed: 1 << i for i, seed in enumerate(seeds)}
+        totals = [0] * len(seeds)
+        reached: list[int] = []
+        for nid, bits in reach.items():
+            bits &= ~seed_bit.get(nid, 0)  # a package is not its own dependant
+            if not bits:
+                continue
+            reached.append(nid)
+            while bits:
+                low = bits & -bits
+                totals[low.bit_length() - 1] += 1
+                bits ^= low
 
         packages = []
-        for row in result:
+        for i, seed in enumerate(seeds):
+            node = nodes[seed]
+            direct = len({u for u in dependants_of.get(seed, ()) if u != seed})
             packages.append(
                 {
-                    "project_name": row[0],
-                    "version": row[1],
-                    "purl": row[2],
-                    "direct_dependants": row[3] or 0,
-                    "transitive_dependants": row[4] or 0,
+                    "project_name": node["project_name"],
+                    "version": node["version"],
+                    "purl": node["purl"] or None,
+                    "direct_dependants": direct,
+                    "transitive_dependants": totals[i] - direct,
+                    "_total": totals[i],
                 }
             )
+        packages.sort(key=lambda p: (-p["_total"], p["project_name"], p["version"]))
+        for pkg in packages:
+            del pkg["_total"]
 
-        # Get distinct downstream consumer project/versions (dependants)
-        dependants_query = f"""
-            MATCH (v:{label})-[:HAS_SOURCE]->(r:SourceRepository {{url: $repo_url}})
-            MATCH (dep)-[:DEPENDENCY_VERSION*1..{depth_param}]->(v)
-            WHERE (dep:Version OR dep:Application)
-            RETURN DISTINCT dep.project_name AS project_name,
-                   dep.name AS version,
-                   labels(dep)[0] AS node_type
-            ORDER BY project_name, version
-        """
-        dep_result = self.execute_query(
-            dependants_query,
-            {"repo_url": repo_url},
-        )
-        dependants = [
-            {
-                "project_name": row[0],
-                "version": row[1],
-                "node_type": row[2] or "Version",
-            }
-            for row in dep_result
-        ]
-
-        # Affected applications
-        app_query = f"""
-            MATCH (v:{label})-[:HAS_SOURCE]->(r:SourceRepository {{url: $repo_url}})
-            MATCH (app:{app_label})-[:DEPENDENCY_VERSION*1..{depth_param}]->(v)
-            RETURN DISTINCT app.project_name AS project_name,
-                   app.name AS version
-            ORDER BY project_name, version
-        """
-        app_result = self.execute_query(
-            app_query,
-            {"repo_url": repo_url},
-        )
-        affected_apps = [{"project_name": row[0], "version": row[1]} for row in app_result]
+        statuses = reached_project_statuses([nodes[n] for n in reached], truncated=truncated)
+        dependants: list[dict[str, Any]] = []
+        affected_apps: list[dict[str, Any]] = []
+        seen_dep: set[tuple[Any, ...]] = set()
+        seen_app: set[tuple[Any, ...]] = set()
+        for nid in reached:
+            node = nodes[nid]
+            if internal_only and not node["is_internal"]:
+                continue
+            if not in_scope(node, version_scope):
+                continue
+            flags = flag_fields(node)
+            status = statuses.get(project_key(node), STATUS_UNKNOWN)
+            node_type = "Application" if node["is_application"] else "Version"
+            key = (node["project_group"], node["project_name"], node["version"], node_type)
+            if key not in seen_dep:
+                seen_dep.add(key)
+                dependants.append(
+                    {
+                        "project_name": node["project_name"],
+                        "version": node["version"],
+                        "node_type": node_type,
+                        "project_group": node["project_group"],
+                        **flags,
+                        "latest_status": status,
+                    }
+                )
+            if node["is_application"] and key not in seen_app:
+                seen_app.add(key)
+                affected_apps.append(
+                    {
+                        "project_name": node["project_name"],
+                        "version": node["version"],
+                        "project_group": node["project_group"],
+                        **flags,
+                        "latest_status": status,
+                    }
+                )
+        dependants.sort(key=lambda r: (r["project_name"], r["version"]))
+        affected_apps.sort(key=lambda r: (r["project_name"], r["version"]))
 
         # Build graph_nodes and graph_edges for visualization
         node_ids: set[str] = set()
@@ -5448,24 +6968,22 @@ class FalkorDBService:
                     }
                 )
 
-        # Edges: dependant -> package (dependency direction)
-        graph_query = f"""
-            MATCH (v:{label})-[:HAS_SOURCE]->(r:SourceRepository {{url: $repo_url}})
-            MATCH (dep)-[e:DEPENDENCY_VERSION*1..1]->(v)
-            RETURN DISTINCT dep.project_name AS dproj, dep.name AS dver,
-                   v.project_name AS vproj, v.name AS vver
-            LIMIT 300
-        """
-        edge_result = self.execute_query(
-            graph_query,
-            {"repo_url": repo_url},
-        )
-        for row in edge_result:
-            snid = f"{row[0]}:{row[1]}"
-            tnid = f"{row[2]}:{row[3]}"
-            if (snid, tnid) not in seen_edges and snid in node_ids and tnid in node_ids:
-                seen_edges.add((snid, tnid))
-                graph_edges.append({"source": snid, "target": tnid, "type": "DEPENDS_ON"})
+        # Edges: dependant -> package (dependency direction), direct only,
+        # from the walk (at most 300, as before).
+        added = 0
+        for seed in seeds:
+            tnid = f"{nodes[seed]['project_name']}:{nodes[seed]['version']}"
+            for dep_id in dependants_of.get(seed, ()):
+                if added >= 300:
+                    break
+                dep = nodes.get(dep_id)
+                if dep is None:
+                    continue
+                snid = f"{dep['project_name']}:{dep['version']}"
+                if (snid, tnid) not in seen_edges and snid in node_ids and tnid in node_ids:
+                    seen_edges.add((snid, tnid))
+                    graph_edges.append({"source": snid, "target": tnid, "type": "DEPENDS_ON"})
+                    added += 1
 
         return {
             "packages": packages,
@@ -5477,6 +6995,10 @@ class FalkorDBService:
                 "packages_from_repo": len(packages),
                 "total_downstream_consumers": len(dependants),
                 "affected_applications": len(affected_apps),
+                "version_scope": version_scope,
+                "truncated": truncated,
+                "nodes_visited": len(depth),
+                "edges_read": edges,
             },
         }
 
@@ -5710,7 +7232,12 @@ class FalkorDBService:
         result = self.execute_query(query, {"limit": limit})
         return [{"purl": row[0] or "", "fan_in": row[1] or 0} for row in result]
 
-    def get_remediation_priorities(self, limit: int = 20) -> list[dict[str, Any]]:
+    def get_remediation_priorities(
+        self,
+        limit: int = 20,
+        internal_only: bool = False,
+        version_scope: str = VERSION_SCOPE_ALL,
+    ) -> list[dict[str, Any]]:
         """Return packages ranked by remediation priority.
 
         Packages with the lowest effective_score that are depended on by the
@@ -5718,16 +7245,25 @@ class FalkorDBService:
 
         Args:
             limit: Maximum packages to return.
+            internal_only: Count only internal dependants.
+            version_scope: Count only dependants in scope (``latest``: each
+                project's latest release). Applied in the query. With
+                ``all`` and ``internal_only=False`` the ranking is the original
+                one; otherwise packages with no dependant in scope are dropped,
+                so the list shows what the latest internal releases still use.
 
         Returns:
             List of dicts with purl, effective_score, direct_score,
-            min_path_score, and dependents_count.
+            min_path_score, confidence and dependents_count.
         """
-        query = """
+        parent_label = self.get_node_label(internal_only)
+        query = f"""
             MATCH (t:TrustScore)
             WHERE t.effective_score IS NOT NULL
-            OPTIONAL MATCH (parent:Version)-[:DEPENDENCY_VERSION]->(v:Version {package_url: t.purl})
+            OPTIONAL MATCH (parent:{parent_label})-[:DEPENDENCY_VERSION]->(v:Version {{package_url: t.purl}})
+            WHERE {scope_predicate("parent")}
             WITH t, count(DISTINCT parent) AS dependents_count
+            WHERE ($version_scope = 'all' AND NOT $internal_only) OR dependents_count > 0
             RETURN t.purl AS purl,
                    t.effective_score AS effective_score,
                    t.direct_score AS direct_score,
@@ -5737,7 +7273,10 @@ class FalkorDBService:
             ORDER BY t.effective_score ASC, dependents_count DESC
             LIMIT $limit
         """
-        result = self.execute_query(query, {"limit": limit})
+        result = self.execute_query(
+            query,
+            {"limit": limit, "version_scope": version_scope, "internal_only": internal_only},
+        )
         priorities = []
         for row in result:
             priorities.append(
@@ -5914,7 +7453,14 @@ class FalkorDBService:
         """
         result = self.execute_query(query, params)
         if not result:
-            return {"total": 0, "avg_direct": None, "avg_effective": None, "low": 0, "medium": 0, "high": 0}
+            return {
+                "total": 0,
+                "avg_direct": None,
+                "avg_effective": None,
+                "low": 0,
+                "medium": 0,
+                "high": 0,
+            }
         row = result[0]
         return {
             "total": int(row[0]) if row[0] is not None else 0,
@@ -5975,12 +7521,15 @@ class FalkorDBService:
         self,
         internal_only: bool = False,
         limit: int = 100,
+        version_scope: str = VERSION_SCOPE_ALL,
     ) -> list[dict[str, Any]]:
         """Return applications with aggregate supply-chain risk for dashboard.
 
         Args:
             internal_only: If True, restrict to INTERNAL-labeled applications.
             limit: Maximum applications to return.
+            version_scope: Applied to the application version before the
+                limit (design §9, R2).
 
         Returns:
             List of dicts with purl, project_name, version, effective_score,
@@ -5989,6 +7538,7 @@ class FalkorDBService:
         label_filter = f":{self.internal_label}" if internal_only else ""
         query = f"""
             MATCH (app:Application{label_filter})
+            WHERE {scope_predicate("app")}
             OPTIONAL MATCH (app)-[:HAS_TRUST_SCORE]->(t:TrustScore)
             OPTIONAL MATCH (app)-[:DEPENDENCY_VERSION]->(direct:Version)
             WITH app, t,
@@ -6006,7 +7556,7 @@ class FalkorDBService:
             ORDER BY coalesce(effective_score, 10) ASC
             LIMIT $limit
         """
-        result = self.execute_query(query, {"limit": limit})
+        result = self.execute_query(query, {"limit": limit, "version_scope": version_scope})
         return [
             {
                 "purl": row[0],
@@ -6566,9 +8116,17 @@ class FalkorDBService:
             target_version: Target version to upgrade to.
 
         Returns:
-            Dict with current_vulns, target_vulns, resolved, added, purl.
+            Dict with current_vulns, target_vulns, resolved, added, purl,
+            ``latest_version`` (the project's latest release, or None when
+            neither version is in the graph or flags are not computed) and
+            ``target_is_latest``.
         """
-        purl_prefix = purl.rsplit("@", 1)[0] + "@" if "@" in purl else purl.rstrip("/") + "@"
+        # The version's "@" is the first one after the path's last "/": an
+        # unencoded npm scope ("pkg:npm/@babel/core") is not a version. Before
+        # 2026-12-30 rsplit("@") cut that purl at its scope.
+        head = purl.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+        at = head.find("@", head.rfind("/") + 1)
+        purl_prefix = (head[:at] if at != -1 else head) + "@"
         current_purl = purl_prefix + current_version
         target_purl = purl_prefix + target_version
 
@@ -6590,6 +8148,12 @@ class FalkorDBService:
         resolved = list(current_vulns - target_vulns)
         added = list(target_vulns - current_vulns)
 
+        # Version scope is not a filter here (the caller names both versions);
+        # report whether the target is the project's latest release instead.
+        target_info = self.package_latest_info(target_purl) or self.package_latest_info(
+            current_purl
+        )
+        latest_version = target_info.get("latest_version") if target_info else None
         return {
             "purl": purl_prefix,
             "current_version": current_version,
@@ -6598,6 +8162,11 @@ class FalkorDBService:
             "target_vulns": list(target_vulns),
             "resolved": resolved,
             "added": added,
+            "latest_version": latest_version,
+            "target_is_latest": (
+                None if latest_version is None else latest_version == target_version
+            ),
+            "latest_approximate": target_info.get("latest_approximate") if target_info else None,
         }
 
     def generate_vex_auto_stubs(

@@ -16,7 +16,7 @@ The platform detects bad practices such as SNAPSHOT dependencies in production r
 - **Policy Annotations** -- CertifyBad/CertifyGood/Hold annotations on packages for organisational governance and CI/CD gates.
 - **Patch Planning & Blast Radius** -- Frontier-level incident response: given a CVE, compute the fix ordering and contact chain; given a package, compute the blast radius.
 - **Dependency Hygiene** -- Detects SNAPSHOT usage, self-dependencies, non-SemVer versions, and circular dependency chains.
-- **Library Centrality** -- Measures inDegree (popularity) and outDegree (complexity) for internal libraries.
+- **Library Centrality** -- Measures inDegree (popularity) and outDegree (complexity) for internal projects, for each project's latest release (default) or for the library across all its versions.
 - **Source Repository Tracking** -- Links packages to their source repositories for provenance analysis.
 - **Interactive Visualizations** -- K-partite, bipartite, and multi-layout dependency/dependant graphs with cycle highlighting and severity colour-coding.
 - **Multi-Format Exports** -- HTML tables, Excel spreadsheets, and JSON with documented schemas for every report.
@@ -72,7 +72,7 @@ graph LR
     CW -- "HTTPS" --> DD
 ```
 
-Note: `sonatype-lifecycle-release-listener` (`RL`) no longer depends on `sbom-graph-model` (`ASM`) and holds no direct FalkorDB graph-write capability -- it only enqueues onto the `ingest` Celery queue (Redis DB 1, the same instance FalkorDB runs on). The actual graph write happens in the `sbom-graph-enrichment` worker pool (`CW`), which consumes both the `ingest` and `enrichment` queues.
+Note: `sonatype-lifecycle-release-listener` (`RL`) no longer depends on `sbom-graph-model` (`ASM`) and holds no direct FalkorDB graph-write capability -- it only enqueues onto the `ingest` Celery queue (Redis DB 1, the same instance FalkorDB runs on). The actual graph write happens in the `sbom-graph-enrichment` workers (`CW`): two pools from the same image, the ingest worker (`celery -A sbom_graph_enrichment.ingest_app`, `ingest` queue only, ingest tasks only, refusing callbacks, chords and other tasks before execution) and the enrichment worker (`enrichment` queue).
 
 ### 2.2 Data Flow Diagram
 
@@ -214,11 +214,11 @@ The `INTERNAL_PREFIXES` environment variable uses the format `field:prefix,field
 
 | Method | Description |
 |--------|-------------|
-| `create_project_version(version)` | MERGE a Version node with type label and optional INTERNAL label |
+| `create_project_version(version)` | MERGE a Version node on its identity properties, then set its one type label (`Application` wins) and, when internal, the configured internal label |
 | `create_defect(defect)` | MERGE a Defect node |
 | `create_dependency(parent, child)` | MERGE a DEPENDENCY_VERSION edge between two Version nodes |
 | `create_version_defect(version_defect)` | MERGE a VERSION_DEFECT edge between a Version and Defect |
-| `create_license(license)` | MERGE a License node (keyed on spdx_id) |
+| `create_license(license)` | MERGE a License node (keyed on spdx_id); `risk_category` is set on create, and on match only by a real classification, never `unknown` |
 | `create_version_license(version, license)` | MERGE a HAS_LICENSE edge (by purl) |
 | `create_version_license_by_name(...)` | MERGE a HAS_LICENSE edge (by project_name/version_name) |
 | `create_trust_score(trust_score)` | MERGE a TrustScore node (keyed on purl) |
@@ -235,22 +235,26 @@ The `INTERNAL_PREFIXES` environment variable uses the format `field:prefix,field
 | `create_source_repository(repo)` | MERGE a SourceRepository node |
 | `link_version_to_source(purl, repo_url)` | MERGE a HAS_SOURCE edge (by purl) |
 | `link_version_to_source_by_name(...)` | MERGE a HAS_SOURCE edge (by name) |
-| `create_sbom_record(...)` | MERGE an SBOMRecord node (record_id, format, etc.) |
+| `create_sbom_record(...)` | MERGE an SBOMRecord node (record_id, format, etc.; `dependency_graph=` the processor's `SbomDependencyGraph`) |
 | `link_version_to_sbom_record(purl, record_id)` | MERGE a PRODUCED_BY_SBOM edge |
 | `update_defect_enrichment(...)` | Update enrichment metadata on Defect |
 | `get_versions_by_purl(purl)` | Retrieve versions matching a package URL |
 | `get_packages_needing_enrichment(...)` | Return purls where enrichment is stale or missing |
 | `get_all_trust_scores()` | Retrieve all TrustScore nodes |
 | `get_dependency_graph_for_propagation()` | Return adjacency list for trust score propagation |
-| `create_indexes()` | Create all indexes (see Section 4.4) |
-| `add_inward_centrality_scores()` | Compute and store inDegree on INTERNAL nodes |
-| `add_outward_centrality_scores()` | Compute and store outDegree on INTERNAL nodes |
+| `create_indexes()` | Create all indexes (see Section 4.4); idempotent, returns `{created, existing, failed}` |
+| `merge_duplicate_versions(dry_run=False)` | One-off: normalise Version identity text, then merge Version nodes with equal identity (made before 2026-12-30), never across groups; returns `groups`, `removed`, `normalised`; also `python -m sbom_graph_model.merge_duplicate_versions` |
+| `merge_duplicate_keyed_nodes(dry_run=False)` | One-off (decision F2, 2026-12-31): normalise the keys in `KEYED_NODE_KEYS` (Defect, License, PointOfContact, SourceRepository, TrustScore, SBOMRecord, PolicyAnnotation, VexStatement) and merge the nodes that are then equal; blank-key nodes are counted, not deleted; returns `{"Label.prop": {groups, removed, normalised, blank}}`; also `--keyed-entities` on the script above |
+| `add_inward_centrality_scores()` | Store inDegree on INTERNAL nodes: distinct other projects depending on the version (`DEPENDENCY_VERSION` only) |
+| `add_outward_centrality_scores()` | Store outDegree on INTERNAL nodes: distinct other projects the version depends on (`DEPENDENCY_VERSION` only) |
+| `refresh_version_flags(project_keys)` | Recompute `is_latest` / `is_latest_minor` / `latest_version` / `latest_approximate` for the given `(project_group, project_name)` keys (batches of 500; called after every ingest) |
+| `refresh_all_version_flags()` | Backfill the flags for every project and write the `(:GraphMeta {key: 'version_flags'})` marker (Celery beat `refresh-version-flags`) |
 
 **Cypher injection prevention:**
 
 - Node labels are validated against `ALLOWED_PROJECT_TYPES` (a frozen set of CycloneDX 1.6 component types: Application, Library, Framework, Container, Platform, Device, Firmware, File, Machine-Learning-Model, Data) and checked with a safe-identifier regex before string interpolation.
 - All property values use Cypher parameterized queries (`$param`).
-- The INTERNAL label is a hardcoded literal selected by boolean logic.
+- The internal label is the configured `FALKORDB_INTERNAL_LABEL` (default `INTERNAL`), checked with `_validate_secondary_label_fragment` and backtick-quoted before interpolation; labels read back from the graph (by `merge_duplicate_versions`) are checked with the safe-identifier regex.
 
 #### 3.1.3 CycloneDX Processor (`cyclonedx/processor.py`)
 
@@ -334,6 +338,7 @@ enqueues; the actual graph write happens in the `ingest` Celery worker pool
 | `FALKORDB_HOST` | No | (empty) | Redis host backing the `ingest` Celery broker/result backend (same instance FalkorDB runs on) |
 | `FALKORDB_PORT` | No | `6379` | Broker/result backend port |
 | `FALKORDB_PASSWORD` | No | (empty) | Broker/result backend auth |
+| `FALKORDB_USERNAME` | No | (empty) | Redis ACL user (`sbom-listener`, broker-only) |
 | `FALKORDB_SSL` | No | `false` | Enable TLS to the broker/result backend |
 | `FALKORDB_CACERTS` / `FALKORDB_CLIENT_CERT` / `FALKORDB_CLIENT_KEY` | No | (empty) | mTLS material when `FALKORDB_SSL=true` |
 | `CELERY_BROKER_DB` / `CELERY_RESULT_DB` | No | `1` / `2` | Redis DB indexes for the broker/result backend, shared with `sbom-graph-enrichment` |
@@ -352,7 +357,7 @@ A Flask web application providing reports, graph visualizations, programmatic AP
 
 **Key design decisions:**
 
-- Transitive queries use BFS one-depth-at-a-time to avoid FalkorDB's 10,000 entity match limit.
+- Transitive queries use BFS one-depth-at-a-time, keyset-paged below FalkorDB's per-result row cap (`RESULTSET_SIZE`, 10,000, which cuts without an error). The chart sets the cap and the query timeouts explicitly (`falkordb.server.module`; `docs/design/falkordb-query-limits.md`), so Helm, `docker run` and the tests agree.
 - Cycles are removed using DFS-based back-edge removal (O(V+E)), not `nx.simple_cycles()` which has exponential worst-case complexity.
 - Visualizations skip scan_id filtering (`skip_scan_filter=True`) to show raw graph structure; reports use scan_id intersection for accuracy.
 - Patch plan computation uses frontier-level BFS starting from a Defect node through VERSION_DEFECT and reverse DEPENDENCY_VERSION edges.
@@ -366,9 +371,11 @@ Authentication is optional, controlled by `AUTH_ENABLED` environment variable.
 |--------|-------------|
 | **LDAP** | Bind authentication with group-based authorization (admin/user groups) |
 | **Local users** | SQLite-backed user storage with PBKDF2-SHA256 password hashing (600,000 iterations) |
-| **JWT tokens** | API token management with encrypted SQLite storage (Fernet) |
+| **JWT tokens** | API token management with encrypted SQLite storage (Fernet); every API token expires (default 90, max 365 days) and is checked against the store by `jti` on each request, so revoke and delete take effect at once; admin rights are resolved per request from the user store or LDAP groups, never from a token claim |
 
 When enabled, all endpoints except `/health` and `/ready` require authentication via session cookie or `Authorization: Bearer <token>` header.
+
+**Login sessions (threat model S7; design `docs/design/s7-session-revocation.md`).** Every interactive login (LDAP, first user, local, forced password change, self-service password change) goes through `routes.auth._start_login`, which records a row in the token database's `login_sessions` table (`sid_hash` = SHA-256 of a 32-byte random `sid`, `username`, `auth_method`, `created_at`, `expires_at` = `SESSION_MAX_HOURS`, default 12, or 8 for LDAP without a service bind, `revoked_at`, `revoked_reason`, and for LDAP with a service bind `directory_id` and `directory_dn`; no IP address or user agent; rows deleted 30 days after they end by a sweep at login). The `sid` goes in the Flask session and the access JWT; browser login issues no refresh JWT. Each request is checked once (`validate_login_session`, the second `before_request` hook, after the request ID): the row must exist, belong to the user, be unrevoked and unexpired; a local user must exist, be enabled and have `sessions_valid_after` (set in the same write as a password change or reset and a disable, after that write has taken the SQLite write lock) no later than the session's start, which is the start of the sign-in request; recording a local session re-checks, in the same transaction, that the verified password hash is still stored, the user is enabled and `sessions_valid_after` has not passed it; an LDAP user with `LDAP_BIND_DN` must have an `ACTIVE` directory status (a BASE read of the entry DN recorded at login, filtered by `LDAP_ACTIVE_FILTER` when set; `ACTIVE` needs the sign-in group rules and no disable marker: AD `userAccountControl` bit 0x2, `nsAccountLock: TRUE`, `pwdAccountLockedTime`) whose immutable identifier (`entryUUID`, else `objectGUID`, else the DN) equals the one recorded on the session or API token at login (a session or API token without one is refused; API tokens are refused without one in no-bind mode too, where login records `dn:<bound DN>`, so every LDAP API token from before the upgrade must be re-created: maintainer decision, 2026-12-30); cached 60 s per worker; on a directory error the last `ACTIVE` answer is used for at most `LDAP_STATUS_STALE_SECONDS`, default 300, cap 900; no revocation is ever written from a directory answer). The JWT blocklist loader is exhaustive: `api_token` → token store (plus the LDAP status), `access`/`refresh` → the same session check, anything else rejected; verdicts and the user row are cached per request. A request whose valid JWT names a different login than its session cookie ignores the cookie. Logout, disable, delete, password change and reset revoke rows (audited, never logging the `sid`), and API tokens minted from a revoked session (`tokens.created_by_sid_hash`) are revoked with it; for disable, delete, password change and reset this happens inside the user store's own transaction, because the user store and the token store must share one SQLite file (`TOKEN_DB_PATH`; the app refuses to start otherwise). An API token is also refused if it was created (stamped with the start of its request) before the owner's `local_users.tokens_valid_after`, which is set at creation, admin reset, disable and a self-service password change unless "Keep my API tokens" is ticked; with the token rows marked revoked in the same write, so disable, delete and reset end every API token of the account however it was created, and re-enabling revives none. Logout accepts an `Origin` equal to the request's origin or to `PUBLIC_ORIGIN`, compared exactly. With LDAP and no service bind, an API token minted from a session expires no later than that session. The token database is per-pod SQLite, so the API runs one replica until it moves to a shared store (RR2); the chart refuses more.
 
 #### 3.3.3 Configuration
 
@@ -376,11 +383,11 @@ The `AppConfig` dataclass loads all configuration from environment variables:
 
 | Subsystem | Key Variables |
 |-----------|---------------|
-| **App** | `FLASK_DEBUG`, `FLASK_HOST`, `FLASK_PORT`, `FLASK_SECRET_KEY`, `AUTH_ENABLED` |
-| **FalkorDB** | `FALKORDB_HOST`, `FALKORDB_PORT`, `FALKORDB_PASSWORD`, `FALKORDB_GRAPH_NAME`, `FALKORDB_INTERNAL_LABEL` |
+| **App** | `FLASK_DEBUG`, `FLASK_HOST`, `FLASK_PORT`, `FLASK_SECRET_KEY`, `AUTH_ENABLED`, `SESSION_MAX_HOURS`, `PUBLIC_ORIGIN` |
+| **FalkorDB** | `FALKORDB_HOST`, `FALKORDB_PORT`, `FALKORDB_USERNAME`, `FALKORDB_PASSWORD`, `FALKORDB_GRAPH_NAME`, `FALKORDB_INTERNAL_LABEL` |
 | **TLS** | `TLS_ENABLED`, `TLS_CERT_FILE`, `TLS_KEY_FILE`, `TLS_CA_FILE` |
 | **JWT** | `JWT_SECRET_KEY`, `JWT_ACCESS_TOKEN_EXPIRES_HOURS`, `JWT_REFRESH_TOKEN_EXPIRES_DAYS`, `JWT_ALGORITHM` |
-| **LDAP** | `LDAP_ENABLED`, `LDAP_SERVER`, `LDAP_PORT`, `LDAP_BASE_DN`, `LDAP_ADMIN_GROUPS`, `LDAP_USER_GROUPS` |
+| **LDAP** | `LDAP_ENABLED`, `LDAP_SERVER`, `LDAP_PORT`, `LDAP_BASE_DN`, `LDAP_ADMIN_GROUPS`, `LDAP_USER_GROUPS`, `LDAP_BIND_DN`, `LDAP_CONNECT_TIMEOUT`, `LDAP_RECEIVE_TIMEOUT`, `LDAP_STATUS_STALE_SECONDS`, `LDAP_ACTIVE_FILTER` |
 | **Token DB** | `TOKEN_DB_PATH`, `TOKEN_DB_ENCRYPTION_KEY` |
 
 ### 3.4 sbom-graph-enrichment
@@ -423,7 +430,7 @@ All certifiers implement the abstract `Certifier` interface with `name` property
 |-----------|--------|--------------|------------|---------|
 | OSV | `certifiers/osv.py` | `POST https://api.osv.dev/v1/query` | 100 req/min | Vulnerability data by PURL |
 | ClearlyDefined | `certifiers/license.py` | `GET https://api.clearlydefined.io/definitions/{coord}` | None | License and risk category data |
-| OpenSSF Scorecard | `certifiers/scorecard.py` | `GET https://api.scorecard.dev/projects/github.com/{owner}/{repo}` | 30 req/min | Security practices scoring (requires GitHub URL) |
+| OpenSSF Scorecard | `certifiers/scorecard.py` | `GET https://api.scorecard.dev/projects/github.com/{owner}/{repo}` | 30 req/min | Security practices scoring. Runs after `source_repo`; the GitHub URL comes only from deps.dev (this run's `SOURCE_REPO` finding or a stored `FROM_REPO` edge), never from the SBOM's VCS claim |
 | Sonatype OSS Index | `certifiers/ossindex.py` | `POST https://ossindex.sonatype.org/api/v3/component-report` | 60/120 req/min | Vulnerability data (optional auth) |
 | deps.dev | `certifiers/depsdev.py` | `GET https://api.deps.dev/v3/systems/{system}/packages/{pkg}/versions/{ver}` | 150 req/min | Package metadata, advisories, Scorecard |
 | EOL | `certifiers/eol.py` | `GET https://endoflife.date/api/{product}/{cycle}.json` | Unspecified | End-of-life status (FindingKind.EOL) |
@@ -432,6 +439,10 @@ All certifiers implement the abstract `Certifier` interface with `name` property
 **Finding kinds:** `FindingKind` enum: `VULNERABILITY`, `LICENSE`, `SCORECARD`, `OSSINDEX`, `DEPSDEV`, `EOL`, `SOURCE_REPO`
 
 **Rate limiting:** Each certifier implements token-bucket rate limiting to respect external API limits.
+
+**Internal packages:** no certifier is run for an internal package, in any spelling of its purl (prefix rules with the admin overlay in canonical form, internal-labelled nodes, internal `upstream_key`s; `upstream.internal_guard.InternalGuard`, fail closed). `enrich_all_packages` does not dispatch one, `enrich_package` refuses one before any certifier and stores nothing for it, and every certifier (and the OSS Index batch) checks again (`certifiers/outbound.py`).
+
+**Response bounds:** every certifier uses the worker's shared client (`bounded_http.bounded_client`): `Accept-Encoding: gzip` only, other content codings refused, gzip inflated in bounded steps, body cut at 32 MiB raw or decoded (`ResponseBodyRefused`, an `httpx.DecodingError`). A refused body is not retried: that certifier is recorded in `Version.enrichment_refused`, the other certifiers' results are kept and `last_enriched_at` is stamped.
 
 **PURL-to-coordinate mapping:** The ClearlyDefined and deps.dev certifiers map PURLs to provider-specific coordinate formats (maven, npm, pypi, nuget, gem, golang, cargo).
 
@@ -455,16 +466,16 @@ The `TrustScoreCalculator` aggregates findings from all certifiers into a compos
 | `enrich_package` | Enrich a single PURL with selected certifiers; persist vulnerabilities, licenses; optionally trigger `compute_trust_score`. Retries up to 3 times with 60s delay. |
 | `enrich_all_packages` | Load all PURLs from the graph; dispatch `enrich_package` in batches of 500. |
 | `compute_trust_score` | Compute direct trust score from findings; persist TrustScore node and HAS_TRUST_SCORE edge. |
-| `propagate_effective_scores` | Bottom-up propagation of inherited risk using reverse topological sort. Computes `effective_score`, `inherited_score`, `min_path_score`, and `dep_count`. |
+| `propagate_effective_scores` | Depth-bounded bottom-up propagation of inherited risk (one round per depth level, up to `TRUST_SCORE_MAX_DEPTH`). Computes `effective_score`, `inherited_score`, `min_path_score`, and `dep_count`. |
 
 #### 3.4.5 Score Propagation
 
 Trust scores propagate bottom-up through the dependency graph:
 
-- **Alerting** -- When `effective_score` falls below `TRUST_SCORE_ALERT_THRESHOLD` (default 4.0), the propagation task emits WARNING-level logs.
+- **Alerting** -- When `effective_score` or `min_path_score` falls below `TRUST_SCORE_ALERT_THRESHOLD` (default 4.0), the propagation task emits WARNING-level logs. The weakest path is checked because the effective score averages dependencies and so dilutes one very weak dependency among healthy ones. The task result reports `alerts` and `alerts_weakest_path` (alerts raised only by the weakest path).
 - **Alpha blending** -- Direct and inherited scores combined via `TRUST_SCORE_ALPHA` (default 0.4)
-- **Decay** -- Transitive influence decays by `TRUST_SCORE_DECAY` (default 0.8) per depth level
-- **Max depth** -- Traversal limited by `TRUST_SCORE_MAX_DEPTH` (default 20)
+- **Decay** -- Transitive influence decays by `TRUST_SCORE_DECAY` (default 0.8) per depth level: each dependency passes up `direct + δ × (effective − direct)`, so a dependency at depth k carries relative weight δ^(k−1). Must be in `[0, 1]`
+- **Max depth** -- Influence reaches a package from at most `TRUST_SCORE_MAX_DEPTH` (default 20, must be ≥ 1) levels below it; this bounds `effective_score`, `inherited_score`, `min_path_score` and `dep_count`. Values are computed in rounds, each using only the previous round's results, so the output is independent of iteration order and a dependency cycle is unrolled to the depth limit rather than cut at an arbitrary node
 - **min_path_score** -- Tracks the lowest trust score along any dependency path (identifies weakest links)
 
 #### 3.4.6 Connection Management (`persistence_helpers.py`)
@@ -491,8 +502,10 @@ Located at `helm/charts/sbom-graph/`, this chart deploys the full platform into 
 | `falkordb-deployment.yaml` | Deployment | FalkorDB server with optional TLS init container |
 | `falkordb-service.yaml` | Service | ClusterIP service on port 6379 |
 | `falkordb-pvc.yaml` | PersistentVolumeClaim | Persistent storage (default 5Gi) |
-| `falkordb-secret.yaml` | Secret | FalkorDB password (auto-generated if empty) |
-| `tls-secret.yaml` | Secret | TLS certificate and key |
+| `falkordb-secret.yaml` | Secret | FalkorDB password (auto-generated if empty); in cert-manager mode also the `tls-reloader` ACL user's password and its SHA-256 (generated, reused on upgrade) |
+| `tls-secret.yaml` | Secret | Chart-generated or user-provided TLS material: CA, FalkorDB server, shared client and API HTTPS certificates, plus a CA-only Secret for Traefik |
+| `falkordb-certificates.yaml` | Certificate, Issuer | cert-manager mode (`falkordb.tls.certManager.enabled`, the production profile): server, client and API certificates, and an optional chart-created CA |
+| `serverstransport.yaml` | ServersTransport | Traefik ingress-to-API TLS: verifies the API certificate against the chart CA and the API Service name |
 | `sbom-graph-api-deployment.yaml` | Deployment | sbom-graph-api application |
 | `sbom-graph-api-service.yaml` | Service | ClusterIP service for sbom-graph-api |
 | `sbom-graph-api-secret.yaml` | Secret | Flask, JWT, and token DB encryption keys |
@@ -512,7 +525,7 @@ global:
   internalPrefixes: "group:com.acme,name:acme-"
 
 falkordb:
-  image: { repository: falkordb/falkordb, tag: latest }
+  image: { repository: falkordb/falkordb-server, tag: v4.24.1 }
   password: ""                # Auto-generated if empty
   persistence: { enabled: true, size: 5Gi }
   tls: { enabled: true, key: "", cert: "" }
@@ -610,7 +623,7 @@ graph TD
         VX["VexStatement<br/>─────────────<br/>statement_id, status,<br/>justification,<br/>impact_statement,<br/>action_statement,<br/>source_document,<br/>timestamp"]
         POC["PointOfContact<br/>─────────────<br/>email, team,<br/>slack_channel"]
         SR["SourceRepository<br/>─────────────<br/>url, vcs_type,<br/>namespace, name,<br/>tag, commit"]
-        SB["SBOMRecord<br/>─────────────<br/>record_id, format,<br/>tool_name, tool_version,<br/>ingested_at, source,<br/>document_hash"]
+        SB["SBOMRecord<br/>─────────────<br/>record_id, format,<br/>tool_name, tool_version,<br/>ingested_at, source,<br/>document_hash,<br/>root_purl, root_version,<br/>unlinked_count,<br/>has_dependency_graph"]
     end
 
     subgraph "Additional Labels on Version"
@@ -661,13 +674,44 @@ Primary label: `Version`. Additional labels are applied based on CycloneDX compo
 | `File` | `type == "file"` |
 | `Machine-Learning-Model` | `type == "machine-learning-model"` |
 | `Data` | `type == "data"` |
-| `INTERNAL` | Project matches any configured internal prefix |
+| `INTERNAL` (or `FALKORDB_INTERNAL_LABEL`) | Project matches any configured internal prefix, in its raw or any canonical spelling (`sbom_graph_model.upstream_key.matches_internal_rules`) |
 
-**MERGE key:** `(name, project_name, project_group)` -- these three properties uniquely identify a Version node.
+**Identity key:** `(name, project_name, project_group, package_url)` -- the properties alone identify a Version node; no label is part of the identity pattern. **A missing value is equal only to a missing value** (decision F1, 2026-12-31): a field missing from the input must be missing on the node (`WHERE v.f IS NULL`), and a present one must be equal, for the write and for every lookup by identity (`create_dependency`, `create_version_defect`, the `scan_ids` append, the `*_by_name` links, which take `package_url=` and match a missing version too, and the ingest link to the `SBOMRecord`, review M1). Identity values are text: a number is stored as its text, and another JSON type is refused (review M2, `identity_text.coerce_identity`). Because FalkorDB's MERGE cannot carry that guard, `create_project_version` is one query: a guarded `OPTIONAL MATCH` (the guard on the clause itself, since FalkorDB v4.24.1 drops a `WITH ... WHERE` after a leading `OPTIONAL MATCH`), a `CREATE` when nothing was found, and a guarded `MATCH` for the rest; FalkorDB runs a writing query under the graph's write lock, so concurrent ingests of one identity make one node. Before 2026-12-31 the null fields were left out of a MERGE pattern, so a no-group, no-purl occurrence merged into a grouped node with a purl; those past mis-merges cannot be split back, and re-ingesting the affected SBOMs creates the correct nodes. The read-only `python -m sbom_graph_model.report_mismerges` lists what the graph still shows of them: pairs of a node and an under-specified node of the same project (equal on every field the second has, which lacks at least one), with their evidence (a parent linked to both, a record linked to both, or both existing), and the SBOM records ingested before 2.0.0 (no `has_dependency_graph`) with no 2.0.0 record of the same `document_hash`. After the lookup, in the same query, the node gets exactly one type label (`Application` wins over every other type, so a component occurrence never demotes an application, and `type` follows the label) and, when the prefix rules say so, the internal label (added, never removed by ingest; adding it removes any `upstream_key`). Before 2026-12-30 the type and internal labels were in the MERGE pattern, so the root of one SBOM and the same package as a component of another, or the worker's and the API's view of its internal status, gave two nodes; `merge_duplicate_versions` merges those (Section 3.1.2). **Identity text** (review D3, 2026-12-30): the four values are stored without leading or trailing ASCII whitespace, and a value that is then empty is omitted, so `""`, whitespace and null are one identity (`sbom_graph_model.identity_text.normalise_identity`, applied by both processors and by every `Persistence` method that finds a Version by identity or purl). FalkorDB v4.24.1's string index trims that whitespace when it indexes a value but not when it looks one up, so a blank or padded value could not be found and every ingest of it made a new node. A blank `project_name` is refused; a blank version counts as missing. `merge_duplicate_versions` normalises older nodes before it merges.
+
+**Version-scope properties** (`sbom_graph_model.version_flags`, design in `docs/design/version-scope-filtering.md`):
+
+| Property | Type | Meaning |
+|----------|------|---------|
+| `is_latest` | `boolean` | This version string is the project's latest release: highest SemVer, pre-releases excluded unless the project has only pre-releases; ordered by first SBOM ingest time when any version of the project is not SemVer |
+| `is_latest_minor` | `boolean` | Latest release of its `major.minor` line (same as `is_latest` for non-SemVer projects) |
+| `latest_version` | `string` | The project's latest release |
+| `latest_approximate` | `boolean` | `true` when the ordering used ingest time |
+
+The flags are recomputed for the projects in each ingested SBOM (worker and `?sync=true` paths) and for every project by the daily `refresh-version-flags` beat task, which also writes `(:GraphMeta {key: 'version_flags', backfilled_at})`. Indexed: `Version.is_latest`, `Version.is_latest_minor`, `GraphMeta.key`. A version with no flag counts as in scope everywhere.
+
+**Upstream package identity** (`sbom_graph_model.upstream_key`, design in `docs/design/dependency-freshness-upstream.md` §4.1): ingest sets `upstream_key = "<SYSTEM>:<canonical name>"` (e.g. `MAVEN:org.apache.logging.log4j:log4j-core`, `NPM:@babel/core`, `PYPI:zope-interface`) on external `Version` nodes whose purl type deps.dev covers (`golang`, `gem`, `npm`, `cargo`, `maven`, `pypi`, `nuget`). Nodes that are internal (by a prefix rule, in the raw or any canonical spelling), or already carry `INTERNAL` or `FALKORDB_INTERNAL_LABEL`, get none, and the enrichment refresh never sends a key that the purl of any internal-labelled node maps to (review finding H1); so do purls with a `repository_url` qualifier and malformed purls. It is written in the Version MERGE query. Indexed: `Version.upstream_key` (by `create_indexes()`; the ingest write does not depend on the index).
+
+**Precomputed freshness rows** (`sbom_graph_model.freshness_rows`, design `docs/design/dependency-freshness-upstream.md` §15): the enrichment task `refresh_freshness_rows` (beat, every `FRESHNESS_ROWS_INTERVAL`, lock `enrichment:freshness_rows:lock` in the broker DB) writes one `FreshnessRow` node per row of the latest-scope dependency-freshness report (consumer and library display fields, copies of the library's `upstream_*` fields, the build-time status, and its position in each variant's order) and one `FreshnessSummary` node per (variant, library), into slot `A` or `B` (labels `FreshnessSlot<slot>`, `FreshnessRow<slot><variant>`, `FreshnessSummary<slot><variant>`, variants `L`, `LA`, `M`, `MA`). `GraphMeta {key: 'freshness_rows'}` names the current slot and generation, `computed_at`, the internal label and each variant's totals; a run allocates its generation, clears older generations of the other slot, fills it, and flips the marker in one write that also checks the slot still holds every row and summary written; it never deletes from the current slot. An export whose generation loses rows mid-stream fails (`FreshnessRowsChanged`) instead of ending early. No upstream version is stored for a version that is not listed upstream or whose lookup failed. The API reads them (`PrecomputedFreshnessReader`) and recomputes staleness per request. No outbound calls; no index.
+
+**Consumer properties** (`sbom_graph_model.consumer_flags`): how many applications consume this version, directly or transitively (an application consumes itself). They drive the vulnerability lists, which scope by consuming applications.
+
+| Property | Type | Counts applications that are |
+|----------|------|------------------------------|
+| `latest_internal_app_count`, `latest_internal_app_sample` | `int`, `string[]` (≤5 `name@version`) | internal and `is_latest` |
+| `latest_minor_internal_app_count`, `latest_minor_internal_app_sample` | `int`, `string[]` | internal and `is_latest_minor` |
+| `latest_app_count`, `latest_app_sample` | `int`, `string[]` | `is_latest` (any label) |
+| `latest_minor_app_count`, `latest_minor_app_sample` | `int`, `string[]` | `is_latest_minor` (any label) |
+| `internal_app_count` | `int` | internal (any version) |
+| `consumers_approximate` | `boolean` | written by an ingest-time refresh (raises counts, never lowers them) |
+| `consumers_read_at` | `string` | ISO time the writing computation read the graph; the backfill does not overwrite newer values |
+
+The daily backfill computes them exactly, after the version flags, in Python over the dependency edges. An application counts as latest when its own `is_latest` / `is_latest_minor` says so: latest is a property of a project (group and name) over all of its versions, application or not (a missing flag counts as latest). Each ingest refreshes them in the safe direction, walking from the ingested versions (or, without version keys, every version of the ingested projects) and stamping `consumers_read_at` before it reads. The merge runs in the write query against the stored value and never stores a zero; ingested nodes nothing depends on are written exactly. A count that may have become non-zero is cleared to `null`, which the API treats as consumed. A failed or over-large refresh, or a prefix-rule labelling run that labels any node, sets `GraphMeta.consumers_stale = true` and `consumers_stale_at` (reported as `version_flags_complete: false`). The backfill's marker clears it only if it was set before the backfill started.
+
+Direct-dependant properties (`sbom_graph_model.direct_flags`, design §9): `latest_internal_direct_count`, `latest_minor_internal_direct_count`, `latest_direct_count`, `latest_minor_direct_count`, `internal_direct_count`, and `<variant>_direct_sample` (up to 5 `name@version`) for the four latest variants. They count the `Version` nodes with a `DEPENDENCY_VERSION` edge to the node, by those nodes' own flags and INTERNAL label (an unflagged dependant counts as latest). One Cypher statement per 500 ids recomputes them exactly from current flags: in the backfill for every node, and after each ingest for the ingested nodes and their direct dependencies. A failure marks the flags stale.
 
 #### Defect Node
 
-**MERGE key:** `(id)` -- the vulnerability identifier (e.g., CVE-2021-44228).
+**MERGE key:** `(id)` -- the vulnerability identifier (e.g., CVE-2021-44228). Like every keyed node's key, stored and looked up in its normalised form, and a blank one is not written (decision F2, 2026-12-31; see `merge_duplicate_keyed_nodes`).
 
 | Property | Type | Description |
 |----------|------|-------------|
@@ -704,7 +748,7 @@ Primary label: `Version`. Additional labels are applied based on CycloneDX compo
 | `inherited_score` | float | Inherited score from dependencies 0-10 |
 | `min_path_score` | float | Lowest score along any dependency path 0-10 |
 | `confidence` | float | Confidence 0-1 (data completeness) |
-| `dep_count` | int | Number of dependencies considered |
+| `dep_count` | int | Number of distinct scored packages reachable within `TRUST_SCORE_MAX_DEPTH` levels (direct + transitive, the package itself excluded) |
 | `security_practices_score` | float | Security practices category 0-10 |
 | `vulnerability_profile_score` | float | Vulnerability profile category 0-10 |
 | `maintenance_health_score` | float | Maintenance health category 0-10 |
@@ -723,7 +767,15 @@ Primary label: `Version`. Additional labels are applied based on CycloneDX compo
 | `justification` | string | Reason for the annotation |
 | `created_by` | string | User who created the annotation |
 | `created_at` | string | ISO timestamp |
-| `expires_at` | string | Optional expiry timestamp |
+| `expires_at` | string | Optional expiry: a future ISO 8601 date-time with a time zone, stored as UTC `+00:00`. After it, the annotation no longer affects the policy gate, violations or report badges; the gate still lists it with `expired: true`. A stored value that is not a date keeps applying |
+
+**Deletion is a soft delete.** The API relabels the node
+`DeletedPolicyAnnotation`, replaces `HAS_POLICY` with `HAD_POLICY`, and adds
+`deleted_by`, `deleted_at` and `package_url`. Only the creator or an admin
+may delete. The policy gate and every report match only `HAS_POLICY` to
+`:PolicyAnnotation`, so tombstones never affect a verdict.
+`Persistence.delete_policy_annotation()` in `sbom-graph-model` still hard
+deletes; the API does not use it.
 
 #### VexStatement Node
 
@@ -776,6 +828,12 @@ Primary label: `Version`. Additional labels are applied based on CycloneDX compo
 | `ingested_at` | string | ISO timestamp of ingestion |
 | `source` | string | Ingestion source ("webhook", "api_upload", "cli") |
 | `document_hash` | string | Optional SHA-256 hash of the SBOM document |
+| `root_purl` | string | The root component's purl (absent when it has none) |
+| `root_project_group`, `root_project_name`, `root_version` | string | The root's version key, matching its `Version` node's `project_group` (`""` when none), `project_name` and `name` |
+| `unlinked_count` | int | CycloneDX components the `dependencies` section does not mention, which ingest attaches to the root (always 0 for SPDX) |
+| `has_dependency_graph` | boolean | The document carries a dependency graph for its root. CycloneDX: `unlinked_count` is 0 and the root has its own `dependencies` entry. SPDX: the root has a `DEPENDS_ON` to a package in the document (`DESCRIBES` and `CONTAINS` do not count) |
+
+The last six are written by both ingest paths (worker and `?sync=true`) since 2026-12-30 (`docs/design/dependency-freshness-upstream.md` §4.5). A record without `has_dependency_graph` was ingested before then; readers treat it as approximate, and no value is backfilled.
 
 ### 4.3 Relationships
 
@@ -799,6 +857,7 @@ Primary label: `Version`. Additional labels are applied based on CycloneDX compo
 | `Version` | `project_name` | Fast project lookup |
 | `Version` | `project_group` | Fast group-based disambiguation |
 | `Version` | `name` | Fast version lookup |
+| `Version` | `package_url` | Purl lookups (enrichment, trust scores, licences, API); 1,000 lookups over 42,000 nodes 2.3 s -> 0.3 s |
 | `Defect` | `id` | Fast vulnerability lookup |
 | `License` | `spdx_id` | Fast license lookup |
 | `TrustScore` | `purl` | Fast trust score lookup by package |
@@ -810,6 +869,11 @@ Primary label: `Version`. Additional labels are applied based on CycloneDX compo
 | `VexStatement` | `statement_id` | Fast VEX lookup |
 | `SourceRepository` | `url` | Fast repository lookup |
 | `SBOMRecord` | `record_id` | Fast SBOM provenance lookup |
+| `Version` | `upstream_key` | Upstream (deps.dev) freshness lookups by package |
+| `Version` | `is_latest`, `is_latest_minor` | Version-scope filtering |
+| `GraphMeta` | `key` | Version-flag backfill marker |
+
+`create_indexes()` runs at start-up of the API (`create_app`, after the configuration checks; a failure is logged and does not stop the API) and of every enrichment and ingest worker process (`worker_process_init`). FalkorDB v4.24.1 answers a repeated `CREATE INDEX` with "already indexed", which counts as existing.
 
 ## 5. API Reference
 
@@ -859,22 +923,26 @@ All report endpoints support the `format` query parameter (`html`, `excel`, `jso
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `format` | `string` | `html` | Output format: `html`, `excel`, or `json` |
-| `internal_only` | `boolean` | `false` | Filter to INTERNAL-labeled nodes only |
+| `internal_only` | `boolean` | `false` (`true` on version-scoped endpoints) | Filter to INTERNAL-labeled nodes only |
+| `version_scope` | `string` | `latest` | Version-scoped endpoints only: `latest`, `latest_minor` or `all` (400 otherwise) |
 | `project_group` | `string` | -- | Optional group for project disambiguation |
+
+Version-scoped endpoints (default `version_scope=latest`, `internal_only=true`): `/reports/applications`, `/reports/vulnerabilities`, `/reports/vulnerability-dependants/{id}`, `/reports/incident-response/{id}` (and `/graph`), `/reports/dependants/...`, `/reports/source-impact` (and `/graph`), `/reports/cve-impact/{id}`, and `/api/v1` `vulnerability/{defect_id}/impact`, `package/{purl}/dependants`, `blast-radius/{purl}`, `patch-plan/{defect_id}`, `source/vulnerabilities`, `analysis/remediation-priorities`. Rows carry `latest_status` (`vulnerable_in_latest`, `patched_in_latest`, `unknown`); responses carry `version_scope`, `internal_only` and `version_flags_complete`. Scalar lists filter in Cypher with a bound `$version_scope` parameter. Breadth-first traversals walk every version, crossing external packages, and filter only the listed nodes. The vulnerability lists (`/reports/vulnerabilities`, `/api/v1/source/vulnerabilities`) apply `version_scope` and `internal_only` to the applications that consume an affected version, using the consumer properties above. A CVE is listed when an affected version is consumed by an application in scope or has a direct dependant in scope. Their rows add `consumer_status`, `consuming_apps`, `consuming_apps_min_count`, `consumers_approximate`, `direct_status`, `direct_dependants`, `direct_dependants_min_count` and `direct_counts_missing`. The CVE impact report (`/reports/cve-impact/{id}`, `/api/v1/vulnerability/{id}/impact`) lists a CVE's direct dependants (one hop) and affected applications (bounded reverse breadth-first walk: `max_depth`, default 25, and 20,000 nodes; one shortest example path each), filtering only the reported endpoint by scope; a cut-off sets `stats.truncated` and gives `unknown`. Project and application views (`/reports/projects`, `/reports/application-risk-dashboard`, `/reports/snapshots`, `/reports/unreleased-in-prod`, and the dependants of `/reports/multi-version-deps/{project}` and `/reports/bipartite/{project}`) default to `version_scope=latest` with their existing `internal_only=false` default.
 
 #### Dependency & Hygiene Reports
 
 | Method | Path | Extra Parameters | Description |
 |--------|------|------------------|-------------|
 | `GET` | `/reports/projects` | `limit` | All projects with versions |
-| `GET` | `/reports/applications` | `limit`, `latest_only` | All application nodes with metadata |
+| `GET` | `/reports/applications` | `limit`, `version_scope`, `latest_only` (alias) | All application nodes with metadata |
 | `GET` | `/reports/snapshots` | -- | Applications with SNAPSHOT dependencies |
 | `GET` | `/reports/self-dependencies` | -- | Nodes that depend on themselves (cycles) |
 | `GET` | `/reports/multi-version-deps/{project_name}` | -- | All versions of a library and their dependants |
 | `GET` | `/reports/multi-version-sources/{project_name}/{version_name}` | `max_depth` | Diamond dependency conflict analysis |
 | `GET` | `/reports/version-dependencies/{project_name}/{version_name}` | `max_depth` | Transitive dependencies (supports `latest`) |
 | `GET` | `/reports/dependants/{project_name}/{version_name}` | `max_depth`, `longest_only` | Transitive dependants with partitions and paths |
-| `GET` | `/reports/centrality` | `sort_by`, `sort_order`, `limit` | inDegree/outDegree for internal libraries |
+| `GET` | `/reports/dependency-freshness` | `scope` (`latest`, `latest_minor`, `all`), `consumer_type` (`any`, `application`), `library`, `status`, `gap`, `summary_page`, `internal_only` (`scope=all`) | Latest scopes: each internal project's latest release against the stored `upstream_*` fields of each direct dependency (one `DEPENDENCY_VERSION` hop), with status, gap, releases and days behind, `multiple_versions`, `direct_approximate` (from `SBOMRecord.root_purl` / `has_dependency_graph`), a per-library summary and totals computed in Cypher; schema `dependency-freshness-v2`; exports stream keyset pages of 5,000. `scope=all`: fleet view per library (group and name) over dependency edges, schema `dependency-freshness`. Reads `UPSTREAM_LATEST_TTL` (stale after 3 × TTL). The latest scopes read the precomputed `FreshnessRow` / `FreshnessSummary` nodes and `GraphMeta {key: 'freshness_rows'}` (below) when a usable generation exists, else run the live query; JSON `precomputed` says which. Design: `docs/design/dependency-freshness-upstream.md` §4.5, §15 |
+| `GET` | `/reports/centrality` | `mode` (`latest`, `library`), `sort_by`, `sort_order`, `limit` | Dependency centrality: distinct dependant projects (inDegree) and dependency libraries (outDegree), over `DEPENDENCY_VERSION` edges, for each internal project's latest release or the whole library |
 | `GET` | `/reports/non-semver-versions` | -- | Versions not following SemVer convention |
 
 #### Vulnerability Reports
@@ -965,6 +1033,7 @@ Interactive HTML visualizations for trust score and risk analysis:
 |--------|------|-------------|
 | `GET` | `/reports/trust-score-heatmap` | Trust score heatmap by package |
 | `GET` | `/reports/risk-propagation-graph` | Risk propagation through the dependency graph |
+| `GET` | `/visualizations/assets/vis-network.min.js` | vis-network bundled with pyvis, served from this origin (no CDN) |
 | `GET` | `/reports/application-risk-dashboard` | Application-level risk dashboard |
 | `GET` | `/reports/risk-path-explorer` | Explore weakest-link paths in the graph |
 | `GET` | `/reports/risk-outliers` | Packages with anomalous risk profiles |
@@ -1018,14 +1087,13 @@ All endpoints return JSON with a standard envelope `{data, pagination?, meta}`. 
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/api/v1/package/{purl}/vulns` | Vulnerabilities (optional `include_dependencies=true` for transitive) |
-| `POST` | `/api/v1/enrich/vulnerabilities` | Trigger on-demand enrichment (admin-only, returns 202 with task ID) |
 
 #### Policy Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/api/v1/policy/annotate` | Create policy annotation (bad/good/hold) |
-| `DELETE` | `/api/v1/policy/annotate/{annotation_id}` | Delete policy annotation |
+| `DELETE` | `/api/v1/policy/annotate/{annotation_id}` | Delete policy annotation (creator or admin only; soft delete to `DeletedPolicyAnnotation`) |
 | `GET` | `/api/v1/package/{purl}/policy` | CI/CD policy gate (returns pass/fail/hold) |
 
 #### Incident Response Endpoints
@@ -1046,7 +1114,7 @@ All endpoints return JSON with a standard envelope `{data, pagination?, meta}`. 
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/api/v1/source/packages` | Packages by source repository URL |
+| `GET` | `/api/v1/source/packages` | Package versions by source repository URL; `version_scope` `all` (default), `latest`, `latest_minor`; rows carry `is_latest` / `is_latest_minor` |
 | `GET` | `/api/v1/source/vulnerabilities` | Vulnerabilities by source repository URL |
 
 #### Trust Score Endpoints
@@ -1058,7 +1126,7 @@ All endpoints return JSON with a standard envelope `{data, pagination?, meta}`. 
 | `GET` | `/api/v1/application/{purl}/supply-chain-risk` | Application aggregate supply-chain risk |
 | `GET` | `/api/v1/analysis/trust-score-distribution` | Score histogram across all packages |
 | `GET` | `/api/v1/analysis/remediation-priorities` | High-impact remediation targets |
-| `GET` | `/api/v1/package/{purl}/trust-check` | CI/CD trust score gate |
+| `GET` | `/api/v1/package/{purl}/trust-check` | CI/CD trust score gate: `min_score` (5.0), `min_confidence` (0.25) and `min_path_score` (4.0, the weakest dependency path; 0 turns it off) and `allow_internal` (false). Internal packages, decided by the same `InternalGuard` the workers use (`sbom_graph_model.internal_guard`), get `"internal": true` and fail unless allowed; an unreadable rule set fails the package (`"internal": null`) |
 
 ### 5.5 Exports (`/exports`)
 
@@ -1075,14 +1143,14 @@ Available when `AUTH_ENABLED=true`.
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET/POST` | `/auth/login` | Login page and credential submission |
-| `GET` | `/auth/logout` | Clear session |
-| `POST` | `/auth/refresh` | Refresh JWT access token |
+| `POST` | `/auth/logout` | End every login session named by the presented credentials; same-origin check, no CSRF token, no authentication needed (`GET` is `405`) |
+| `POST` | `/auth/refresh` | Refresh JWT access token (keeps the refresh token's `sid`) |
 | `GET/POST` | `/auth/change-password` | Change password (local auth) |
 | `GET/POST` | `/auth/change-password-required` | Forced password change |
 | `GET` | `/auth/tokens` | List user's API tokens |
 | `GET/POST` | `/auth/tokens/create` | Create new API token |
 | `GET` | `/auth/tokens/{id}` | View token details |
-| `POST` | `/auth/tokens/{id}/revoke` | Revoke a token |
+| `POST` | `/auth/tokens/{id}/revoke` | Revoke a token (takes effect on the next request) |
 | `POST` | `/auth/tokens/{id}/delete` | Delete a token |
 | `GET` | `/auth/status` | Check authentication status |
 
@@ -1134,7 +1202,8 @@ Policy annotation management. Requires authentication; POST and DELETE require a
 | `FALKORDB_HOST` | `localhost` | all |
 | `FALKORDB_PORT` | `6379` | all |
 | `FALKORDB_PASSWORD` | (empty) | all |
-| `FALKORDB_GRAPH_NAME` | `acme-corp` / `acme_corp` | all |
+| `FALKORDB_USERNAME` | (empty) = `default` user | all (the chart gives each component its own ACL user) |
+| `FALKORDB_GRAPH_NAME` | `acme-corp` | all |
 | `INTERNAL_PREFIXES` | (empty) | release-listener, sbom-graph-model |
 | `FALKORDB_INTERNAL_LABEL` | `INTERNAL` | sbom-graph-api |
 
@@ -1160,6 +1229,7 @@ Policy annotation management. Requires authentication; POST and DELETE require a
 | `LDAP_ADMIN_GROUPS` | (empty) | Comma-separated admin group CNs |
 | `LDAP_USER_GROUPS` | (empty) | Comma-separated user group CNs |
 | `TLS_ENABLED` | `false` | Enable HTTPS |
+| `TLS_CERT_FILE` / `TLS_KEY_FILE` | (empty) | API HTTPS key pair; the chart mounts the API's own certificate at `/tls/api.crt` / `/tls/api.key`, read by Gunicorn on each new connection |
 | `TOKEN_DB_PATH` | `/data/tokens.db` | SQLite token database path |
 | `TOKEN_DB_ENCRYPTION_KEY` | dev default | Fernet encryption key for tokens |
 
@@ -1181,13 +1251,13 @@ Policy annotation management. Requires authentication; POST and DELETE require a
 | `TRUST_SCORE_ENABLED` | `true` | Enable trust score computation |
 | `TRUST_SCORE_INTERVAL` | `7200` | Propagation interval (seconds) |
 | `TRUST_SCORE_ALPHA` | `0.4` | Alpha blending factor (0=all inherited, 1=all direct) |
-| `TRUST_SCORE_DECAY` | `0.8` | Decay factor per depth level |
+| `TRUST_SCORE_DECAY` | `0.8` | Decay factor per depth level, in `[0, 1]` |
 | `TRUST_SCORE_MAX_DEPTH` | `20` | Maximum propagation traversal depth |
 | `TRUST_SCORE_WEIGHT_SECURITY` | `0.3` | Weight for security practices category |
 | `TRUST_SCORE_WEIGHT_VULNERABILITY` | `0.3` | Weight for vulnerability profile category |
 | `TRUST_SCORE_WEIGHT_MAINTENANCE` | `0.2` | Weight for maintenance health category |
 | `TRUST_SCORE_WEIGHT_SUPPLY_CHAIN` | `0.2` | Weight for supply chain hygiene category |
-| `TRUST_SCORE_ALERT_THRESHOLD` | `4.0` | Effective score below which WARNING-level logs are emitted |
+| `TRUST_SCORE_ALERT_THRESHOLD` | `4.0` | Effective or weakest-path score below which WARNING-level logs are emitted |
 | `OSSINDEX_USER` | (empty) | Sonatype OSS Index username |
 | `OSSINDEX_TOKEN` | (empty) | Sonatype OSS Index API token |
 
@@ -1380,8 +1450,7 @@ All POST endpoints validate request bodies against JSON Schema (Draft-07) via `v
 |--------|-------------------|-----------------|
 | `sbom-upload` | `/ingest/cyclonedx`, `/ingest/spdx`, `/ingest/sbom` | Requires `sbom` (object); optional `app_id`, `public_app_id`, `project_url` (strings with length limits); `additionalProperties: false` |
 | `vex-upload` | `/ingest/vex` | Requires `document` (object); optional `app_id`; `additionalProperties: false` |
-| `enrichment-request` | `/api/v1/enrich/vulnerabilities` | Optional `purls` (array of strings matching `^pkg:` pattern, max 1000 items); `additionalProperties: false` |
-| `policy-annotation` | `/api/v1/policy/annotate` | Requires `purl` (matching `^pkg:`), `type` (enum: bad/good/hold), `justification`; optional `created_by`, `expires_at`; length limits; `additionalProperties: false` |
+| `policy-annotation` | `/api/v1/policy/annotate` | Requires `purl` (matching `^pkg:`), `type` (enum: bad/good/hold), `justification`; optional `expires_at` (a future ISO 8601 date-time with a time zone, else a fixed 400; `created_by` is set by the server to the caller); length limits; `additionalProperties: false` |
 | `contact-create` | `/api/v1/contacts` | Requires `email` (format: email), `purl` (matching `^pkg:`); optional `team`, `slack_channel`; length limits; `additionalProperties: false` |
 
 Validation errors return HTTP 400 with a JSON body containing `{"error": "Validation failed", "details": [...]}` where details is a list of human-readable error messages. Error messages avoid leaking internal schema paths.
@@ -1401,6 +1470,7 @@ Validation errors return HTTP 400 with a JSON body containing `{"error": "Valida
 - Token values are SHA-256 hashed for lookup and Fernet-encrypted at rest in SQLite.
 - LDAP authentication uses bind operations (not filter-based authentication).
 - Session cookies are HTTP-only and secure (HTTPS-only) when TLS is enabled.
+- Browser sessions are server-side login sessions (S7): sign-out, account disable or delete, password change or reset, and `SESSION_MAX_HOURS` end every copy of the session cookie and session JWTs on the next request; credentials without a `sid` are rejected.
 - Ingest endpoints require JWT authentication and are CSRF-exempt.
 
 ### 8.4 Container Security
@@ -1414,6 +1484,7 @@ Validation errors return HTTP 400 with a JSON body containing `{"error": "Valida
 ### 8.5 Sensitive Configuration
 
 - FalkorDB password stored in Kubernetes Secret (auto-generated if empty).
+- **Per-component FalkorDB identities** (bundled FalkorDB, `falkordb.acl.enabled`, default on): each component authenticates to FalkorDB's Redis as its own ACL user (`FALKORDB_USERNAME`), and the `default` user is off. `sbom-api`, `sbom-enrichment` and `sbom-ingest` may run `GRAPH.QUERY`/`GRAPH.RO_QUERY` on the graph key plus their own Celery keys; `sbom-beat` and `sbom-listener` are broker-only and may only enqueue on one queue (`enrichment`, `ingest`); `sbom-init` is graph-only; `probe` may only `PING`; `admin` (full rights) is for operators inside the FalkorDB pod and is mounted in no client pod. Every rule is an explicit command allow-list starting from `-@all` (no `SORT`, `GEORADIUS*`, `XREAD*`, `KEYS`, `SCAN`, `FLUSH*`, `CONFIG`, `GRAPH.DELETE`). redis-server receives only SHA-256 hashes of the passwords. Design and test evidence: [`docs/design/e4-s2-falkordb-acl-users.md`](docs/design/e4-s2-falkordb-acl-users.md).
 - TLS certificates stored in Kubernetes Secret.
 - SonaType credentials via Kubernetes Secret or `existingSecret` reference.
 - JWT, Flask, and token DB encryption keys stored in Kubernetes Secrets (auto-generated if empty).
@@ -1424,7 +1495,7 @@ Validation errors return HTTP 400 with a JSON body containing `{"error": "Valida
 ### 8.6 Enrichment Pipeline Security
 
 - **Log redaction:** Redis passwords in broker URLs are redacted from Celery and Kombu logs via `_RedactSecretsFilter`.
-- **Network egress policy:** Optional `NetworkPolicy` restricts enrichment worker egress to DNS (port 53), FalkorDB (port 6379), and HTTPS (port 443) to non-RFC1918 addresses. Beat is restricted to DNS and FalkorDB only.
+- **Network egress policy:** Optional `NetworkPolicy` restricts enrichment worker egress to DNS (port 53), FalkorDB (port 6379), and HTTPS (port 443) to public addresses only: private (RFC 1918), link-local (including cloud instance metadata at 169.254.169.254), carrier-grade NAT, loopback, multicast and reserved ranges are excluded, and `scripts/ci/check-egress-policy.py` fails CI if a range is dropped (threat model C9). Beat and the ingest workers are restricted to DNS and FalkorDB only.
 - **SSRF mitigation:** The ClearlyDefined license certifier constructs URLs with a hardcoded host (`api.clearlydefined.io`); path components from graph data cannot influence the target host. The Source Repository certifier uses an SSRF host allowlist when resolving repository URLs via deps.dev. The `httpx` client enforces a 30-second timeout.
 - **Rate limiting:** Token-bucket rate limiters on all external API certifiers prevent rate exhaustion and associated IP bans.
 
@@ -1442,6 +1513,15 @@ A dependency audit confirmed no unexpected copyleft dependencies. Accepted excep
 | ossindex.sonatype.org | Optional Basic Auth | HTTPS | 60/120 req/min |
 | api.deps.dev | None | HTTPS | 150 req/min |
 | endoflife.date | None | HTTPS | Unspecified |
+
+### 8.9 Logging, Redaction and Error Responses
+
+- **Redaction for every logger.** `sbom_graph_model.log_redaction.install_redaction()` wraps the log record factory. Each record is formatted and has secrets masked (private keys, JWTs, Fernet tokens, URL credentials, `Bearer`/`Basic` values, cookies, and `password=`/`token=`-style pairs, including inside tracebacks) before any filter or handler sees it. The API, the enrichment workers and the release listener (which carries a byte-identical copy, checked by a test) install it at start-up. It adds about 3.5 µs per log call.
+- **Handlers.** Under gunicorn nothing configured the root logger, so INFO records, including the audit trail, were dropped. `sbom_graph_api.logging_setup.configure_logging()` now installs one stderr handler at `LOG_LEVEL` (default INFO), unless logging is already configured.
+- **Request IDs.** The API accepts a well-formed `X-Request-ID` or generates one. It is echoed in the response header and written to every application log line and to the gunicorn access log.
+- **Error responses.** Unexpected errors are logged with their traceback. The client receives only a fixed message and the request ID.
+- **Library echo.** SQLAlchemy engines use `hide_parameters=True`, so bound values (token ciphertext, hashes, emails) do not appear in exception text.
+- **Development servers.** The API and listener development servers bind to `127.0.0.1` by default, and refuse to start the Werkzeug debugger on a non-loopback address.
 
 ## License
 

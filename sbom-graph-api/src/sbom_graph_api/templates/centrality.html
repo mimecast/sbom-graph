@@ -80,9 +80,18 @@
     <div class="help-text">
         <h3>About Centrality Metrics</h3>
         <ul>
-            <li><strong>inDegree</strong>: Number of projects that depend on this library. Higher values indicate more widely used libraries.</li>
-            <li><strong>outDegree</strong>: Number of dependencies this library has. Higher values indicate more complex libraries with more transitive risks.</li>
+            <li><strong>inDegree</strong>: number of distinct projects that depend on this library. Higher values indicate more widely used libraries.</li>
+            <li><strong>outDegree</strong>: number of distinct libraries this one depends on. Higher values indicate more complex libraries with more transitive risk.</li>
+            <li><strong>Dependant versions</strong>: how many versions of those projects depend on it.</li>
+            <li>Only dependency relationships count, and a release depending on another release of the same project is ignored.</li>
         </ul>
+        <p class="mode-switch">
+            View:
+            {% if mode == 'latest' %}<strong>Latest release</strong>{% else %}<a href="{{ mode_urls.latest }}">Latest release</a>{% endif %}
+            (each project's latest released version) |
+            {% if mode == 'library' %}<strong>Whole library</strong>{% else %}<a href="{{ mode_urls.library }}">Whole library</a>{% endif %}
+            (every version, ignoring version numbers)
+        </p>
     </div>
     
     <div class="stats-container">
@@ -131,12 +140,14 @@
                     <th>Project Group</th>
                     <th>
                         <a href="{{ sort_urls.version_name }}">
-                            Version
+                            {{ 'Version' if mode == 'latest' else 'Latest Version' }}
                             {% if sort_by == 'version_name' %}
                             <span class="sort-indicator">{{ '▲' if sort_order == 'asc' else '▼' }}</span>
                             {% endif %}
                         </a>
                     </th>
+                    {% if mode == 'library' %}<th>Versions</th>{% endif %}
+                    <th>Dependant Versions</th>
                 </tr>
             </thead>
             <tbody>
@@ -145,10 +156,12 @@
                     <td>
                         <div class="degree-cell">
                             <span class="degree-value">{{ item.inDegree }}</span>
-                            {% if item.inDegree > 0 %}
+                            {% if item.inDegree > 0 and stats['Max inDegree'] > 0 %}
                             <div class="bar bar-in" style="width: {{ (item.inDegree / stats['Max inDegree'] * 100) | int }}px;"></div>
+                            {% endif %}
+                            {% if item.inDegree > 0 and item.version_name %}
                             <div class="degree-links">
-                                <a href="/visualizations/dependants-multi/{{ item.project_name }}/{{ item.version_name }}" 
+                                <a href="/visualizations/dependants-multi/{{ item.project_name | path_segment }}/{{ item.version_name | path_segment }}" 
                                    class="drill-link drill-dependants" 
                                    title="View dependants graph">
                                     View Dependants
@@ -160,15 +173,17 @@
                     <td>
                         <div class="degree-cell">
                             <span class="degree-value">{{ item.outDegree }}</span>
-                            {% if item.outDegree > 0 %}
+                            {% if item.outDegree > 0 and stats['Max outDegree'] > 0 %}
                             <div class="bar bar-out" style="width: {{ (item.outDegree / stats['Max outDegree'] * 100) | int }}px;"></div>
+                            {% endif %}
+                            {% if item.outDegree > 0 and item.version_name %}
                             <div class="degree-links">
-                                <a href="/visualizations/dependencies/{{ item.project_name }}/{{ item.version_name }}?internal_only=true" 
+                                <a href="/visualizations/dependencies/{{ item.project_name | path_segment }}/{{ item.version_name | path_segment }}?internal_only=true" 
                                    class="drill-link drill-internal" 
                                    title="View dependencies (internal only)">
                                     Internal
                                 </a>
-                                <a href="/visualizations/dependencies/{{ item.project_name }}/{{ item.version_name }}" 
+                                <a href="/visualizations/dependencies/{{ item.project_name | path_segment }}/{{ item.version_name | path_segment }}" 
                                    class="drill-link drill-all" 
                                    title="View all dependencies">
                                     All
@@ -180,6 +195,8 @@
                     <td>{{ item.project_name }}</td>
                     <td>{{ item.project_group }}</td>
                     <td>{{ item.version_name }}</td>
+                    {% if mode == 'library' %}<td>{{ item.versions }}</td>{% endif %}
+                    <td>{{ item.dependant_versions }}</td>
                 </tr>
                 {% endfor %}
             </tbody>

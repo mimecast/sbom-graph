@@ -2,24 +2,31 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import contextlib
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from sbom_graph_enrichment.certifiers.base import Finding, FindingKind
 from sbom_graph_enrichment.tasks import (
-    _persist_vulnerability,
-    _persist_license,
-    _persist_eol,
-    _persist_source_repo,
     _persist_depsdev,
-    enrich_package,
-    enrich_all_packages,
+    _persist_eol,
+    _persist_license,
+    _persist_source_repo,
+    _persist_vulnerability,
     compute_trust_score,
+    enrich_all_packages,
+    enrich_package,
     propagate_effective_scores,
     refresh_internal_centrality,
 )
+
+# Requirement change 2026-12-30 (certifier review, item 1): requests are made
+# only for packages the internal-package guard allows, and the guard fails
+# closed without a graph; these tests are about external packages. See
+# conftest.external_packages_only and tests/test_internal_never_sent.py.
+pytestmark = pytest.mark.usefixtures("external_packages_only")
 
 
 class TestPersistVulnerability:
@@ -759,7 +766,7 @@ class TestEnrichPackage:
         params = stamp_calls[0].kwargs["params"]
         assert params["purl"] == "pkg:maven/com.example/x@1.0"
         ts = datetime.fromisoformat(params["ts"])
-        assert ts <= datetime.now(timezone.utc)
+        assert ts <= datetime.now(UTC)
 
     @patch("sbom_graph_enrichment.tasks.get_http_client")
     @patch("sbom_graph_enrichment.tasks.get_persistence")
@@ -782,21 +789,21 @@ class TestEnrichPackage:
         mock_cert = MagicMock()
         mock_cert.enrich.side_effect = RuntimeError("network down")
 
-        with patch.dict(
-            "sbom_graph_enrichment.tasks._CERTIFIERS",
-            {"osv": MagicMock(return_value=mock_cert)},
-            clear=True,
+        # The task swallows the retry into a Retry exception under eager
+        # mode -- we only care that the timestamp was not written, not how
+        # the failure surfaces to the caller (Celery Retry or RuntimeError).
+        with (
+            patch.dict(
+                "sbom_graph_enrichment.tasks._CERTIFIERS",
+                {"osv": MagicMock(return_value=mock_cert)},
+                clear=True,
+            ),
+            contextlib.suppress(Exception),
         ):
-            # The task swallows the retry into a Retry exception under
-            # eager mode -- we only care that the timestamp was not
-            # written, not how the failure surfaces to the caller.
-            try:
-                enrich_package.apply(
-                    args=["pkg:maven/com.example/x@1.0"],
-                    kwargs={"sources": ["osv"]},
-                ).get()
-            except Exception:  # noqa: BLE001 - Celery Retry or RuntimeError
-                pass
+            enrich_package.apply(
+                args=["pkg:maven/com.example/x@1.0"],
+                kwargs={"sources": ["osv"]},
+            ).get()
 
         stamp_calls = [
             call
@@ -866,11 +873,11 @@ class TestEnrichAllPackages:
         assert "queued_cutoff" in select_call.kwargs["params"]
         # Cutoff should be a parseable ISO-8601 timestamp in the past.
         cutoff = datetime.fromisoformat(select_call.kwargs["params"]["cutoff"])
-        assert cutoff < datetime.now(timezone.utc)
+        assert cutoff < datetime.now(UTC)
         queued_cutoff = datetime.fromisoformat(
             select_call.kwargs["params"]["queued_cutoff"]
         )
-        assert queued_cutoff < datetime.now(timezone.utc)
+        assert queued_cutoff < datetime.now(UTC)
 
         assert "enrichment_queued_at" in stamp_call.kwargs["query"]
         assert stamp_call.kwargs["params"]["purls"] == ["pkg:npm/stale@1"]
@@ -888,12 +895,15 @@ class TestEnrichAllPackages:
             result_set=[{"purl": "pkg:npm/stale@1"}],
         )
 
-        with patch(
-            "sbom_graph_enrichment.tasks.get_persistence",
-            return_value=mock_pers,
-        ), patch(
-            "sbom_graph_enrichment.tasks._enrichment_queue_depth",
-            return_value=10_000,
+        with (
+            patch(
+                "sbom_graph_enrichment.tasks.get_persistence",
+                return_value=mock_pers,
+            ),
+            patch(
+                "sbom_graph_enrichment.tasks._enrichment_queue_depth",
+                return_value=10_000,
+            ),
         ):
             result = enrich_all_packages.apply(args=[]).get()
 
@@ -915,12 +925,15 @@ class TestEnrichAllPackages:
             result_set=[{"purl": "pkg:npm/stale@1"}],
         )
 
-        with patch(
-            "sbom_graph_enrichment.tasks.get_persistence",
-            return_value=mock_pers,
-        ), patch(
-            "sbom_graph_enrichment.tasks._enrichment_queue_depth",
-            return_value=None,
+        with (
+            patch(
+                "sbom_graph_enrichment.tasks.get_persistence",
+                return_value=mock_pers,
+            ),
+            patch(
+                "sbom_graph_enrichment.tasks._enrichment_queue_depth",
+                return_value=None,
+            ),
         ):
             result = enrich_all_packages.apply(args=[]).get()
 
@@ -946,7 +959,10 @@ class TestEnrichAllPackages:
 
         call = mock_pers.run_query.call_args
         assert "last_enriched_at" not in call.kwargs["query"]
-        assert call.kwargs["params"] == {}
+        # Requirement change 2026-12-30 (threat model D4, result-set cap):
+        # the read is keyset-paged, so its only parameters are the page
+        # cursor and size (still no freshness cutoff).
+        assert call.kwargs["params"] == {"after": "", "limit": 5_000}
         assert result == {"dispatched": 2, "force": True}
         assert mock_enrich.delay.call_count == 2
 
@@ -1062,3 +1078,56 @@ class TestRefreshInternalCentrality:
         mock_pers.refresh_internal_degree_centrality.assert_called_once_with(
             internal_label="INTERNAL",
         )
+
+
+class TestEnrichAllPackagesPaged:
+    """The eligibility read is keyset-paged below the result-set cap.
+
+    FalkorDB cuts a result at RESULTSET_SIZE rows without an error, and
+    Persistence.run_query now raises ResultCapReached at that size (threat
+    model D4, docs/design/falkordb-query-limits.md). One unpaged read of
+    every eligible purl therefore either lost packages past 10,000 or, with
+    the backstop, failed the whole dispatch.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _no_real_broker_lookup(self):
+        with patch(
+            "sbom_graph_enrichment.tasks._enrichment_queue_depth",
+            return_value=None,
+        ):
+            yield
+
+    @staticmethod
+    def _persistence(purls: list[str], cap: int = 10_000) -> MagicMock:
+        def run_query(query, params=None, **_kwargs):
+            params = params or {}
+            if "SET v.enrichment_queued_at" in query:
+                return MagicMock(result_set=[])
+            if "after" in params:
+                later = sorted(p for p in purls if p > params["after"])
+                rows = later[: params["limit"]]
+            else:
+                rows = sorted(purls)
+            return MagicMock(result_set=[{"purl": p} for p in rows[:cap]])
+
+        pers = MagicMock()
+        pers.run_query.side_effect = run_query
+        return pers
+
+    @pytest.mark.parametrize("force", [False, True])
+    @patch("sbom_graph_enrichment.tasks.enrich_package")
+    def test_dispatches_every_purl_past_the_cap(self, mock_enrich, force):
+        purls = [f"pkg:npm/p{i:05d}@1" for i in range(12_001)]
+        pers = self._persistence(purls)
+        with patch("sbom_graph_enrichment.tasks.get_persistence", return_value=pers):
+            result = enrich_all_packages.apply(kwargs={"force": force}).get()
+        assert result["dispatched"] == 12_001
+        dispatched = {c.args[0] for c in mock_enrich.delay.call_args_list}
+        assert dispatched == set(purls)
+        limits = [
+            c.kwargs["params"]["limit"]
+            for c in pers.run_query.call_args_list
+            if "limit" in (c.kwargs.get("params") or {})
+        ]
+        assert limits and max(limits) <= 5_000

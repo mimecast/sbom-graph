@@ -60,7 +60,9 @@ class TestProjectsJsonFormat:
             mock_get_service.return_value = mock_service
 
             response = client.get("/reports/projects?format=json")
-            data = json.loads(b"".join(response.response) if response.is_streamed else response.data)
+            data = json.loads(
+                b"".join(response.response) if response.is_streamed else response.data
+            )
 
             assert data["stats"]["total_project_versions"] == 3
             assert data["stats"]["unique_projects"] == 2

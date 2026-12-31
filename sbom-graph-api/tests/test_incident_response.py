@@ -184,14 +184,18 @@ class TestIncidentResponseRoute:
         ):
             client.get("/reports/incident-response/CVE-1?internal_only=true&max_depth=5")
 
+        # Requirement change 2026-12-30 (todo.md section 18): version_scope (default latest)
+        # is forwarded alongside internal_only.
         mock_service.get_blast_radius.assert_called_once_with(
             defect_id="CVE-1",
             max_depth=5,
             internal_only=True,
+            version_scope="latest",
         )
         mock_service.get_patch_plan.assert_called_once_with(
             defect_id="CVE-1",
             internal_only=True,
+            version_scope="latest",
         )
 
 

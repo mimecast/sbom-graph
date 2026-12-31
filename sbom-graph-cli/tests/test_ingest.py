@@ -20,14 +20,13 @@ from click.testing import CliRunner
 
 from sbom_graph_cli.cli import main
 
-
 _TERMINAL_SUMMARY = {
-        "status": "ok",
-        "record_id": "abc-123",
-        "format": "cyclonedx",
-        "projects_count": 1,
-        "dependencies_count": 5,
-        "defects_count": 2,
+    "status": "ok",
+    "record_id": "abc-123",
+    "format": "cyclonedx",
+    "projects_count": 1,
+    "dependencies_count": 5,
+    "defects_count": 2,
 }
 
 
@@ -68,9 +67,7 @@ def test_ingest_no_wait_prints_async_envelope(sample_sbom_file: str) -> None:
         mock_cls.return_value = mock_client
 
         runner = CliRunner()
-        result = runner.invoke(
-            main, ["ingest", "--no-wait", str(sample_sbom_file)]
-        )
+        result = runner.invoke(main, ["ingest", "--no-wait", str(sample_sbom_file)])
 
         assert result.exit_code == 0, result.output
         _, kwargs = mock_client.ingest_sbom.call_args
@@ -90,9 +87,7 @@ def test_ingest_sync_flag_forwarded(sample_sbom_file: str) -> None:
         mock_cls.return_value = mock_client
 
         runner = CliRunner()
-        result = runner.invoke(
-            main, ["ingest", "--sync", str(sample_sbom_file)]
-        )
+        result = runner.invoke(main, ["ingest", "--sync", str(sample_sbom_file)])
 
         assert result.exit_code == 0, result.output
         _, kwargs = mock_client.ingest_sbom.call_args

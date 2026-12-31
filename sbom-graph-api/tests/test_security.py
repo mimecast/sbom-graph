@@ -404,10 +404,13 @@ class TestInputValidationBoundaries:
     def test_limit_boundary_values(self):
         from sbom_graph_api.utils.validation import validate_limit
 
-        assert validate_limit(0) == 10000
+        # Requirement change 2026-12-30 (threat model D4, result-set cap): limits
+        # must stay below FalkorDB's 10,000-row cap, so MAX_LIMIT and the default
+        # are now 5,000 (were 100,000 and 10,000).
+        assert validate_limit(0) == 5000
         assert validate_limit(1) == 1
-        assert validate_limit(100000) == 100000
-        assert validate_limit(100001) == 10000
+        assert validate_limit(5000) == 5000
+        assert validate_limit(5001) == 5000
 
     def test_project_name_max_length(self):
         from sbom_graph_api.utils.validation import validate_project_name

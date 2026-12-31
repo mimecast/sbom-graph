@@ -32,7 +32,8 @@ def test_export_success(tmp_path) -> None:
 
         assert result.exit_code == 0
         mock_client.export_report.assert_called_once_with(
-            "vulnerabilities", output_format="json",
+            "vulnerabilities",
+            output_format="json",
         )
         with open(out_file, "rb") as f:
             assert f.read() == b'{"data": []}'

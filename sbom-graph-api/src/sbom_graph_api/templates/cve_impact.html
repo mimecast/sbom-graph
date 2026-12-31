@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>{{ title }}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/common.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/report.css') }}">
+    <style>
+        .table-container { max-height: 50vh; }
+        td { vertical-align: top; }
+        .vuln-details {
+            background: white; padding: 20px; border-radius: 5px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.1); margin-bottom: 20px;
+        }
+        .vuln-details h2 { margin-top: 0; color: #366092; }
+        .internal-badge {
+            display: inline-block; padding: 2px 6px; background-color: #4CAF50;
+            color: white; border-radius: 3px; font-size: 11px;
+        }
+        .path { font-size: 12px; color: #555; }
+        .project-link { color: #366092; text-decoration: none; }
+        .project-link:hover { text-decoration: underline; }
+        h2.section { margin-top: 28px; }
+    </style>
+</head>
+<body>
+    {# Design §9 (R3/R4). Everything below is autoescaped; links are built
+       from url-encoded path segments. Status wording says "latest release",
+       never "safe" (threat model SF5). #}
+    {% set scope_qs = 'internal_only=' ~ ('true' if internal_only else 'false') ~ '&version_scope=' ~ (version_scope|urlencode) %}
+    <div class="back-link">
+        <a href="/reports/vulnerabilities?{{ scope_qs }}">&larr; Back to All Vulnerabilities</a>
+        &nbsp;|&nbsp;
+        <a href="/reports/vulnerability-dependants/{{ defect_id|path_segment }}?{{ scope_qs }}">All dependants</a>
+        &nbsp;|&nbsp;
+        <a href="/reports/incident-response/{{ defect_id|path_segment }}?{{ scope_qs }}">Incident response</a>
+    </div>
+
+    <h1>{{ title }}</h1>
+
+    <div class="vuln-details">
+        <h2>{{ vulnerability.title or defect_id }}</h2>
+        <p>
+            <strong>Severity:</strong> {{ vulnerability.severity or '' }}
+            &nbsp; <strong>CVSS:</strong> {{ vulnerability.cvss_score or '' }}
+        </p>
+        <p><strong>Affected versions:</strong>
+            {% for a in impact.affected_versions %}
+            {{ a.project_name }}@{{ a.version }}{% if a.vex_status %} (VEX: {{ a.vex_status }}){% endif %}{% if not loop.last %}, {% endif %}
+            {% endfor %}
+        </p>
+    </div>
+
+    <div class="controls">
+        <div class="toggle-container">
+            <span class="toggle-label">Filter:</span>
+            <label class="toggle-switch">
+                <input type="checkbox" id="internalOnlyToggle" {{ 'checked' if internal_only else '' }}>
+                <span class="toggle-slider"></span>
+            </label>
+            <span class="toggle-status">{{ 'Internal Only' if internal_only else 'All projects' }}</span>
+        </div>
+        {% include '_version_scope.html' %}
+        <div class="download-links">
+            <a href="{{ excel_url }}" class="download-link">Download as Excel</a>
+            <a href="{{ json_url }}" class="download-link">Download as JSON</a>
+        </div>
+    </div>
+
+    <div class="stats">
+        <span>Direct Dependants: {{ impact.stats.direct_dependants }}</span>
+        <span>Affected Applications: {{ impact.stats.affected_applications }}</span>
+        <span>Nodes Visited: {{ impact.stats.nodes_visited }}</span>
+        <span>Max Depth: {{ impact.stats.max_depth }}</span>
+    </div>
+    {% if impact.stats.truncated %}
+    <div class="scope-warning" role="status">
+        The walk stopped at its depth, node or edge limit, so some dependants and
+        applications may be missing and their status is shown as Unknown, never
+        as patched. Increase <code>max_depth</code> to see more.
+    </div>
+    {% endif %}
+
+    <h2 class="section">Direct dependants</h2>
+    <p>Project versions that depend directly (one edge) on an affected version. The
+        latest-release status comes from the whole walk: a project whose latest
+        release still reaches the CVE through another path shows as vulnerable.</p>
+    {% if impact.direct_dependants %}
+    <div class="table-container">
+        <table>
+            <thead>
+                <tr>
+                    <th>Project</th><th>Version</th><th>Internal</th><th>Depends On</th>
+                    <th title="Is this project's latest release also exposed? Says nothing about what is deployed.">Latest Release</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for d in impact.direct_dependants[:html_rows] %}
+                <tr>
+                    <td><a class="project-link" href="{% if d.purl %}/reports/dependants/purl/{{ d.purl|urlencode }}?{{ scope_qs }}{% else %}/reports/dependants/{{ d.project_name|path_segment }}/{{ d.version|path_segment }}?{{ scope_qs }}{% if d.project_group %}&amp;project_group={{ d.project_group|urlencode }}{% endif %}{% endif %}">{{ d.project_name }}</a></td>
+                    <td>{{ d.version }}</td>
+                    <td>{% if d.is_internal %}<span class="internal-badge">Internal</span>{% endif %}</td>
+                    <td class="path">{{ d.via|join(', ') }}</td>
+                    <td>{% if d.latest_version %}{{ d.latest_version }}{% if d.latest_approximate %} (approx.){% endif %} {% endif %}{% set status = d.latest_status %}{% include '_latest_status_badge.html' %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if impact.direct_dependants|length > html_rows %}
+    <div class="scope-warning" role="status">Showing {{ html_rows }} of {{ impact.direct_dependants|length }}; download the Excel or JSON report for all of them.</div>
+    {% endif %}
+    {% else %}
+    <div class="empty-message">No direct dependants in this scope</div>
+    {% endif %}
+
+    <h2 class="section">Affected applications</h2>
+    <p>Applications that reach an affected version over any path. Older versions
+        may appear on a path; only the application is filtered by the version scope.</p>
+    {% if impact.affected_applications %}
+    <div class="table-container">
+        <table>
+            <thead>
+                <tr>
+                    <th>Application</th><th>Version</th><th>Internal</th><th>Depth</th><th>Example Path</th>
+                    <th title="Is this application's latest release also exposed? Says nothing about what is deployed.">Latest Release</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for a in impact.affected_applications[:html_rows] %}
+                <tr>
+                    <td>{{ a.project_name }}</td>
+                    <td>{{ a.version }}</td>
+                    <td>{% if a.is_internal %}<span class="internal-badge">Internal</span>{% endif %}</td>
+                    <td>{{ a.depth }}</td>
+                    <td class="path">{{ a.path|join(' → ') }}</td>
+                    <td>{% if a.latest_version %}{{ a.latest_version }}{% if a.latest_approximate %} (approx.){% endif %} {% endif %}{% set status = a.latest_status %}{% include '_latest_status_badge.html' %}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if impact.affected_applications|length > html_rows %}
+    <div class="scope-warning" role="status">Showing {{ html_rows }} of {{ impact.affected_applications|length }}; download the Excel or JSON report for all of them.</div>
+    {% endif %}
+    {% else %}
+    <div class="empty-message">No affected applications in this scope</div>
+    {% endif %}
+
+    <script>
+        (function () {
+            const toggle = document.getElementById('internalOnlyToggle');
+            if (!toggle) return;
+            toggle.addEventListener('change', function () {
+                const url = new URL(window.location.href);
+                url.searchParams.set('internal_only', this.checked ? 'true' : 'false');
+                window.location.href = url.toString();
+            });
+        })();
+    </script>
+</body>
+</html>

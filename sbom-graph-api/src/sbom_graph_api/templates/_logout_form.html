@@ -1,0 +1,7 @@
+{#- Sign-out is POST-only (finding AP3, threat model S7): a GET link could be
+    triggered from another site.  No CSRF token is needed: the server checks
+    the request is same-origin, so a page left open for hours can still sign
+    out.  Styled to look like the surrounding nav links. -#}
+<form method="post" action="{{ url_for('auth.logout') }}" class="logout-form" style="display:inline;margin:0;padding:0">
+    <button type="submit" style="background:none;border:none;padding:0;margin:0;font:inherit;color:inherit;cursor:pointer;text-decoration:underline">Logout</button>
+</form>

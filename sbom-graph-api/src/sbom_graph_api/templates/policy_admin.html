@@ -42,7 +42,7 @@
             <a href="/">&larr; Back to API</a>
             <a href="{{ url_for('reports.policy_violations') }}">Policy Violations Report</a>
             {% if session.get('authenticated') %}
-            <a href="{{ url_for('auth.logout') }}">Logout</a>
+            {% include "_logout_form.html" %}
             {% endif %}
         </div>
 

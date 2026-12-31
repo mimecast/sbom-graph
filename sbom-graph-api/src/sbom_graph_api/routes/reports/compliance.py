@@ -135,8 +135,24 @@ def license_summary_report() -> ResponseReturnValue:
         return stream_json_response(meta, iter(summary), fn, data_key="licenses")
 
     if fmt == "excel":
-        _cols = ["project_group", "project_name", "version", "purl", "spdx_id", "license_name", "risk_category"]
-        main_headers = ["Project Group", "Project Name", "Version", "PURL", "SPDX ID", "License Name", "Risk Category"]
+        _cols = [
+            "project_group",
+            "project_name",
+            "version",
+            "purl",
+            "spdx_id",
+            "license_name",
+            "risk_category",
+        ]
+        main_headers = [
+            "Project Group",
+            "Project Name",
+            "Version",
+            "PURL",
+            "SPDX ID",
+            "License Name",
+            "Risk Category",
+        ]
         main_rows = [[r.get(c, "") for c in _cols] for r in summary]
         summary_rows: list[list[Any]] = [
             ["Project", project_name],
@@ -216,7 +232,14 @@ def license_dashboard() -> ResponseReturnValue:
         return resp
 
     if fmt == "excel":
-        main_headers = ["Risk Category", "PURL", "Project Name", "Version", "SPDX ID", "License Name"]
+        main_headers = [
+            "Risk Category",
+            "PURL",
+            "Project Name",
+            "Version",
+            "SPDX ID",
+            "License Name",
+        ]
         filename = "license_dashboard_internal.xlsx" if internal_only else "license_dashboard.xlsx"
         main_rows = (
             [

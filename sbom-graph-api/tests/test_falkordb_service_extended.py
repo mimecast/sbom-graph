@@ -496,28 +496,31 @@ class TestGetAllApplications:
             assert result[0]["package_url"] == "pkg:maven/com.example/app-a@1.0.0"
             assert result[0]["language"] == "Java"
 
-    def test_latest_only_with_semver(
+    # Requirement change 2026-12-30 (todo.md section 18.2): latest_only is
+    # now an alias for version_scope="latest" and the filter runs inside the
+    # Cypher query on the precomputed Version.is_latest flag, before
+    # SKIP/LIMIT. The previous tests here covered the removed Python
+    # post-filter (one get_latest_semver_version query per project, and an
+    # alphabetical fallback for non-SemVer projects); they are replaced by
+    # tests of the query predicate and parameter.
+    def test_latest_only_maps_to_latest_scope_in_query(
         self,
         db_service: FalkorDBService,
     ) -> None:
-        """latest_only keeps only the semver-latest version."""
+        """latest_only=True passes version_scope='latest' to the query."""
+        with patch.object(db_service, "execute_query", return_value=[]) as ex:
+            db_service.get_all_applications(latest_only=True)
+        query, params = ex.call_args[0]
+        assert params["version_scope"] == "latest"
+        assert "coalesce(app.is_latest, true)" in query
+        assert query.index("is_latest") < query.index("SKIP $offset")
+
+    def test_explicit_scope_wins_and_no_per_project_queries(
+        self,
+        db_service: FalkorDBService,
+    ) -> None:
+        """version_scope overrides latest_only; exactly one query runs."""
         rows = [
-            [
-                "app-a",
-                "1.0.0",
-                None,
-                None,
-                None,
-                None,
-                ["Application"],
-                [],
-                [],
-                None,
-                None,
-                None,
-                None,
-                None,
-            ],
             [
                 "app-a",
                 "2.0.0",
@@ -533,78 +536,18 @@ class TestGetAllApplications:
                 None,
                 None,
                 None,
+                True,
+                True,
+                "2.0.0",
+                False,
             ],
         ]
-        with patch.object(
-            db_service,
-            "execute_query",
-            return_value=rows,
-        ):
-            with patch.object(
-                db_service,
-                "get_latest_semver_version",
-                return_value="2.0.0",
-            ):
-                result = db_service.get_all_applications(
-                    latest_only=True,
-                )
-                assert len(result) == 1
-                assert result[0]["version"] == "2.0.0"
-
-    def test_latest_only_no_semver_falls_back(
-        self,
-        db_service: FalkorDBService,
-    ) -> None:
-        """When semver is unavailable, last row wins."""
-        rows = [
-            [
-                "app-b",
-                "alpha",
-                None,
-                None,
-                None,
-                None,
-                ["Application"],
-                [],
-                [],
-                None,
-                None,
-                None,
-                None,
-                None,
-            ],
-            [
-                "app-b",
-                "beta",
-                None,
-                None,
-                None,
-                None,
-                ["Application"],
-                [],
-                [],
-                None,
-                None,
-                None,
-                None,
-                None,
-            ],
-        ]
-        with patch.object(
-            db_service,
-            "execute_query",
-            return_value=rows,
-        ):
-            with patch.object(
-                db_service,
-                "get_latest_semver_version",
-                return_value=None,
-            ):
-                result = db_service.get_all_applications(
-                    latest_only=True,
-                )
-                assert len(result) == 1
-                assert result[0]["version"] == "beta"
+        with patch.object(db_service, "execute_query", return_value=rows) as ex:
+            result = db_service.get_all_applications(latest_only=True, version_scope="latest_minor")
+        assert ex.call_count == 1
+        assert ex.call_args[0][1]["version_scope"] == "latest_minor"
+        assert result[0]["is_latest"] is True
+        assert result[0]["latest_version"] == "2.0.0"
 
 
 class TestNameFilter:
@@ -638,14 +581,16 @@ class TestNameFilter:
         assert "CONTAINS toLower($name)" in query
         assert params["name"] == "baz"
 
-    def test_count_applications_latest_only_name_filter(
-        self, db_service: FalkorDBService
-    ) -> None:
+    def test_count_applications_latest_only_name_filter(self, db_service: FalkorDBService) -> None:
         with patch.object(db_service, "execute_query", return_value=[[0]]) as ex:
             db_service.count_all_applications(latest_only=True, name="q")
         query, params = ex.call_args[0]
         assert "CONTAINS toLower($name)" in query
-        assert "DISTINCT app.project_name" in query
+        # Requirement change 2026-12-30 (todo.md section 18.2): the count
+        # applies the same is_latest predicate as the page query (counting
+        # rows, not distinct project names), so page totals agree.
+        assert "coalesce(app.is_latest, true)" in query
+        assert params["version_scope"] == "latest"
         assert params["name"] == "q"
 
     def test_trust_scores_name_filter_ands_into_existing_where(
@@ -692,9 +637,7 @@ class TestGetTargetVersionRecency:
             assert db_service.get_target_version_recency("p") == ("2.0.0", "1.5.0")
 
     def test_single_version(self, db_service: FalkorDBService) -> None:
-        with patch.object(
-            db_service, "get_all_versions_of_project", return_value=["1.0.0"]
-        ):
+        with patch.object(db_service, "get_all_versions_of_project", return_value=["1.0.0"]):
             assert db_service.get_target_version_recency("p") == ("1.0.0", None)
 
     def test_empty(self, db_service: FalkorDBService) -> None:
@@ -1008,20 +951,42 @@ class TestGetAllVulnerabilities:
         with patch.object(db_service, "execute_query", mock_exec):
             db_service.get_all_vulnerabilities(False, "GHSA-*-abc")
         params = mock_exec.call_args[0][1]
-        assert params == {}
+        # Requirement change 2026-12-30 (todo.md section 18): every
+        # vulnerability query binds $version_scope and, since the maintainer
+        # decision on review finding 2, $internal_only (internal_only selects
+        # consuming applications); still no prefix parameter.
+        # Requirement change (review finding HIGH 1, 2026-12-30): the full
+        # list is paged below FalkorDB's 10,000-row result cap.
+        assert params == {
+            "version_scope": "all",
+            "internal_only": False,
+            "offset": 0,
+            "limit": 5000,
+        }
         query = mock_exec.call_args[0][0]
         assert "STARTS WITH" not in query
 
-    def test_get_all_vulnerabilities_internal_uses_version_internal_label(
+    def test_get_all_vulnerabilities_internal_selects_consuming_apps(
         self,
         db_service: FalkorDBService,
     ) -> None:
-        """Internal-only listing matches Version:INTERNAL, not bare INTERNAL."""
+        """Internal-only listing filters by internal consuming applications.
+
+        Requirement change 2026-12-30 (todo.md section 18, maintainer decision
+        on review finding 2): internal_only no longer matches the vulnerable
+        node's own Version:INTERNAL label. It is the bound $internal_only
+        parameter of the consumer predicate, so the query text is the same for
+        both values.
+        """
         mock_exec = MagicMock(return_value=[])
         with patch.object(db_service, "execute_query", mock_exec):
             db_service.get_all_vulnerabilities(internal_only=True)
-        query = mock_exec.call_args[0][0]
-        assert "Version:INTERNAL" in query
+            db_service.get_all_vulnerabilities(internal_only=False)
+        (q_true, p_true), (q_false, p_false) = (c[0] for c in mock_exec.call_args_list)
+        assert q_true == q_false
+        assert "Version:INTERNAL" not in q_true
+        assert "latest_internal_app_count" in q_true
+        assert (p_true["internal_only"], p_false["internal_only"]) == (True, False)
 
     def test_get_vulnerability_by_id(
         self,
@@ -1129,7 +1094,9 @@ class TestGetInternalCentrality:
         db_service: FalkorDBService,
     ) -> None:
         """A single centrality row maps to expected fields."""
-        row = ["com.example", "my-lib", "1.0.0", 10, 5]
+        # Requirement changed 2026-12-30 (centrality modes): rows also carry
+        # purl, versions and dependant_versions.
+        row = ["com.example", "my-lib", "1.0.0", "pkg:maven/com.example/my-lib@1.0.0", 1, 10, 5, 12]
         with patch.object(
             db_service,
             "execute_query",
@@ -1139,18 +1106,28 @@ class TestGetInternalCentrality:
             assert len(result) == 1
             assert result[0]["inDegree"] == 10
             assert result[0]["outDegree"] == 5
+            assert result[0]["dependant_versions"] == 12
 
-    def test_query_uses_live_relationship_counts(
+    @pytest.mark.parametrize("mode", ["latest", "library"])
+    def test_query_counts_only_dependency_edges(
         self,
         db_service: FalkorDBService,
+        mode: str,
     ) -> None:
-        """Centrality uses size() on patterns so precomputed degree props are optional."""
+        """Degrees are computed live from DEPENDENCY_VERSION edges only.
+
+        Requirement changed 2026-12-30: the earlier test asserted untyped
+        ``size((v)<--())`` / ``size((v)-->())``, which counted SBOM, licence,
+        trust-score, defect and source-repository links as dependencies. The
+        behaviour is proven against a real FalkorDB in
+        tests/test_centrality_integration.py.
+        """
         mock_exec = MagicMock(return_value=[])
         with patch.object(db_service, "execute_query", mock_exec):
-            db_service.get_internal_centrality()
-        query = mock_exec.call_args[0][0].lower()
-        assert "size((v)<--())" in query
-        assert "size((v)-->())" in query
+            db_service.get_internal_centrality(mode=mode)
+        query = mock_exec.call_args[0][0]
+        assert "[:DEPENDENCY_VERSION]" in query
+        assert "<--()" not in query and "-->()" not in query
 
     def test_default_sort_by(
         self,
@@ -1171,7 +1148,8 @@ class TestGetInternalCentrality:
         db_service: FalkorDBService,
     ) -> None:
         """Null database values are coerced to safe defaults."""
-        row = [None, None, None, None, None]
+        # Requirement changed 2026-12-30 (centrality modes): eight columns.
+        row = [None] * 8
         with patch.object(
             db_service,
             "execute_query",
@@ -1395,7 +1373,9 @@ class TestGetLibraryVersionUsage:
         mock_result = MagicMock()
         mock_result.result_set = result_set
         mock_graph = MagicMock()
-        mock_graph.query.return_value = mock_result
+        # Requirement change (review finding LOW 8, 2026-12-30): the usage
+        # read goes through the read-only ro_query.
+        mock_graph.ro_query.return_value = mock_result
         mock_db = MagicMock()
         mock_db.select_graph.return_value = mock_graph
         db_service._db = mock_db  # noqa: SLF001
@@ -1464,8 +1444,18 @@ class TestGetLibraryVersionUsage:
     ) -> None:
         """A name filter keeps only matching dependants and recomputes counts."""
         dependants = [
-            {"project_name": "app-a", "version": "1.0", "project_group": "g", "labels": ["Version"]},
-            {"project_name": "app-b", "version": "2.0", "project_group": "g", "labels": ["Version"]},
+            {
+                "project_name": "app-a",
+                "version": "1.0",
+                "project_group": "g",
+                "labels": ["Version"],
+            },
+            {
+                "project_name": "app-b",
+                "version": "2.0",
+                "project_group": "g",
+                "labels": ["Version"],
+            },
         ]
         rows = [["1.0.0", "com.example", ["Version"], 2, dependants]]
         self._wire_mock_db(db_service, rows)
@@ -1483,7 +1473,12 @@ class TestGetLibraryVersionUsage:
     ) -> None:
         """Versions whose dependants don't match the name are dropped entirely."""
         dependants = [
-            {"project_name": "app-b", "version": "2.0", "project_group": "g", "labels": ["Version"]},
+            {
+                "project_name": "app-b",
+                "version": "2.0",
+                "project_group": "g",
+                "labels": ["Version"],
+            },
         ]
         rows = [["1.0.0", "com.example", ["Version"], 1, dependants]]
         self._wire_mock_db(db_service, rows)
@@ -1510,12 +1505,14 @@ class TestDependantsNameFilter:
             {"source": "app-a:1.0", "target": "p:1.0"},
             {"source": "app-b:1.0", "target": "p:1.0"},
         ]
+        # Requirement change 2026-12-30 (todo.md section 18, review follow-up):
+        # the dependants report must know whether the walk was cut short (a
+        # depth cut-off gives "unknown", not "patched"), so it now calls
+        # walk_transitive_dependants, which also returns `truncated`.
         with patch.object(
-            db_service, "get_transitive_dependants", return_value=(nodes, edges)
+            db_service, "walk_transitive_dependants", return_value=(nodes, edges, False)
         ):
-            result = db_service.get_dependants_with_partitions_and_paths(
-                "p", "1.0", name="app-a"
-            )
+            result = db_service.get_dependants_with_partitions_and_paths("p", "1.0", name="app-a")
 
         assert [d["project_name"] for d in result["dependants"]] == ["app-a"]
         assert result["stats"]["total_dependants"] == 1
@@ -1685,7 +1682,14 @@ class TestEvaluatePatchPlan:
         with patch.object(
             db_service,
             "execute_query",
-            side_effect=[[[["CVE-1", "CVE-2"]]], [[["CVE-2"]]]],
+            # Requirement change 2026-12-30 (todo.md section 18.3): the
+            # result also reports the project's latest release, read from the
+            # target version's flags (third query, here answering 2.0.0).
+            side_effect=[
+                [[["CVE-1", "CVE-2"]]],
+                [[["CVE-2"]]],
+                [["lib", "org", "2.0.0", True, True, "2.0.0", False]],
+            ],
         ):
             result = db_service.evaluate_patch_plan(
                 purl="pkg:maven/org/lib@1.0.0",
@@ -1695,6 +1699,44 @@ class TestEvaluatePatchPlan:
         assert "CVE-1" in result["resolved"]
         assert "CVE-2" in result["current_vulns"]
         assert "CVE-2" in result["target_vulns"]
+        assert result["latest_version"] == "2.0.0"
+        assert result["target_is_latest"] is True
+
+    def test_target_not_latest_and_unknown_graph(self, db_service: FalkorDBService) -> None:
+        """target_is_latest is False for an older target, None when unknown."""
+        with patch.object(
+            db_service,
+            "execute_query",
+            side_effect=[[[[]]], [[[]]], [["lib", "", "1.5.0", False, True, "3.0.0", False]]],
+        ):
+            result = db_service.evaluate_patch_plan("pkg:npm/lib@1.0.0", "1.0.0", "1.5.0")
+        assert result["target_is_latest"] is False
+        with patch.object(db_service, "execute_query", side_effect=[[], [], [], []]):
+            result = db_service.evaluate_patch_plan("pkg:npm/lib@1.0.0", "1.0.0", "1.5.0")
+        assert result["target_is_latest"] is None
+
+    @pytest.mark.parametrize(
+        ("purl", "base"),
+        [
+            # 2026-12-30: rsplit("@", 1) cut a versionless scoped npm purl at
+            # its scope and queried "pkg:npm/@1.0.0".
+            ("pkg:npm/@babel/core", "pkg:npm/@babel/core@"),
+            ("pkg:npm/@babel/core@7.0.0", "pkg:npm/@babel/core@"),
+            ("pkg:npm/%40babel/core", "pkg:npm/%40babel/core@"),
+            ("pkg:maven/org/lib", "pkg:maven/org/lib@"),
+            ("pkg:maven/org/lib/", "pkg:maven/org/lib@"),
+            ("pkg:maven/org/lib@1.0?type=jar", "pkg:maven/org/lib@"),
+        ],
+    )
+    def test_builds_both_purls_from_the_package(
+        self, db_service: FalkorDBService, purl: str, base: str
+    ) -> None:
+        """Both purls are the package plus the requested version."""
+        mock_exec = MagicMock(side_effect=[[[[]]], [[[]]], [], []])
+        with patch.object(db_service, "execute_query", mock_exec):
+            db_service.evaluate_patch_plan(purl, "1.0.0", "2.0.0")
+        queried = [c.args[1]["purl"] for c in mock_exec.call_args_list[:2]]
+        assert queried == [base + "1.0.0", base + "2.0.0"]
 
 
 class TestGenerateVexAutoStubs:
@@ -1759,9 +1801,7 @@ class TestLicenseRiskDashboard:
         assert result["total_packages"] == 0
         assert all(c["pct"] == 0.0 for c in result["categories"].values())
 
-    def test_stats_unmapped_category_folds_to_unknown(
-        self, db_service: FalkorDBService
-    ) -> None:
+    def test_stats_unmapped_category_folds_to_unknown(self, db_service: FalkorDBService) -> None:
         """A worst value outside the fixed set is counted as unknown."""
         with patch.object(db_service, "execute_query", return_value=[["weird", 2]]):
             result = db_service.get_license_risk_stats()
@@ -1916,17 +1956,29 @@ class TestAddPolicyAnnotation:
 class TestRemovePolicyAnnotation:
     """Tests for remove_policy_annotation."""
 
-    def test_returns_false_when_none_removed(self, db_service: FalkorDBService) -> None:
-        """Returns False when no annotations to remove."""
-        with patch.object(db_service, "execute_write", return_value=[[0]]):
-            result = db_service.remove_policy_annotation("pkg:maven/org/lib@1.0")
-        assert result is False
+    def test_returns_empty_when_none_removed(self, db_service: FalkorDBService) -> None:
+        """Returns an empty list when no annotations to remove."""
+        with patch.object(db_service, "execute_write", return_value=[]):
+            result = db_service.remove_policy_annotation("pkg:maven/org/lib@1.0", "adm")
+        assert result == []
 
-    def test_returns_true_when_removed(self, db_service: FalkorDBService) -> None:
-        """Returns True when at least one annotation removed."""
-        with patch.object(db_service, "execute_write", return_value=[[2]]):
-            result = db_service.remove_policy_annotation("pkg:maven/org/lib@1.0")
-        assert result is True
+    def test_tombstones_instead_of_deleting(self, db_service: FalkorDBService) -> None:
+        """Returns one dict per tombstone; the query relabels, never DETACH DELETEs."""
+        rows = [["a1", "bad", "sec", "pkg:maven/org/lib@1.0"]]
+        with patch.object(db_service, "execute_write", return_value=rows) as write:
+            result = db_service.remove_policy_annotation("pkg:maven/org/lib@1.0", "adm")
+        assert result == [
+            {
+                "annotation_id": "a1",
+                "type": "bad",
+                "created_by": "sec",
+                "purl": "pkg:maven/org/lib@1.0",
+            }
+        ]
+        query, params = write.call_args.args
+        assert "DETACH DELETE" not in query
+        assert "SET a:DeletedPolicyAnnotation" in query
+        assert params["actor"] == "adm"
 
 
 class TestGetSourceRepoImpact:
@@ -1934,14 +1986,18 @@ class TestGetSourceRepoImpact:
 
     def test_returns_packages_and_graph_data(self, db_service: FalkorDBService) -> None:
         """Returns packages, graph_nodes, graph_edges."""
-        pkg_rows = [["proj", "1.0", "purl", 2, 1]]
-        dep_rows = [["app", "1.0", "Application"]]
-        app_rows = [["app", "1.0"]]
-        edge_rows = [["app", "1.0", "proj", "1.0"]]
+        # Requirement change 2026-12-30 (audit finding H5, threat model D4):
+        # the impact is a keyset-paged reverse BFS, so the mock answers the
+        # repository-versions page, then one dependants hop per level (rows:
+        # id, name, group, version, purl, labels, four flags, vias).
+        pkg_rows = [[1, "proj", "", "1.0", "purl", ["Version"], None, None, None, None, None]]
+        hop_rows = [
+            [2, "app", "", "1.0", None, ["Version", "Application"], None, None, None, None, [1]]
+        ]
         with patch.object(
             db_service,
             "execute_query",
-            side_effect=[pkg_rows, dep_rows, app_rows, edge_rows],
+            side_effect=[pkg_rows, hop_rows, []],
         ):
             result = db_service.get_source_repo_impact(
                 repo_url="https://github.com/org/repo",
@@ -1976,9 +2032,7 @@ class TestVersionInternalLabelFix:
         assert ":Version:INTERNAL" in captured[0], (
             f"Expected ':Version:INTERNAL' in query, got:\n{captured[0]}"
         )
-        assert "MATCH (v:INTERNAL)" not in captured[0], (
-            "Bare :INTERNAL label must not appear"
-        )
+        assert "MATCH (v:INTERNAL)" not in captured[0], "Bare :INTERNAL label must not appear"
 
     def test_count_vulnerability_freshness_uses_version_internal_label(
         self,
@@ -2041,9 +2095,7 @@ class TestVersionInternalLabelFix:
         assert ":Version:INTERNAL" in captured[0], (
             f"Expected ':Version:INTERNAL' in query, got:\n{captured[0]}"
         )
-        assert "MATCH (v:INTERNAL)" not in captured[0], (
-            "Bare :INTERNAL label must not appear"
-        )
+        assert "MATCH (v:INTERNAL)" not in captured[0], "Bare :INTERNAL label must not appear"
 
 
 class TestPhase7GapReports:
@@ -2089,9 +2141,7 @@ class TestPhase7GapReports:
         """Unreleased target versions are joined back to their dependants."""
         version_rows = [["libx", "1.0.0-SNAPSHOT", ["Version"]]]
         dependant_rows = [["appA", "1.0", "libx", "1.0.0-SNAPSHOT"]]
-        with patch.object(
-            db_service, "execute_query", side_effect=[version_rows, dependant_rows]
-        ):
+        with patch.object(db_service, "execute_query", side_effect=[version_rows, dependant_rows]):
             result = db_service.get_unreleased_in_production()
         assert len(result) == 1
         assert result[0]["application"] == "appA"
@@ -2115,27 +2165,29 @@ class TestPhase7GapReports:
             ["appA", "1.0", "libx", "1.0.0-SNAPSHOT"],
             ["appB", "2.0", "libx", "1.0.0"],  # released → excluded
         ]
-        with patch.object(
-            db_service, "execute_query", side_effect=[version_rows, dependant_rows]
-        ):
+        with patch.object(db_service, "execute_query", side_effect=[version_rows, dependant_rows]):
             result = db_service.get_unreleased_in_production()
         assert [r["application"] for r in result] == ["appA"]
 
     def test_dependency_freshness(self, db_service: FalkorDBService) -> None:
-        """Consumers classify to latest / latest-1 / stale, ranked by fan-in."""
-        versions_rows = [["libx", ["1.0.0", "2.0.0", "3.0.0"]]]
+        """Consumers classify to latest / latest-1 / stale, ranked by fan-in.
+
+        Rule-14 note: the requirement moved. The reads are paged now (design
+        docs/design/dependency-freshness-upstream.md §4.5, ``scope=all``):
+        one grouped consumer read per page, keyed by (group, name), then the
+        versions of that page's libraries, so the mocked rows have the new
+        shape. The classification asserted below is unchanged.
+        """
         consumer_rows = [
-            ["libx", "3.0.0", 5],  # latest
-            ["libx", "2.0.0", 3],  # latest-1
-            ["libx", "1.0.0", 2],  # stale
+            ["com.x", "libx", 10, [["3.0.0", 5], ["2.0.0", 3], ["1.0.0", 2]]],
         ]
-        with patch.object(
-            db_service, "execute_query", side_effect=[versions_rows, consumer_rows]
-        ):
-            result = db_service.get_dependency_freshness()
+        versions_rows = [["com.x", "libx", ["1.0.0", "2.0.0", "3.0.0"]]]
+        with patch.object(db_service, "execute_query", side_effect=[consumer_rows, versions_rows]):
+            result = db_service.get_dependency_freshness(limit=100)
         assert len(result) == 1
         row = result[0]
         assert row["target_project"] == "libx"
+        assert row["project_group"] == "com.x"
         assert row["latest"] == "3.0.0"
         assert row["prev"] == "2.0.0"
         assert row["consumers"] == 10
@@ -2144,17 +2196,23 @@ class TestPhase7GapReports:
         assert row["stale"] == 2
         assert row["pct_stale"] == 20.0
 
-    def test_dependency_freshness_ranked_by_fanin(
-        self, db_service: FalkorDBService
-    ) -> None:
-        """Libraries sort by consumer count descending."""
-        versions_rows = [["small", ["1.0.0"]], ["big", ["1.0.0"]]]
-        consumer_rows = [["small", "1.0.0", 1], ["big", "1.0.0", 9]]
+    def test_dependency_freshness_ranked_by_fanin(self, db_service: FalkorDBService) -> None:
+        """Libraries sort by consumer count descending.
+
+        Rule-14 note: the requirement moved. The order is now applied in
+        Cypher (so a page reads only its own libraries, design §4.5), so this
+        checks the query's ORDER BY and that the rows keep the query's order;
+        the real order is tested on FalkorDB in
+        tests/test_dependency_freshness_integration.py.
+        """
+        consumer_rows = [["", "big", 9, [["1.0.0", 9]]], ["", "small", 1, [["1.0.0", 1]]]]
+        versions_rows = [["", "small", ["1.0.0"]], ["", "big", ["1.0.0"]]]
         with patch.object(
-            db_service, "execute_query", side_effect=[versions_rows, consumer_rows]
-        ):
-            result = db_service.get_dependency_freshness()
+            db_service, "execute_query", side_effect=[consumer_rows, versions_rows]
+        ) as query:
+            result = db_service.get_dependency_freshness(limit=100)
         assert [r["target_project"] for r in result] == ["big", "small"]
+        assert "ORDER BY total DESC, lib ASC, grp ASC" in query.call_args_list[0].args[0]
 
 
 class TestDuplicateNodeStats:

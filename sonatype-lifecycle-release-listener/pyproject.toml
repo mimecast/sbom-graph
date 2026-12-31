@@ -1,6 +1,6 @@
 [project]
 name = "sonatype-lifecycle-release-listener"
-version = "1.0.1"
+version = "2.0.0"
 description = "Flask microservice to listen for SonaType release scan webhooks"
 authors = [
     {name = "Brett Crawley"}
@@ -12,7 +12,7 @@ dependencies = [
     "redis>=5.0.0",
     "flask>=3.1.2,<4.0.0",
     "flask-jwt-extended>=4.7.1,<5.0.0",
-    "gunicorn>=23.0.0,<24.0.0",
+    "gunicorn>=27.0.1",
     "requests>=2.32.5",
     "types-requests>=2.32.4.20260107",
 ]
@@ -23,10 +23,10 @@ dev = [
     "celery-types>=0.22.0",
     "mypy>=1.19.1",
     "pylint>=4.0.5",
-    "pytest>=8.2.2,<9.0.0",
+    "pytest>=9.0.3",  # 9.0.3 fixes GHSA-6w46-j5rx-g56g (insecure tmpdir)
     "pytest-cov>=6.0.0",
     "pytest-html>=4.1.1",
-    "types-gunicorn>=23.0.0",
+    "types-gunicorn>=27.0.1",
 ]
 
 [tool.pytest.ini_options]

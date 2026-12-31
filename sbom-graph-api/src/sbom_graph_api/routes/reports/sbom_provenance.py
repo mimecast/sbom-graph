@@ -100,8 +100,14 @@ def sbom_inventory_report() -> Response | tuple[Response, int]:
     )
 
     _export_headers = [
-        "Record ID", "Format", "Tool", "Version",
-        "Serial Number", "Ingested At", "Source", "Document Hash",
+        "Record ID",
+        "Format",
+        "Tool",
+        "Version",
+        "Serial Number",
+        "Ingested At",
+        "Source",
+        "Document Hash",
     ]
 
     def _to_export_row(r: dict) -> list:
@@ -117,11 +123,7 @@ def sbom_inventory_report() -> Response | tuple[Response, int]:
         ]
 
     if output_format == "excel":
-        rows = (
-            _to_export_row(r)
-            for page in iterate_pages(fetch_page)
-            for r in page
-        )
+        rows = (_to_export_row(r) for page in iterate_pages(fetch_page) for r in page)
         return stream_workbook_response(
             _export_headers, rows, "sbom_inventory.xlsx", "SBOM Inventory"
         )

@@ -1,0 +1,86 @@
+{
+ "_comment": "Hand-made fixture: written by hand from knowledge of the real release history, in the shape of a deps.dev v3 GetPackage response. It is NOT a network capture; the list is abridged and publish dates are approximate.",
+ "packageKey": {
+  "system": "GO",
+  "name": "golang.org/x/net"
+ },
+ "versions": [
+  {
+   "versionKey": {
+    "system": "GO",
+    "name": "golang.org/x/net",
+    "version": "v0.0.0-20190311183353-d8887717615a"
+   },
+   "publishedAt": "2019-03-11T00:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "GO",
+    "name": "golang.org/x/net",
+    "version": "v0.0.0-20220722155237-a158d28d115b"
+   },
+   "publishedAt": "2022-07-22T00:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "GO",
+    "name": "golang.org/x/net",
+    "version": "v0.1.0"
+   },
+   "publishedAt": "2022-10-04T00:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "GO",
+    "name": "golang.org/x/net",
+    "version": "v0.17.0"
+   },
+   "publishedAt": "2023-10-11T00:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "GO",
+    "name": "golang.org/x/net",
+    "version": "v0.30.0"
+   },
+   "publishedAt": "2024-10-04T00:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "GO",
+    "name": "golang.org/x/net",
+    "version": "v0.31.0"
+   },
+   "publishedAt": "2024-11-07T00:00:00Z",
+   "isDefault": false,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  },
+  {
+   "versionKey": {
+    "system": "GO",
+    "name": "golang.org/x/net",
+    "version": "v0.32.0"
+   },
+   "publishedAt": "2024-12-04T00:00:00Z",
+   "isDefault": true,
+   "isDeprecated": false,
+   "deprecatedReason": ""
+  }
+ ]
+}

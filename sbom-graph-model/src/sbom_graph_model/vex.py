@@ -11,6 +11,7 @@ import re
 import uuid
 from typing import Any
 
+from .identity_text import IdentityTypeError, coerce_identity, normalise_identity
 from .model import VexStatus
 from .persistence import Persistence
 
@@ -69,7 +70,8 @@ class VexProcessor:
 
         logger.info(
             "Processed VEX document: %d statements, %d linked vulns",
-            statements_processed, linked_vulns,
+            statements_processed,
+            linked_vulns,
         )
         return {
             "statements_processed": statements_processed,
@@ -125,6 +127,14 @@ class VexProcessor:
 
         vulnerability = stmt.get("vulnerability") or {}
         vuln_id = vulnerability.get("@id") or vulnerability.get("name", "")
+        # The stored form of the Defect key (decision F2, review M2), before
+        # the check; another type than text or a number is not linked, and
+        # only its type is logged.
+        try:
+            vuln_id = coerce_identity(vuln_id) or ""
+        except IdentityTypeError as exc:
+            logger.warning("Skipping VEX->Defect link: %s", exc)
+            vuln_id = ""
         if vuln_id and (not isinstance(vuln_id, str) or not _VULN_ID_RE.match(vuln_id)):
             logger.warning(
                 "Skipping VEX->Defect link: unrecognised vulnerability id %r "
@@ -134,7 +144,8 @@ class VexProcessor:
             vuln_id = ""
         if vuln_id:
             self.persistence.link_vex_to_defect(
-                statement_id=statement_id, defect_id=vuln_id,
+                statement_id=statement_id,
+                defect_id=vuln_id,
             )
             linked_vulns += 1
 
@@ -143,24 +154,30 @@ class VexProcessor:
             purl = self._extract_purl(product)
             if purl:
                 self.persistence.link_vex_to_version(
-                    statement_id=statement_id, purl=purl,
+                    statement_id=statement_id,
+                    purl=purl,
                 )
 
         return {"linked_vulns": linked_vulns}
 
     @staticmethod
     def _extract_purl(product: dict[str, Any] | str) -> str | None:
-        """Extract a purl from an OpenVEX product entry."""
+        """Extract a purl from an OpenVEX product entry.
+
+        Returned in its stored form (``normalise_identity``, review D3), so a
+        padded purl is still recognised as one.
+        """
         if isinstance(product, str):
-            return product if product.startswith("pkg:") else None
+            purl = normalise_identity(product)
+            return purl if purl and purl.startswith("pkg:") else None
 
         if isinstance(product, dict):
             identifiers = product.get("identifiers") or {}
-            purl = identifiers.get("purl")
+            purl = normalise_identity(identifiers.get("purl"))
             if purl and isinstance(purl, str):
                 return purl
 
-            product_id = product.get("@id", "")
+            product_id = normalise_identity(product.get("@id", ""))
             if isinstance(product_id, str) and product_id.startswith("pkg:"):
                 return product_id
 

@@ -77,7 +77,9 @@ class TestMultiVersionSourcesExcelParity:
                     "versions": [
                         {
                             "version": "1.0",
-                            "contributing_applications": [{"project_name": "app", "version": "1.0"}],
+                            "contributing_applications": [
+                                {"project_name": "app", "version": "1.0"}
+                            ],
                         },
                         {"version": "2.0", "contributing_applications": []},
                     ],
@@ -290,19 +292,21 @@ class TestLicenseDashboardExcelParity:
             "total_packages": 3,
             "categories": {"strong_copyleft": {"count": 1, "pct": 33.3}},
         }
-        mock.get_license_risk_rows.side_effect = lambda internal_only=False, limit=None, offset=0, category=None: (
-            [
-                {
-                    "category": "strong_copyleft",
-                    "purl": "pkg:x",
-                    "project_name": "p",
-                    "version_name": "1",
-                    "spdx_id": "GPL-3.0",
-                    "license_name": "GPL",
-                }
-            ]
-            if offset == 0
-            else []
+        mock.get_license_risk_rows.side_effect = (
+            lambda internal_only=False, limit=None, offset=0, category=None: (
+                [
+                    {
+                        "category": "strong_copyleft",
+                        "purl": "pkg:x",
+                        "project_name": "p",
+                        "version_name": "1",
+                        "spdx_id": "GPL-3.0",
+                        "license_name": "GPL",
+                    }
+                ]
+                if offset == 0
+                else []
+            )
         )
         with patch(
             "sbom_graph_api.routes.reports.compliance.get_falkordb_service",
